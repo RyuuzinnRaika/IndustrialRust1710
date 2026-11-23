@@ -789,3 +789,127 @@ mod regression_tests {
         assert!(!w.wet_farmland(-1, 64, 0));
     }
 }
+
+#[cfg(test)]
+mod issue1125_stem_adjacency_probe {
+    use super::*;
+
+    const STEM: (i32, i32, i32) = (0, 80, 0);
+    const NEIGHBORS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+
+    fn fixture(stem: u16) -> World {
+        let mut world = World::new();
+        // Moisture remains nonzero through the sampled tick without a water
+        // source introducing unrelated fluid updates into this fixture.
+        world.import_block(0, 79, 0, (60 << 4) | 7).unwrap();
+        for (dx, dz) in NEIGHBORS {
+            world.import_block(dx, 79, dz, 3 << 4).unwrap();
+            assert_eq!(world.get(dx, 80, dz), 0);
+        }
+        world
+            .import_block(STEM.0, STEM.1, STEM.2, (stem << 4) | 7)
+            .unwrap();
+        assert!(world.can_support(STEM.0, STEM.1, STEM.2, (stem << 4) | 7));
+        world
+    }
+
+    fn successful_phase(world: &mut World, fruit: u16, target: (i32, i32)) -> u64 {
+        let position = (target.0, 80, target.1);
+        for cycle in 1..=512 {
+            world.fluid_phase = cycle * 20;
+            if world.ecology_changes(64).get(&position) == Some(&(fruit << 4)) {
+                return world.fluid_phase;
+            }
+        }
+        panic!("no actual growth control for fruit {fruit} target {target:?}");
+    }
+
+    #[test]
+    fn mature_stem_can_stage_fruit_at_each_neighbor_without_existing_fruit() {
+        for (stem, fruit) in [(104, 86), (105, 103)] {
+            for target in NEIGHBORS {
+                let mut world = fixture(stem);
+                let phase = successful_phase(&mut world, fruit, target);
+                assert_eq!(world.fluid_phase, phase);
+                assert_eq!(
+                    world.ecology_changes(64).get(&(target.0, 80, target.1)),
+                    Some(&(fruit << 4))
+                );
+                assert_eq!(
+                    world.get(target.0, 80, target.1),
+                    0,
+                    "ecology_changes only stages edits"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn existing_same_fruit_blocks_other_candidates_at_matched_growth_phases() {
+        for (stem, fruit, other) in [(104, 86, 103), (105, 103, 86)] {
+            for target in NEIGHBORS {
+                let mut control = fixture(stem);
+                let phase = successful_phase(&mut control, fruit, target);
+                for existing in NEIGHBORS.into_iter().filter(|&p| p != target) {
+                    let mut same = control.clone();
+                    same.import_block(existing.0, 80, existing.1, fruit << 4)
+                        .unwrap();
+                    assert_eq!(same.fluid_phase, phase);
+                    assert_eq!(same.get(target.0, 80, target.1), 0);
+                    assert!(same.ecology_changes(64).values().all(|&block| block >> 4 != fruit), "unexpected extra fruit for stem={stem}, existing={existing:?}, target={target:?}, phase={phase}");
+                    let mut different = control.clone();
+                    different
+                        .import_block(existing.0, 80, existing.1, other << 4)
+                        .unwrap();
+                    assert_eq!(different.fluid_phase, phase);
+                    assert_eq!(
+                        different.ecology_changes(64).get(&(target.0, 80, target.1)),
+                        Some(&(fruit << 4)),
+                        "other fruit incorrectly blocks this candidate"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matched_block_tick_persists_growth_or_same_fruit_suppression() {
+        for (stem, fruit) in [(104, 86), (105, 103)] {
+            let target = (1, 80, 0);
+            let existing = (-1, 80, 0);
+            let mut control = fixture(stem);
+            let phase = successful_phase(&mut control, fruit, (target.0, target.2));
+            for blocked in [false, true] {
+                let mut world = control.clone();
+                if blocked {
+                    world
+                        .import_block(existing.0, existing.1, existing.2, fruit << 4)
+                        .unwrap();
+                }
+                world.fluid_phase = phase - 1;
+                let (scratch, path) = super::super::isolated_chunk_regression_world("stem-tick");
+                let temp = std::env::temp_dir().canonicalize().unwrap();
+                let resolved = scratch.canonicalize().unwrap();
+                assert_eq!(resolved.parent(), Some(temp.as_path()));
+                world.save(&path).unwrap();
+                let changed = world.block_tick(&path, 64).unwrap();
+                assert_eq!(changed.contains(&target), !blocked);
+                let expected = if blocked { 0 } else { fruit << 4 };
+                assert_eq!(world.get(target.0, target.1, target.2), expected);
+                assert_eq!(world.get(STEM.0, STEM.1, STEM.2), (stem << 4) | 7);
+                let restored = World::load(&path).unwrap();
+                assert_eq!(restored.get(target.0, target.1, target.2), expected);
+                if blocked {
+                    assert_eq!(restored.get(existing.0, existing.1, existing.2), fruit << 4);
+                }
+                assert_eq!(scratch.canonicalize().unwrap(), resolved);
+                assert_eq!(
+                    path.canonicalize().unwrap().parent(),
+                    Some(resolved.as_path())
+                );
+                std::fs::remove_file(path).unwrap();
+                std::fs::remove_dir(scratch).unwrap();
+            }
+        }
+    }
+}
