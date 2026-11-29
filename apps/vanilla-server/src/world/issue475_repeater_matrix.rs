@@ -85,3 +85,104 @@ fn four_orientations_and_delays_follow_sampled_tick_matrix() {
     }
     // Keep the synthetic test directory; never delete an existing world.
 }
+
+/// NEXT-072 / #1055. Characterizes the native scheduler; not a Java timing oracle.
+#[test]
+fn side_lock_on_due_scan_suppresses_pending_repeater_output() {
+    const POS: Position = (0, 80, 0);
+    const META: u16 = 9; // east, 3 redstone ticks
+    const DELAY: u64 = 6;
+    let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = temp.join(format!("ir1710-i1055-{}-{stamp}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+
+    // Both output edges; for each, a matched unlocked control and two ways
+    // to release the lock (still-requested and withdrawn rear input).
+    for active in [false, true] {
+        for release in [None, Some(false), Some(true)] {
+            let path = root.join(format!("{active}-{release:?}.irw"));
+            let mut world = World::new();
+            for (x, y, z) in [(0, 79, 0), (0, 79, 1)] {
+                world.import_block(x, y, z, 1 << 4).unwrap();
+            }
+            let old = ((if active { 94 } else { 93 }) << 4) | META;
+            let next = ((if active { 93 } else { 94 }) << 4) | META;
+            world.import_block(0, 80, 0, old).unwrap();
+            let request = if active { 0 } else { 152 << 4 };
+            let withdrawn = if active { 152 << 4 } else { 0 };
+            // Saving a real block update makes the fixture persist both target
+            // and input even when the requested rear state is already air.
+            world.update_and_save(&path, -1, 80, 0, withdrawn).unwrap();
+            world.update_and_save(&path, -1, 80, 0, request).unwrap();
+            let output = |world: &World| world.signal_into((0, 80, 0), (1, 80, 0));
+            let expect_old = |world: &World| {
+                assert_eq!(world.get(0, 80, 0), old);
+                assert_eq!(output(world), if active { 15 } else { 0 });
+            };
+            world.block_tick(&path, 64).unwrap();
+            let due = world.fluid_phase + DELAY;
+            assert_eq!(world.pending_repeaters.get(&POS), Some(&(due, !active)));
+            assert_eq!(world.power_into((-1, 80, 0), (0, 80, 0)), !active);
+            while world.fluid_phase + 1 < due {
+                world.block_tick(&path, 64).unwrap();
+                expect_old(&world);
+            }
+            let Some(withdraw) = release else {
+                assert!(world.block_tick(&path, 64).unwrap().contains(&(0, 80, 0)));
+                assert_eq!(world.fluid_phase, due);
+                assert_eq!(world.get(0, 80, 0), next);
+                assert_eq!(output(&world), if active { 0 } else { 15 });
+                continue;
+            };
+
+            // Feed a north-facing powered side repeater before the old due
+            // scan, and verify the source actually supplies lock power.
+            world.update_and_save(&path, 0, 80, 2, 152 << 4).unwrap();
+            world.update_and_save(&path, 0, 80, 1, 94 << 4).unwrap();
+            assert!(world.repeater_locked(0, 80, 0, META));
+            assert_eq!(world.pending_repeaters.get(&POS), Some(&(due, !active)));
+            for expected_phase in due..=due + DELAY {
+                assert!(!world.block_tick(&path, 64).unwrap().contains(&(0, 80, 0)));
+                assert_eq!(world.fluid_phase, expected_phase);
+                assert!(world.repeater_locked(0, 80, 0, META));
+                assert!(!world.pending_repeaters.contains_key(&POS));
+                expect_old(&world);
+            }
+            if withdraw {
+                world.update_and_save(&path, -1, 80, 0, withdrawn).unwrap();
+            }
+            world.update_and_save(&path, 0, 80, 1, 0).unwrap();
+            world.update_and_save(&path, 0, 80, 2, 0).unwrap();
+            assert!(!world.repeater_locked(0, 80, 0, META));
+            world.block_tick(&path, 64).unwrap();
+            expect_old(&world);
+            let next_due = world.fluid_phase + DELAY;
+            if withdraw {
+                for _ in 0..=DELAY {
+                    assert!(!world.pending_repeaters.contains_key(&POS));
+                    assert!(!world.block_tick(&path, 64).unwrap().contains(&(0, 80, 0)));
+                    expect_old(&world);
+                }
+                assert!(!world.pending_repeaters.contains_key(&POS));
+            } else {
+                assert_eq!(
+                    world.pending_repeaters.get(&POS),
+                    Some(&(next_due, !active))
+                );
+                while world.fluid_phase + 1 < next_due {
+                    world.block_tick(&path, 64).unwrap();
+                    expect_old(&world);
+                }
+                assert!(world.block_tick(&path, 64).unwrap().contains(&(0, 80, 0)));
+                assert_eq!(world.fluid_phase, next_due);
+                assert_eq!(world.get(0, 80, 0), next);
+                assert_eq!(output(&world), if active { 0 } else { 15 });
+            }
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
