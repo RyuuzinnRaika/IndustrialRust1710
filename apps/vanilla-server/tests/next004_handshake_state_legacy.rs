@@ -6,7 +6,7 @@ use legacy_protocol::{read_frame, write_frame, write_string, write_varint, Curso
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddrV4, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -62,13 +62,12 @@ impl TestServer {
             .expect("serialize isolated whitelist"),
         )
         .expect("write isolated whitelist");
-        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("choose loopback port");
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
         let log = root.join("server.log");
         let output = File::create(&log).expect("create server log");
+        // Let the child bind its own ephemeral port. Dropping a reservation
+        // here would let another process take the port before the child binds.
         let child = Command::new(env!("CARGO_BIN_EXE_vanilla-server"))
-            .args(["--bind", &format!("127.0.0.1:{port}"), "--world"])
+            .args(["--bind", "127.0.0.1:0", "--world"])
             .arg(root.join("next004.irw"))
             .arg("--whitelist")
             .arg(root.join("whitelist.json"))
@@ -81,20 +80,32 @@ impl TestServer {
             child,
             root,
             log,
-            port,
+            port: 0,
         };
         let deadline = Instant::now() + Duration::from_secs(25);
         loop {
+            let log = fs::read_to_string(&server.log).expect("read child startup log");
             if let Some(exit) = server.child.try_wait().expect("poll server") {
-                panic!(
-                    "server exited before listening: {exit}\n{}",
-                    fs::read_to_string(&server.log).unwrap_or_default()
-                );
+                panic!("server exited before listening: {exit}\n{log}");
             }
-            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            // The child's flushed banner names a listener it already owns.
+            // An unauthenticated probe connection is not proof of ownership.
+            if let Some(port) = log.lines().find_map(|line| {
+                let (address, _) = line
+                    .strip_prefix("IndustrialRust1710: listening on ")?
+                    .split_once(' ')?;
+                let address: SocketAddrV4 = address.parse().ok()?;
+                (address.ip().octets() == [127, 0, 0, 1] && address.port() != 0)
+                    .then_some(address.port())
+            }) {
+                server.port = port;
                 return server;
             }
-            assert!(Instant::now() < deadline, "server startup timed out");
+            assert!(
+                Instant::now() < deadline,
+                "server did not report a bound loopback port: {}\n{log}",
+                server.log.display()
+            );
             thread::sleep(Duration::from_millis(40));
         }
     }
