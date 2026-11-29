@@ -125,9 +125,14 @@ fn validate_target(relative: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn relative(root: &Path, target: &Path) -> io::Result<PathBuf> {
-    let rel = target
-        .strip_prefix(root)
-        .map_err(|_| invalid("journal target outside world"))?;
+    let rel = match target.strip_prefix(root) {
+        Ok(rel) => rel,
+        // A basename-only journal has the current directory as its root.
+        // Its normal relative participants need not carry an explicit "./".
+        // The same component, allowlist and symlink checks below still apply.
+        Err(_) if root == Path::new(".") && target.is_relative() => target,
+        Err(_) => return Err(invalid("journal target outside world")),
+    };
     if rel.components().count() == 0
         || rel
             .components()
