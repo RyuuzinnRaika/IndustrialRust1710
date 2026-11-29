@@ -532,6 +532,73 @@ mod tests {
         next029_dock_holds_at_shore_without_break_or_teleport(0.2, 3.0);
     }
 
+    /// NEXT-086 / #1069: approach another occupied boat in an open channel,
+    /// and make sure the close encounter never creates a third hull or
+    /// issues premature destruction. This does not specify contact physics.
+    #[test]
+    fn next086_close_boats_keep_two_ids_and_only_break_once() {
+        fn spawned_id(event: &Event) -> i32 {
+            assert_eq!(event.id, 0x0e);
+            let mut body = event.body.as_slice();
+            let id = legacy_protocol::read_varint(&mut body).unwrap() as i32;
+            assert_eq!(body[0], 1, "boat object type");
+            id
+        }
+
+        let mut world = World::new();
+        for x in 0..=7 {
+            world.import_block(x, 64, 0, 8 << 4).unwrap();
+        }
+        let left = PlayerPosition {
+            x: 2.5,
+            y: 64.45,
+            z: 0.5,
+        };
+        let right = PlayerPosition { x: 5.5, ..left };
+        let mut boats = Boats::default();
+        let a = spawned_id(&boats.place(&world, left, 0).unwrap());
+        let b = spawned_id(&boats.place(&world, right, 0).unwrap());
+        assert_ne!(a, b);
+        assert!(boats.mount(a, 17, left).is_some());
+        assert!(boats.mount(b, 18, right).is_some());
+        assert!(boats.control(17, 0.0, 1.0, 270.0));
+        assert!(boats.control(18, 0.0, 1.0, 90.0));
+
+        let mut encountered = false;
+        for tick in 1..=30 {
+            let events = boats.tick(&world, tick);
+            assert_eq!(events.len(), 2, "tick {tick}");
+            for (expected, (_, event)) in [a, b].into_iter().zip(events.iter()) {
+                assert_eq!(event.id, 0x18, "unexpected lifecycle event at tick {tick}");
+                assert_eq!(&event.body[..4], &expected.to_be_bytes(), "tick {tick}");
+            }
+            let gap = (events[0].0.x - events[1].0.x).abs();
+            encountered |= gap <= 1.6;
+            assert_eq!(boats.boat_for(17), Some(a));
+            assert_eq!(boats.boat_for(18), Some(b));
+        }
+        assert!(encountered, "boats never got close enough");
+        assert_eq!(boats.next, 2, "encounter must not allocate a new boat");
+        let observer = PlayerPosition { x: 4.0, ..left };
+        let visible: Vec<_> = boats
+            .snapshot(observer)
+            .into_iter()
+            .filter(|event| event.id == 0x0e)
+            .map(|event| spawned_id(&event))
+            .collect();
+        assert_eq!(visible, [a, b]);
+        let (broken, _) = boats.break_boat(a, observer).unwrap();
+        assert_eq!(broken.len(), 2);
+        assert_eq!(broken[0].id, 0x1b);
+        assert_eq!(broken[0].body[..8], attachment(17, -1).body[..8]);
+        assert_eq!(broken[1].id, 0x13);
+        assert_eq!(&broken[1].body[1..5], &a.to_be_bytes());
+        assert!(boats.break_boat(a, observer).is_none());
+        assert_eq!(boats.boat_for(17), None);
+        assert_eq!(boats.boat_for(18), Some(b));
+        assert_eq!(spawned_id(&boats.snapshot(observer)[0]), b);
+    }
+
     #[test]
     fn boat_snapshot_restores_entity_without_session_rider() {
         let root = std::env::temp_dir().join(format!("ir1710-boat-save-{}", std::process::id()));
