@@ -232,7 +232,7 @@ fn sync_directory(dir: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-fn apply(journal: &Path, record: &Record) -> io::Result<()> {
+fn validate_record(journal: &Path, record: &Record) -> io::Result<()> {
     if record.version != VERSION
         || record.files.is_empty()
         || record.files.len() > MAX_TRANSACTION_FILES
@@ -248,6 +248,12 @@ fn apply(journal: &Path, record: &Record) -> io::Result<()> {
         }
         validate_target(&file.relative, &file.contents)?;
     }
+    Ok(())
+}
+
+fn apply(journal: &Path, record: &Record) -> io::Result<()> {
+    validate_record(journal, record)?;
+    let base = root(journal);
     for file in &record.files {
         let destination = base.join(&file.relative);
         // Recovery of an interrupted rename can leave the temporary file.
@@ -270,13 +276,34 @@ fn apply(journal: &Path, record: &Record) -> io::Result<()> {
 /// Replay an entire prepared transaction before world/player/container loads.
 /// Corrupt journals fail closed; no partial or speculative salvage is attempted.
 pub fn recover(journal: &Path) -> io::Result<()> {
+    recover_group([journal])
+}
+
+/// Validate all startup records in the group before writing any participant.
+/// Valid records still replay in the supplied order. This is not a test of
+/// snapshot lineage: v1 has no generation identity.
+pub fn recover_group<const N: usize>(journals: [&Path; N]) -> io::Result<()> {
     let _lock = SERIAL
         .get_or_init(|| Mutex::new(()))
         .lock()
         .map_err(|_| invalid("journal lock poisoned"))?;
+    let mut pending = Vec::with_capacity(N);
+    for journal in journals {
+        if let Some(record) = read_record(journal)? {
+            validate_record(journal, &record)?;
+            pending.push((journal, record));
+        }
+    }
+    for (journal, record) in pending {
+        apply(journal, &record)?;
+    }
+    Ok(())
+}
+
+fn read_record(journal: &Path) -> io::Result<Option<Record>> {
     let meta = match fs::symlink_metadata(journal) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     if !meta.file_type().is_file() || meta.len() > MAX_RECORD_BYTES {
@@ -286,9 +313,9 @@ pub fn recover(journal: &Path) -> io::Result<()> {
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(invalid("journal oversized"));
     }
-    let record: Record =
-        serde_json::from_slice(&bytes).map_err(|_| invalid("corrupt transaction journal"))?;
-    apply(journal, &record)
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| invalid("corrupt transaction journal"))
 }
 /// Durable bounded commit (one to eight files). An error must stop writes; recovery on
 /// restart completes the *new* state for all files (redo journal semantics).
