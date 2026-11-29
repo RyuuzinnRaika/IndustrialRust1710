@@ -512,6 +512,102 @@ mod tests {
         assert_eq!(f.burn_left, 0);
         assert_eq!(f.slots[2], stack(265, 8));
     }
+    /// ADD-036 / #460: expiration at the exact completion threshold, not
+    /// expiration of an empty furnace after its final completed operation.
+    #[test]
+    fn add036_fuel_expiry_at_cook_threshold_and_sidecar_reload() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ir1710-add036-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let pos = (1, 64, -1);
+
+        // Separate sidecars isolate the normal checkpoint from the fuel
+        // branch's immediate item write, which would also save its peers.
+        for spare in [false, true] {
+            let path = Furnaces::location(&dir.join(if spare { "spare.irw" } else { "empty.irw" }));
+            let initial = Furnace {
+                slots: [
+                    stack(15, 2),
+                    if spare { stack(280, 1) } else { None },
+                    stack(265, 3),
+                ],
+                burn_left: 1,
+                burn_total: 1600,
+                cook: 199,
+            };
+            Furnaces::default().update(&path, pos, initial).unwrap();
+            let mut live = Furnaces::load(&path).unwrap();
+            assert_eq!(live.get(pos), initial);
+            live.advance(&path, 1, 1).unwrap();
+
+            let boundary = if spare {
+                Furnace {
+                    slots: [stack(15, 1), None, stack(265, 4)],
+                    burn_left: 100,
+                    burn_total: 100,
+                    cook: 0,
+                }
+            } else {
+                Furnace {
+                    burn_left: 0,
+                    cook: 0,
+                    ..initial
+                }
+            };
+            assert_eq!(live.get(pos), boundary, "boundary, spare={spare}");
+            assert_eq!(
+                Furnaces::load(&path).unwrap().get(pos),
+                if spare { boundary } else { initial },
+                "early readback, spare={spare}"
+            );
+
+            // No-op ticks after the unrefueled reset may not make another
+            // dirty snapshot; exercise the checkpoint on the boundary in
+            // that branch, rather than pretending an idle tick writes it.
+            if spare {
+                live.advance(&path, 19, 20).unwrap();
+                assert_eq!(
+                    live.get(pos),
+                    Furnace {
+                        burn_left: 81,
+                        cook: 19,
+                        ..boundary
+                    }
+                );
+            } else {
+                live = Furnaces::default();
+                live.update(&path, pos, initial).unwrap();
+                live.advance(&path, 1, 20).unwrap();
+                assert_eq!(live.get(pos), boundary);
+            }
+            let checkpoint = live.get(pos);
+            drop(live);
+            let mut reopened = Furnaces::load(&path).unwrap();
+            assert_eq!(reopened.get(pos), checkpoint, "checkpoint, spare={spare}");
+            reopened.advance(&path, 1, 21).unwrap();
+            assert_eq!(
+                reopened.get(pos),
+                if spare {
+                    Furnace {
+                        burn_left: 80,
+                        cook: 20,
+                        ..checkpoint
+                    }
+                } else {
+                    checkpoint
+                },
+                "continuation, spare={spare}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn s04_two_wooden_slabs_are_needed_to_smelt_one_iron_ore() {
         // In Java 1.7.10 a wooden slab burns for 150 ticks, unlike a
