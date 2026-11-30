@@ -6972,6 +6972,120 @@ mod tests {
     }
 
     #[test]
+    fn add046_saved_breeding_cooldown_and_growth_match_the_uninterrupted_clock() {
+        use crate::clock::Clock;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ir1710-add046-{}-{unique}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mob_path = root.join("world.mobs.json");
+        let clock_path = root.join("world.clock");
+        let world = World::new();
+        let position = PlayerPosition {
+            x: 1.5,
+            y: 64.0,
+            z: 1.5,
+        };
+        let wheat = Some(Stack {
+            id: 296,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        });
+        let born = 500;
+        let mut original = Mobs::load_or_new(&world, true, 2, &mob_path).unwrap();
+        original.tick(born, &world, &[position]);
+        original.insert(Kind::Cow, position, false);
+        let first = original.next_id - 1;
+        original.insert(Kind::Cow, PlayerPosition { x: 2.5, ..position }, false);
+        let second = original.next_id - 1;
+        assert!(original.feed(first, position, wheat, born).is_some());
+        let first_birth = original.feed(second, position, wheat, born).unwrap();
+        assert_eq!(first_birth.iter().filter(|e| e.id == 0x0f).count(), 1);
+        let calf = original.next_id - 1;
+        assert_eq!(original.entities.len(), 3);
+
+        // Pair the real mob save with a deterministic IRT2 checkpoint.
+        // Starting a live clock thread would add wall-time jitter to the edge assertions.
+        let checkpoint = |mobs: &Mobs, tick: u64| {
+            mobs.save(&world).unwrap();
+            let mut bytes = b"IRT2".to_vec();
+            for value in [tick, !tick, 0, u64::MAX] {
+                bytes.extend_from_slice(&value.to_be_bytes());
+            }
+            bytes.push(0);
+            fs::write(&clock_path, bytes).unwrap();
+            let loaded_tick = Clock::load_ticks(&clock_path).unwrap();
+            assert_eq!(loaded_tick, tick);
+            let loaded = Mobs::load_or_new(&world, true, 2, &mob_path).unwrap();
+            assert_eq!(loaded.last_tick, loaded_tick);
+            (loaded, loaded_tick)
+        };
+
+        let (mut recovered, loaded_tick) = checkpoint(&original, born);
+        for mobs in [&mut original, &mut recovered] {
+            assert_eq!(mobs.entities[&calf].age_ticks, 0);
+            assert!(mobs.entities[&calf].baby);
+            for id in [first, second] {
+                assert_eq!(mobs.entities[&id].breed_tick, loaded_tick);
+                assert!(mobs.feed(id, position, wheat, loaded_tick + 1).is_none());
+                assert!(mobs.feed(id, position, wheat, loaded_tick + 5999).is_none());
+            }
+            assert_eq!(mobs.entities.len(), 3);
+            let eligible = loaded_tick + 6000;
+            let events = mobs.feed(first, position, wheat, eligible).unwrap();
+            assert_eq!(events.iter().filter(|e| e.id == 0x0f).count(), 0);
+            let events = mobs.feed(second, position, wheat, eligible).unwrap();
+            assert_eq!(events.iter().filter(|e| e.id == 0x0f).count(), 1);
+            assert_eq!(mobs.entities.len(), 4);
+            assert_eq!(mobs.entities[&first].breed_tick, eligible);
+            assert_eq!(mobs.entities[&second].breed_tick, eligible);
+            assert!(mobs.feed(first, position, wheat, eligible + 1).is_none());
+        }
+
+        // Isolate a near-maturity snapshot from the parent case. Use the exact
+        // same logical ticks for the freshly loaded path and the no-restart control.
+        let just_before = born + 23_998;
+        original.last_tick = just_before;
+        original.entities.get_mut(&calf).unwrap().age_ticks = 23_998;
+        let (mut recovered, loaded_tick) = checkpoint(&original, just_before);
+        let mut adult_event = calf.to_be_bytes().to_vec();
+        adult_event.extend_from_slice(&[0x4c, 0, 0, 0, 0, 0x7f]);
+        for mobs in [&mut original, &mut recovered] {
+            assert_eq!(mobs.entities[&calf].age_ticks, 23_998);
+            assert!(mobs.entities[&calf].baby);
+            let mut juvenile_metadata = vec![0x4c];
+            juvenile_metadata.extend_from_slice(&(-24_000i32).to_be_bytes());
+            assert!(mobs.entities[&calf]
+                .spawn()
+                .body
+                .windows(5)
+                .any(|b| b == juvenile_metadata));
+            for (delta, age, is_baby, announced) in [
+                (1, 23_999, true, 0),
+                (2, 24_000, false, 1),
+                (3, 24_000, false, 0),
+            ] {
+                let events = mobs.tick(loaded_tick + delta, &world, &[position]);
+                assert_eq!(mobs.entities[&calf].age_ticks, age);
+                assert_eq!(mobs.entities[&calf].baby, is_baby);
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e.id == 0x1c && e.body == adult_event)
+                        .count(),
+                    announced
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn mob_snapshot_roundtrips_ids_health_ages_and_world_identity() {
         let world = World::natural(98765);
         let path = std::env::temp_dir().join(format!(
