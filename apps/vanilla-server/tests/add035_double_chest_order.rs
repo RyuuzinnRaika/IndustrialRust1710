@@ -5,9 +5,9 @@
 //! leave both halves' contents and counts exactly as deposited,
 //! in the window and in the persisted per-half store.
 //!
-//! The break-one-half leg is not covered here: packet-level mining
-//! of a chest is currently refused by the server (tile-entity
-//! contents cannot become drops yet), so it stays NOT_RUN.
+//! A separate Survival test mines each populated half in turn and verifies
+//! that just that half's contents and one chest drop are produced, while
+//! the survivor keeps its local slot through reconnect and clean shutdown.
 //!
 //! Real-client verification with an unmodified 1.7.10 client: NOT_RUN.
 
@@ -210,44 +210,74 @@ impl Drop for TestServer {
     }
 }
 
-fn spawn_server(tag: &str) -> (TestServer, std::path::PathBuf, u16) {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+fn spawn_server(
+    tag: &str,
+    prepare: impl FnOnce(&std::path::Path),
+    survival: bool,
+) -> (TestServer, std::path::PathBuf, u16) {
     let dir = std::env::temp_dir().join(format!("ir1710-add035-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("whitelist.json"), r#"[{"name":"Keeper035"}]"#).unwrap();
+    prepare(&dir);
+    let log = dir.join("server-stdout.log");
+    let stdout = std::fs::File::create(&log).unwrap();
     let stderr = std::fs::File::create(dir.join("server-stderr.log")).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_vanilla-server"))
-        .args(["--bind", &format!("127.0.0.1:{port}"), "--world"])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vanilla-server"));
+    command
+        .args(["--bind", "127.0.0.1:0", "--world"])
         .arg(dir.join("flat.irw"))
         .arg("--whitelist")
         .arg(dir.join("whitelist.json"))
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::from(stderr))
-        .spawn()
-        .unwrap();
-    (
-        TestServer {
-            child,
-            directory: dir.clone(),
-        },
-        dir,
-        port,
-    )
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    if survival {
+        command.args(["--survival", "--spawn-protection", "0"]);
+    }
+    let mut server = TestServer {
+        child: command.spawn().unwrap(),
+        directory: dir.clone(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let output = std::fs::read_to_string(&log).unwrap();
+        if let Some(port) = output.lines().find_map(|line| {
+            line.strip_prefix("IndustrialRust1710: listening on 127.0.0.1:")?
+                .split_once(' ')?
+                .0
+                .parse::<u16>()
+                .ok()
+                .filter(|&port| port != 0)
+        }) {
+            return (server, dir, port);
+        }
+        assert!(
+            server.child.try_wait().unwrap().is_none() && Instant::now() < deadline,
+            "server did not report the bound port: {output}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
-fn wait_port(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
+impl TestServer {
+    fn stop(&mut self) {
+        self.child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"/stop\n")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "server must stop cleanly: {status}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "server did not stop in time");
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(100));
     }
-    panic!("server did not open port {port}");
 }
 
 fn handshake(port: u16, next_state: i32) -> Vec<u8> {
@@ -406,9 +436,8 @@ fn close_window(client: &mut Client, window: u8) {
 }
 
 #[test]
-fn add035_double_chest_order_survives_reconnect_and_half_loss() {
-    let (mut server, dir, port) = spawn_server("double-chest");
-    wait_port(port);
+fn add035_double_chest_order_survives_reconnect() {
+    let (mut server, dir, port) = spawn_server("double-chest", |_| {}, false);
     let (mut client, spawn) = join(port, "Keeper035");
     let gx = spawn.0.floor() as i32;
     let gz = spawn.2.floor() as i32;
@@ -479,26 +508,12 @@ fn add035_double_chest_order_survives_reconnect_and_half_loss() {
     assert_eq!(slots[0], (4, 10), "order is stable across reconnect");
     assert_eq!(slots[27], (1, 7));
     close_window(&mut client2, 1);
-
-    close_window(&mut client2, 1);
     drop(client2);
 
     // Each half persists its normalized share independently: after a
     // clean stop, the chest store must key the cobble under the west
     // half's coordinates and the stone under the east half's.
-    {
-        let mut stdin = server.child.stdin.take().unwrap();
-        stdin.write_all(b"/stop\n").unwrap();
-    }
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        if let Some(status) = server.child.try_wait().unwrap() {
-            assert!(status.success(), "server must stop cleanly: {status}");
-            break;
-        }
-        assert!(Instant::now() < deadline, "server did not stop in time");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    server.stop();
     let store: Value =
         serde_json::from_slice(&std::fs::read(dir.join("flat.chests.json")).unwrap()).unwrap();
     let west = &store["entries"][&format!("{gx},64,{gz}")];
@@ -507,4 +522,157 @@ fn add035_double_chest_order_survives_reconnect_and_half_loss() {
     assert_eq!(west[0]["count"].as_i64(), Some(10));
     assert_eq!(east[0]["id"].as_i64(), Some(1));
     assert_eq!(east[0]["count"].as_i64(), Some(7));
+}
+
+fn json_read(path: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn add035_breaking_either_populated_half_keeps_the_other_local_slots_and_exact_drops() {
+    use serde_json::json;
+    // Mine from the default spawn, outside pickup range but within reach.
+    let halves = [(3i32, 64u8, 0i32), (4, 64, 0)];
+    let names = ["3,64,0", "4,64,0"];
+    let contents = [(4i16, 10u8), (1, 7)];
+    let slot = 8;
+    let stacks = contents.map(|(id, count)| json!({"id": id, "count": count, "damage": 0}));
+    let rows = stacks.map(|stack| {
+        let mut row = vec![Value::Null; 27];
+        row[slot] = stack;
+        row
+    });
+
+    for broken in 0..2 {
+        let survived = 1 - broken;
+        let (mut server, dir, port) = spawn_server(
+            if broken == 0 {
+                "mine-west"
+            } else {
+                "mine-east"
+            },
+            |dir| {
+                let mut world = b"IRW1".to_vec();
+                world.extend_from_slice(&2u32.to_be_bytes());
+                for (x, y, z) in halves {
+                    world.extend_from_slice(&x.to_be_bytes());
+                    world.push(y);
+                    world.extend_from_slice(&z.to_be_bytes());
+                    world.extend_from_slice(&((54u16 << 4) | 2).to_be_bytes());
+                }
+                std::fs::write(dir.join("flat.irw"), world).unwrap();
+                std::fs::write(
+                    dir.join("flat.chests.json"),
+                    json!({"version": 1, "entries": { (names[0]): rows[0], (names[1]): rows[1] }})
+                        .to_string(),
+                )
+                .unwrap();
+                let mut inventory = vec![Value::Null; 45];
+                inventory[36] = json!({"id": 279, "count": 1, "damage": 0});
+                std::fs::create_dir(dir.join("players")).unwrap();
+                std::fs::write(
+                    dir.join("players/keeper035.survival.inventory.json"),
+                    json!({"version": 1, "selected": 0, "slots": inventory}).to_string(),
+                )
+                .unwrap();
+            },
+            true,
+        );
+
+        let (x, y, z) = halves[broken];
+        let (mut client, spawn) = join(port, "Keeper035");
+        assert_eq!(spawn.0, 0.5);
+        use_block(&mut client, x, y, z, None);
+        let items = client
+            .until(Duration::from_secs(5), |id, p| {
+                id == 0x30 && p.first() == Some(&1)
+            })
+            .expect("populated double chest must open");
+        let merged = parse_window_slots(&items);
+        assert_eq!(merged.len(), 90);
+        assert_eq!(merged[slot], contents[0]);
+        assert_eq!(merged[27 + slot], contents[1]);
+        close_window(&mut client, 1);
+
+        let mut dig = vec![0u8];
+        dig.extend_from_slice(&x.to_be_bytes());
+        dig.push(y);
+        dig.extend_from_slice(&z.to_be_bytes());
+        dig.push(1);
+        client.send(&frame(0x07, &dig));
+        client.collect(Duration::from_millis(1550));
+        dig[0] = 2;
+        client.send(&frame(0x07, &dig));
+        client
+            .until(Duration::from_secs(5), |id, p| {
+                id == 0x23 && p.len() == 11 && p[..9] == dig[1..10] && p[9] == 0
+            })
+            .expect("normal Survival mining must remove the selected half");
+
+        let drop_path = dir.join("flat.drops.json");
+        let ground = json_read(&drop_path);
+        let entities = ground["entries"].as_object().unwrap();
+        let mut sums = std::collections::BTreeMap::new();
+        for e in entities.values() {
+            assert_eq!(e["stack"]["damage"], 0);
+            let id = e["stack"]["id"].as_i64().unwrap();
+            *sums.entry(id).or_insert(0) += e["stack"]["count"].as_u64().unwrap();
+        }
+        assert_eq!(
+            sums,
+            [
+                (54, 1),
+                (i64::from(contents[broken].0), u64::from(contents[broken].1))
+            ]
+            .into()
+        );
+        drop(client);
+        wait_logged_out(port);
+        let (mut client, _) = join(port, "Keeper035");
+        let (x, y, z) = halves[survived];
+        use_block(&mut client, x, y, z, None);
+        let items = client
+            .until(Duration::from_secs(5), |id, p| {
+                id == 0x30 && p.first() == Some(&1)
+            })
+            .expect("surviving half must reopen as a single chest");
+        let items = parse_window_slots(&items);
+        assert_eq!(items.len(), 63);
+        let mut expected = vec![(-1, 0); 27];
+        expected[slot] = contents[survived];
+        assert_eq!(items[..27], expected);
+        close_window(&mut client, 1);
+        drop(client);
+        server.stop();
+
+        let after = json_read(&drop_path);
+        let after = after["entries"].as_object().unwrap();
+        assert!(entities.keys().eq(after.keys()), "drop identities changed");
+        for (id, before) in entities {
+            assert_eq!(after[id]["stack"], before["stack"]);
+        }
+        let chests = json_read(&dir.join("flat.chests.json"));
+        assert_eq!(
+            chests["entries"],
+            json!({ (names[survived]): rows[survived] })
+        );
+        // The removed coordinate is ordinary default air and need not
+        // occupy a record in the edit-only IRW1 save.
+        let bytes = std::fs::read(dir.join("flat.irw")).unwrap();
+        assert_eq!(&bytes[..4], b"IRW1");
+        let count = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        assert_eq!(bytes.len(), 8 + count * 11);
+        let mut blocks = [0; 2];
+        for edit in bytes[8..].chunks_exact(11) {
+            let at = (
+                i32::from_be_bytes(edit[..4].try_into().unwrap()),
+                edit[4],
+                i32::from_be_bytes(edit[5..9].try_into().unwrap()),
+            );
+            if let Some(idx) = halves.iter().position(|p| *p == at) {
+                blocks[idx] = u16::from_be_bytes(edit[9..11].try_into().unwrap()) >> 4;
+            }
+        }
+        assert_eq!((blocks[broken], blocks[survived]), (0, 54));
+    }
 }
