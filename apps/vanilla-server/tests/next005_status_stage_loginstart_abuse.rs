@@ -10,10 +10,33 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const ACCOUNT: &str = "Next005Tester";
+
+static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn fixture_path(stamp: u128) -> PathBuf {
+    // Multiple tests in this binary can read the same system-clock value.
+    // Include a per-process sequence rather than reopening an existing path.
+    let sequence = FIXTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "industrialrust-next005-{}-{stamp}-{sequence}",
+        std::process::id()
+    ))
+}
+
+#[test]
+fn next005_disposable_paths_differ_for_equal_clock_reads() {
+    // Fixed timestamp makes the old same-name behavior deterministic
+    // without any socket setup or dependency on actual timer precision.
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| fixture_path(7));
+        assert_ne!(fixture_path(7), peer.join().unwrap());
+    });
+}
 
 struct TestServer {
     child: Child,
@@ -41,10 +64,7 @@ impl TestServer {
             .duration_since(UNIX_EPOCH)
             .expect("system clock")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "industrialrust-next005-{}-{stamp}",
-            std::process::id()
-        ));
+        let root = fixture_path(stamp);
         fs::create_dir(&root).expect("create disposable test directory");
         fs::write(
             root.join("whitelist.json"),
