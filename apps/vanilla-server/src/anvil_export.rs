@@ -598,6 +598,117 @@ mod tests {
     }
 
     #[test]
+    fn add066_negative_region_locations_and_safe_readback() {
+        use crate::{dimensions::Dimension, legacy_chunk_store::ReadOnlyChunkCache};
+        use std::io::Read;
+
+        // Fixed expectations straddle the -32/-33 region boundary on both
+        // axes. The two off-diagonal entries detect x/z index transposition.
+        let cases = [
+            ((-33, -32), "r.-2.-1.mca", 31, 2),
+            ((-32, -33), "r.-1.-2.mca", 992, 5),
+            ((-32, -32), "r.-1.-1.mca", 0, 8),
+            ((-33, -33), "r.-2.-2.mca", 1_023, 13),
+        ];
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ir1710-add066-{}-{stamp}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let source = root.join("original.irw");
+        let dest = root.join("snapshot");
+        let mut world = World::new();
+        for ((cx, cz), _, _, meta) in cases {
+            world
+                .update_and_save(&source, 16 * cx + 5, 69, 16 * cz + 11, (35 << 4) | meta)
+                .unwrap();
+        }
+        let before = fs::read(&source).unwrap();
+        assert_eq!(export(&world, &dest).unwrap(), 29);
+        let mut reader = ReadOnlyChunkCache::open(&dest, 2).unwrap();
+        const SECTOR: usize = 4096;
+        for ((cx, cz), file, expected_index, meta) in cases {
+            let path = dest.join("region").join(file);
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                bytes.len() >= 3 * SECTOR && bytes.len().is_multiple_of(SECTOR),
+                "{file}"
+            );
+            let mut claimed = BTreeSet::new();
+            let mut target = None;
+            // Independently read the standard big-endian location table.
+            // No call to fastanvil's Region writer/reader for this check.
+            for (index, entry) in bytes[..SECTOR].chunks_exact(4).enumerate() {
+                let offset = u32::from_be_bytes([0, entry[0], entry[1], entry[2]]) as usize;
+                let sectors = usize::from(entry[3]);
+                if offset == 0 && sectors == 0 {
+                    continue;
+                }
+                assert!(offset >= 2 && sectors > 0 && (offset + sectors) * SECTOR <= bytes.len());
+                for sector in offset..offset + sectors {
+                    assert!(
+                        claimed.insert(sector),
+                        "overlap in {file} at sector {sector}"
+                    );
+                }
+                let start = offset * SECTOR;
+                let length =
+                    u32::from_be_bytes(bytes[start..start + 4].try_into().unwrap()) as usize;
+                assert!(length >= 2 && length + 4 <= sectors * SECTOR);
+                if index == expected_index {
+                    target = Some(&bytes[start + 4..start + 4 + length]);
+                }
+            }
+            let row = target.expect("expected fixed location entry missing");
+            let mut raw = Vec::new();
+            match row[0] {
+                1 => flate2::read::GzDecoder::new(&row[1..])
+                    .read_to_end(&mut raw)
+                    .unwrap(),
+                2 => flate2::read::ZlibDecoder::new(&row[1..])
+                    .read_to_end(&mut raw)
+                    .unwrap(),
+                other => panic!("unsupported saved compression type {other}"),
+            };
+            let chunk: ParsedRoot = fastnbt::from_bytes(&raw).unwrap();
+            assert_eq!((chunk.level.x, chunk.level.z), (cx, cz), "{file}");
+            let section = chunk.level.sections.iter().find(|s| s.y == 4).unwrap();
+            let slot = 5 * 256 + 11 * 16 + 5;
+            assert_eq!(section.blocks[slot], 35);
+            assert_eq!((section.metadata[slot / 2] as u8) >> 4, meta as u8);
+            assert!(reader.get(Dimension::Overworld, cx, cz).unwrap().is_some());
+            assert_eq!(fs::read(&path).unwrap(), bytes, "readback changed {file}");
+        }
+
+        // Simulate an interrupted copy by trimming one byte from a disposable
+        // *export*, not the IRW source. A fresh reader must fail without
+        // changing either file. Recovery publishes a separate complete export.
+        let damaged = dest.join("region/r.-2.-1.mca");
+        let healthy = fs::read(&damaged).unwrap();
+        let short = &healthy[..healthy.len() - 1];
+        fs::write(&damaged, short).unwrap();
+        let mut reader = ReadOnlyChunkCache::open(&dest, 2).unwrap();
+        let Err(error) = reader.get(Dimension::Overworld, -33, -32) else {
+            panic!("partial region copy must be rejected");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("Anvil region file"));
+        assert_eq!(fs::read(&damaged).unwrap(), short);
+        let recovered = root.join("recovered");
+        assert_eq!(export(&world, &recovered).unwrap(), 29);
+        let mut reader = ReadOnlyChunkCache::open(&recovered, 2).unwrap();
+        assert!(reader
+            .get(Dimension::Overworld, -33, -32)
+            .unwrap()
+            .is_some());
+        assert_eq!(fs::read(&source).unwrap(), before);
+        assert_eq!(fs::read(&damaged).unwrap(), short);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn exports_regions_and_legacy_sections_without_touching_irw1() {
         let base =
             std::env::temp_dir().join(format!("industrial-anvil-export-{}", std::process::id()));
