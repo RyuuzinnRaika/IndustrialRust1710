@@ -10136,10 +10136,13 @@ fn main() -> io::Result<()> {
 
     // Replay interrupted multi-file credits before loading any container or
     // accepting connections. Corrupt/unrecoverable logs prevent startup.
-    journal::recover(&world_path.with_extension("pending-txn.json"))?;
-    // Accept older independent log locations for one-time migration.
-    journal::recover(&Chests::location(&world_path).with_extension("pending-txn.json"))?;
-    journal::recover(&Furnaces::location(&world_path).with_extension("pending-txn.json"))?;
+    // Check the current and legacy locations as a group so a broken later
+    // record cannot leave the earlier transaction replayed on failed startup.
+    journal::recover_group([
+        &world_path.with_extension("pending-txn.json"),
+        &Chests::location(&world_path).with_extension("pending-txn.json"),
+        &Furnaces::location(&world_path).with_extension("pending-txn.json"),
+    ])?;
     let dimension_worlds = if let Some(root) = dimension_root.as_ref() {
         Some(Arc::new(dimensions::DimensionWorlds::load_all(
             dimensions::DimensionManager::new(
