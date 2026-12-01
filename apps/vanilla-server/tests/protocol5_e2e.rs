@@ -62,6 +62,14 @@ impl NativeServer {
     /// this for nearly-full inventories (partial pickup) and for giving both
     /// competing players a defined starting state.
     fn start_with_stacks(survival: bool, stacks: &[(&str, SeedStacks)], cow: bool) -> Self {
+        Self::start_with_fixture(survival, stacks, cow, |_| {})
+    }
+    fn start_with_fixture(
+        survival: bool,
+        stacks: &[(&str, SeedStacks)],
+        cow: bool,
+        seed_world: impl FnOnce(&Path),
+    ) -> Self {
         let exclusive = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -170,6 +178,7 @@ impl NativeServer {
             )
             .unwrap();
         }
+        seed_world(&directory);
         let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = reservation.local_addr().unwrap().port();
         drop(reservation);
@@ -2025,6 +2034,167 @@ fn native_ender_chest_is_personal_and_survives_reopening_over_tcp() {
     let items = until_packet(&mut alice, 0x30, |p| p.starts_with(&[2, 0, 63]));
     assert_eq!(&items[3..9], &[0, 4, 5, 0, 0, 0]);
     drop(alice);
+    server.wait_idle();
+}
+
+#[test]
+fn add056_furnace_comparator_tracks_reserve_fuel_during_one_burn() {
+    let item = |id: i16, count: u8| json!({"id": id, "count": count, "damage": 0});
+    let fixed = json!([item(15, 12), null, item(265, 1)]);
+    let stocked = json!([item(15, 12), item(263, 1), item(265, 1)]);
+    let server = NativeServer::start_with_fixture(
+        true,
+        &[("RustTester", vec![(36, 263, 1)])],
+        false,
+        |directory| {
+            // Lit furnace -> east-facing comparator -> one dust on flat ground.
+            // Thirteen items across three 64-capacity slots give strength one;
+            // a fourteenth crosses the threshold for strength two.
+            let mut world = b"IRW1".to_vec();
+            world.extend_from_slice(&3u32.to_be_bytes());
+            for (x, raw) in [(2i32, (62u16 << 4) | 2), (3, (149 << 4) | 1), (4, 55 << 4)] {
+                world.extend_from_slice(&x.to_be_bytes());
+                world.push(64);
+                world.extend_from_slice(&0i32.to_be_bytes());
+                world.extend_from_slice(&raw.to_be_bytes());
+            }
+            fs::write(directory.join("flat.irw"), world).unwrap();
+            fs::write(
+                directory.join("flat.furnaces.json"),
+                serde_json::to_vec(&json!({
+                    "version": 1,
+                    "entries": {"2,64,0": {
+                        "slots": fixed, "cook": 10, "burn_left": 400, "burn_total": 1600
+                    }}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        },
+    );
+    let saved_slots = || {
+        let raw = fs::read(server.directory.join("flat.furnaces.json")).unwrap();
+        let document: Value = serde_json::from_slice(&raw).unwrap();
+        document["entries"]["2,64,0"]["slots"].clone()
+    };
+    let dust_power = || {
+        let raw = fs::read(server.directory.join("flat.irw")).unwrap();
+        let dust = raw[8..]
+            .chunks_exact(11)
+            .find(|entry| entry[..9] == [0, 0, 0, 4, 64, 0, 0, 0, 0])
+            .expect("seeded output dust");
+        let block = u16::from_be_bytes([dust[9], dust[10]]);
+        assert_eq!(block >> 4, 55);
+        (block & 15) as u8
+    };
+    let (mut client, _, _) = server.join("RustTester");
+    client
+        .write_all(&frame(
+            8,
+            &[0, 0, 0, 2, 64, 0, 0, 0, 0, 1, 255, 255, 8, 8, 8],
+        ))
+        .unwrap();
+    let opened = until_packet(&mut client, 0x2d, |p| p.get(1) == Some(&2));
+    let window = opened[0];
+    assert_open_window_protocol5(&opened, window, 2, "Furnace", 3);
+    let mut cook = Vec::new();
+    let mut burn = Vec::new();
+    let mut observe = |body: &[u8]| {
+        if body.len() == 5 && body[0] == window {
+            let value = i16::from_be_bytes([body[3], body[4]]);
+            match u16::from_be_bytes([body[1], body[2]]) {
+                0 => cook.push(value),
+                1 => burn.push(value),
+                2 => assert_eq!(value, 1600),
+                _ => {}
+            }
+        }
+        cook.len()
+    };
+    let output_change = |body: &[u8]| {
+        if !body.starts_with(&[0, 0, 0, 4, 64, 0, 0, 0, 0]) {
+            return None;
+        }
+        assert!(block_change_is(body, 64, 55));
+        body.last().copied()
+    };
+    let mut initial_cook_samples = 0;
+    for _ in 0..MAX_PACKETS {
+        let (id, body) = receive(&mut client);
+        match id {
+            0 if body.len() == 4 => client.write_all(&frame(0, &body)).unwrap(),
+            0x31 => initial_cook_samples = observe(&body),
+            0x23 => {
+                if let Some(power) = output_change(&body) {
+                    assert_eq!(power, 1, "output changed with fixed slots");
+                }
+            }
+            0x40 => panic!("client disconnected during furnace warm-up: {body:?}"),
+            _ => {}
+        }
+        if initial_cook_samples >= 4 {
+            break;
+        }
+    }
+    assert_eq!(initial_cook_samples, 4, "expected live cook progress");
+    assert_eq!(saved_slots(), fixed);
+    assert_eq!(
+        dust_power(),
+        1,
+        "cooking with fixed slots must not increase power"
+    );
+
+    for (action, slot, expected_slots, expected_power) in
+        [(7u8, 30i16, &stocked, 2), (8, 1, &fixed, 1)]
+    {
+        let mut click = vec![window];
+        click.extend_from_slice(&slot.to_be_bytes());
+        click.extend_from_slice(&[0, 0, action, 1]); // left shift-click, action number
+        click.extend_from_slice(&[1, 7, 1, 0, 0, 0]); // one coal, no item tag
+        client.write_all(&frame(0x0e, &click)).unwrap();
+
+        let mut accepted = false;
+        let mut changed = false;
+        for _ in 0..MAX_PACKETS {
+            let (id, body) = receive(&mut client);
+            match id {
+                0 if body.len() == 4 => client.write_all(&frame(0, &body)).unwrap(),
+                0x31 => {
+                    observe(&body);
+                }
+                0x32 if body.starts_with(&[window, 0, action]) => {
+                    assert_eq!(body, [window, 0, action, 1]);
+                    accepted = true;
+                }
+                0x23 => {
+                    if let Some(power) = output_change(&body) {
+                        assert_eq!(power, expected_power);
+                        changed = true;
+                    }
+                }
+                0x40 => panic!("client disconnected during furnace update: {body:?}"),
+                _ => {}
+            }
+            if accepted && changed {
+                break;
+            }
+        }
+        assert!(
+            accepted && changed,
+            "no committed dust update for action {action}"
+        );
+        assert_eq!(&saved_slots(), expected_slots);
+        assert_eq!(dust_power(), expected_power);
+    }
+    assert!(
+        cook[3] > cook[0],
+        "the furnace must cook while its slots are fixed"
+    );
+    assert!(cook.iter().all(|value| (10..200).contains(value)));
+    assert!(!burn.is_empty(), "expected live burn-progress packets");
+    assert!(burn.iter().all(|value| (1..=400).contains(value)));
+    assert!(burn.windows(2).all(|pair| pair[0] >= pair[1]));
+    drop(client);
     server.wait_idle();
 }
 
