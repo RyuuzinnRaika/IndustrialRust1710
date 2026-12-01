@@ -6981,6 +6981,80 @@ mod tests {
     }
 
     #[test]
+    fn next068_repeated_daytime_rewinds_do_not_replay_wheat_growth() {
+        const CROP: (i32, i32, i32) = (4, 64, 2);
+        const Y: i32 = CROP.1;
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-next068-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let plain_path = root.join("plain.irw");
+        let rewind_path = root.join("rewind.irw");
+        let mut plain = World::new();
+        for (x, y, z, block) in [
+            (4, 63, 2, (60 << 4) | 7),
+            (5, 63, 2, 9 << 4),
+            (5, 62, 2, 1 << 4),
+            (6, 63, 2, 1 << 4),
+            (5, 63, 1, 1 << 4),
+            (5, 63, 3, 1 << 4),
+            (4, Y, 2, (59 << 4) | 4),
+        ] {
+            plain.update_and_save(&plain_path, x, y, z, block).unwrap();
+        }
+        fs::copy(&plain_path, &rewind_path).unwrap();
+        // Reload both equally so their ecology queues start identically.
+        let mut plain = World::load(&plain_path).unwrap();
+        let mut rewind = World::load(&rewind_path).unwrap();
+        let mut stages = Vec::new();
+        let mut rewind_day = 6_000;
+        for tick in 1..=160 {
+            plain.set_day_time(6_000 + tick);
+            if let Some(target) = match tick {
+                1 => Some(1400),
+                19 => Some(1200),
+                39 => Some(1000),
+                59 => Some(800),
+                _ => None,
+            } {
+                assert!(target < rewind_day);
+                rewind_day = target;
+            } else {
+                rewind_day += 1;
+            }
+            rewind.set_day_time(rewind_day);
+            assert_eq!(rewind.day_time, rewind_day);
+            let plain_changed = plain.block_tick(&plain_path, 64).unwrap().contains(&CROP);
+            let rewind_changed = rewind.block_tick(&rewind_path, 64).unwrap().contains(&CROP);
+            let expected = plain.get(CROP.0, Y, CROP.2);
+            assert_eq!(rewind_changed, plain_changed, "crop update at tick {tick}");
+            assert_eq!(
+                rewind.get(CROP.0, Y, CROP.2),
+                expected,
+                "crop at tick {tick}"
+            );
+            assert_eq!(expected >> 4, 59, "wheat must remain planted");
+            if plain_changed {
+                stages.push(expected & 7);
+            }
+        }
+
+        assert_eq!(
+            stages,
+            [5, 6, 7],
+            "positive control must reach maturity once"
+        );
+        for path in [&plain_path, &rewind_path] {
+            let restored = World::load(path).unwrap();
+            assert_eq!(restored.get(CROP.0, Y, CROP.2), (59 << 4) | 7);
+            assert_eq!(restored.get(CROP.0, Y - 1, CROP.2), (60 << 4) | 7);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn crops_hydrate_and_grow_saplings_become_trees_and_attachments_fall() {
         let path = std::env::temp_dir().join(format!("ir1710-ecology-{}.irw", std::process::id()));
         let _ = fs::remove_file(&path);
