@@ -11820,6 +11820,112 @@ mod h_special_item_transaction_tests {
 #[cfg(test)]
 mod piston_client_animation_tests {
     use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn add026_buffered_chunk_and_delayed_piston_updates_agree_with_fresh_snapshot() {
+        struct BeforeFirstWrite<F> {
+            action: Option<F>,
+            bytes: Vec<u8>,
+        }
+        impl<F: FnOnce()> Write for BeforeFirstWrite<F> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Some(action) = self.action.take() {
+                    action();
+                }
+                self.bytes.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        fn read_destination(bytes: &[u8]) -> [u8; 2] {
+            let mut framed = bytes;
+            let frame = legacy_protocol::read_frame(&mut framed).unwrap();
+            assert!(framed.is_empty(), "single S21");
+            let mut body = frame.as_slice();
+            assert_eq!(legacy_protocol::read_varint(&mut body).unwrap(), 0x21);
+            assert_eq!(&body[..8], &[0, 0, 0, 1, 0, 0, 0, 0]);
+            assert_eq!(body[8], 1, "full column");
+            let mask = u16::from_be_bytes(body[9..11].try_into().unwrap());
+            assert_ne!(mask & (1 << 4), 0, "Y section 4");
+            let section = ((mask & 15).count_ones() as usize) * 4096;
+            assert_eq!(
+                body.len() - 17,
+                u32::from_be_bytes(body[13..17].try_into().unwrap()) as usize
+            );
+            let mut raw = Vec::new();
+            flate2::read::ZlibDecoder::new(&body[17..])
+                .read_to_end(&mut raw)
+                .unwrap();
+            [raw[section], raw[section + 1]]
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-add026-buffered-piston-{}.irw",
+            std::process::id()
+        ));
+        let mut initial = World::new();
+        initial
+            .update_and_save(&path, 15, 64, 0, (33 << 4) | 5)
+            .unwrap();
+        initial.update_and_save(&path, 16, 64, 0, 1 << 4).unwrap();
+        let world = Mutex::new(initial);
+
+        let mut queued = PistonClientUpdates::default();
+        let mut writer = BeforeFirstWrite {
+            action: Some(|| {
+                // This callback runs after the single chunk record is
+                // encoded, before its bytes reach the result buffer.
+                let mut guard = world.try_lock().expect("snapshot releases its world lock");
+                guard.update_and_save(&path, 14, 64, 0, 152 << 4).unwrap();
+                let changed = guard.block_tick(&path, 64).unwrap();
+                let actions = guard.drain_piston_actions();
+                assert_eq!(actions.len(), 1);
+                assert_eq!(actions[0].pos, (15, 64, 0));
+                assert!(actions[0].extending);
+                assert!(queued.advance(&guard, &changed, &actions).iter().all(|e| {
+                    e.id != 0x23
+                        || !matches!(i32::from_be_bytes(e.body[..4].try_into().unwrap()), 16 | 17)
+                }));
+            }),
+            bytes: Vec::new(),
+        };
+        send_chunk_batch(&mut writer, &world, (1, 0), [(1, 0)]).unwrap();
+        assert!(writer.action.is_none());
+        let mut old_view = read_destination(&writer.bytes);
+        assert_eq!(old_view, [1, 0]);
+
+        let mut fresh = Vec::new();
+        send_chunk_batch(&mut fresh, &world, (1, 0), [(1, 0)]).unwrap();
+        let new_view = read_destination(&fresh);
+        assert_eq!(new_view, [34, 1]);
+        let guard = world.into_inner().unwrap();
+        for _ in 0..2 {
+            assert!(queued.advance(&guard, &[], &[]).is_empty());
+        }
+        let mut changed = [false; 2];
+        for event in queued.advance(&guard, &[], &[]) {
+            assert_eq!(event.id, 0x23);
+            let x = i32::from_be_bytes(event.body[..4].try_into().unwrap());
+            if let 16..=17 = x {
+                assert_eq!(&event.body[4..9], &[64, 0, 0, 0, 0]);
+                let index = (x - 16) as usize;
+                assert!(!changed[index]);
+                changed[index] = true;
+                old_view[index] =
+                    legacy_protocol::read_varint(&mut &event.body[9..]).unwrap() as u8;
+            }
+        }
+        assert_eq!(changed, [true; 2]);
+        assert_eq!(old_view, new_view);
+        let restored = World::load(&path).unwrap();
+        assert_eq!(restored.get(15, 64, 0), (33 << 4) | 13);
+        assert_eq!(restored.get(16, 64, 0) >> 4, 34);
+        assert_eq!(restored.get(17, 64, 0), 1 << 4);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn final_block_snapshots_are_delayed_until_client_motion_finishes() {
