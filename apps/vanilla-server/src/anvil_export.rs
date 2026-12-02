@@ -508,6 +508,7 @@ mod tests {
                 None,
             ],
             brew_time: 5,
+            ..Brewer::default()
         };
         let brewers = Brewers::default()
             .staged_update((4, 64, 1), brewer)
