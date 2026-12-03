@@ -66,6 +66,7 @@ mod scoreboard;
 mod security_limits;
 mod server_config;
 mod session_lock;
+mod sounds;
 mod spawn_protection;
 mod spawnpoint;
 mod survival;
@@ -6769,6 +6770,20 @@ fn play(
                             } else {
                                 stack.damage as u16 & 15
                             };
+                            // Vanilla's canPlaceBlockAt aborts when the new
+                            // collision box would overlap the placer itself;
+                            // jumping and placing on the clicked ground face
+                            // must not bury the player in the fresh block.
+                            let hits_placer = physics::block_hits_player(
+                                (nx, ny, nz),
+                                block_id,
+                                metadata,
+                                &PlayerPosition {
+                                    x: location.0,
+                                    y: location.1,
+                                    z: location.2,
+                                },
+                            );
                             if (world::is_placeable(block_id) || block_id == 61)
                                 && w.can_support(nx, ny, nz, (block_id << 4) | metadata)
                                 && block_id != 7
@@ -6776,6 +6791,7 @@ fn play(
                                 && (!matches!(block_id, 50 | 75 | 76)
                                     || torch_attachment_metadata(face).is_some())
                                 && !invalid_chest_merge
+                                && !hits_placer
                                 && w.get(x, y, z) != 0
                                 && w.get(nx, ny, nz) == 0
                                 && near(location, nx, ny, nz)
@@ -6877,7 +6893,24 @@ fn play(
                     if world::in_bounds(nx, ny, nz) {
                         let event = block_change_event(&w, nx, ny, nz);
                         if changed {
+                            // Vanilla plays the block's step-sound place
+                            // sample at the block centre; the 1.7.10 client
+                            // does not synthesize it from C08, so without
+                            // this the placement is silent.
+                            let placed = w.get(nx, ny, nz) >> 4;
+                            let sound = sounds::named_sound_body(
+                                sounds::placement_sound(placed),
+                                nx as f64 + 0.5,
+                                ny as f64 + 0.5,
+                                nz as f64 + 0.5,
+                                1.0,
+                                sounds::placement_pitch((nx, ny, nz)),
+                            )?;
                             hub.broadcast(event);
+                            hub.broadcast(Event {
+                                id: sounds::NAMED_SOUND,
+                                body: sound,
+                            });
                             if let Some(partner) = if matches!(w.get(nx, ny, nz) >> 4, 54 | 146) {
                                 chest_neighbor(&w, (nx, ny, nz))
                             } else {
