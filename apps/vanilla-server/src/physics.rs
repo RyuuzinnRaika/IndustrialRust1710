@@ -425,6 +425,22 @@ pub fn block_hits_player(
     })
 }
 
+/// `World#checkNoEntityCollision` for a set of collidable bodies: vanilla
+/// aborts a placement when the new block's collision box overlaps ANY
+/// entity, not just the placer. Peers (other players) are supplied by the
+/// caller; zero-collision blocks stay placeable because `block_hits_player`
+/// is empty-shaped for them.
+pub fn block_hits_any_entity(
+    cell: (i32, i32, i32),
+    block_id: u16,
+    metadata: u16,
+    entities: &[PlayerPosition],
+) -> bool {
+    entities
+        .iter()
+        .any(|body| block_hits_player(cell, block_id, metadata, body))
+}
+
 /// Reject AABB intersections with solid, half-height and stair shapes.
 pub fn collides(world: &World, position: &PlayerPosition) -> bool {
     let (min_x, max_x, min_z, max_z) = horizontal_box(position);
@@ -1516,6 +1532,29 @@ mod group_b_collision_tests {
                 "id {id} must not hit the placer"
             );
         }
+    }
+
+    /// World#checkNoEntityCollision covers every entity: stone inside a
+    /// second player's body aborts the placement even though the placer is
+    /// clear, while zero-collision blocks never abort however many bodies
+    /// share the cell.
+    #[test]
+    fn any_entity_in_the_cell_aborts_a_solid_placement() {
+        let placer = at(0.5, 64.0, 0.5);
+        let victim_a = at(2.5, 64.0, 0.5);
+        let victim_b = at(3.0, 64.9, 0.5); // edge-grazing AABB
+        let crowd = [victim_a, victim_b];
+        // Stone inside victim_a's cell: a hit even though the placer is clear.
+        assert!(block_hits_any_entity((2, 64, 0), 1, 0, &crowd));
+        // The same placement against an empty neighbouring cell is clear.
+        assert!(!block_hits_any_entity((1, 64, 0), 1, 0, &crowd));
+        assert!(!block_hits_any_entity((2, 64, 0), 1, 0, &[placer]));
+        // Bodies packed into the placer's own cell: a torch has zero
+        // collision volume and stays placeable (vanilla's null box).
+        let packed = [victim_a, victim_b, placer];
+        assert!(!block_hits_any_entity((0, 64, 0), 50, 0, &packed));
+        // An empty entity list is always clear.
+        assert!(!block_hits_any_entity((2, 64, 0), 1, 0, &[]));
     }
 
     #[test]
