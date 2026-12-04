@@ -699,15 +699,26 @@ pub fn safe_setblock_id(name: &str) -> io::Result<u8> {
     Ok(id)
 }
 
+/// How `/setblock` treats the existing block, mirroring the repository's
+/// `oldBlockHandling` extension: `replace` overwrites, `keep` refuses
+/// unless the cell is air, and `destroy` additionally drops the removed
+/// block's items as if it had been harvested with a proper tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetBlockMode {
+    Replace,
+    Keep,
+    Destroy,
+}
+
 pub fn setblock_args(
     coords: [&str; 3],
     block: &str,
     rest: &[&str],
     origin: PlayerPosition,
-) -> io::Result<(i32, i32, i32, u16, bool)> {
+) -> io::Result<(i32, i32, i32, u16, SetBlockMode)> {
     if rest.len() > 2 {
         return Err(invalid(
-            "Usage: /setblock <x> <y> <z> <block> [data] [replace|keep]",
+            "Usage: /setblock <x> <y> <z> <block> [data] [replace|keep|destroy]",
         ));
     }
     let id = safe_setblock_id(block)?;
@@ -720,15 +731,11 @@ pub fn setblock_args(
     if data > 15 || (id == 0 && data != 0) {
         return Err(invalid("invalid block data"));
     }
-    let keep = match rest.get(1).copied().unwrap_or("replace") {
-        "replace" => false,
-        "keep" => true,
-        "destroy" => {
-            return Err(invalid(
-                "destroy mode needs atomic item drops and is not implemented",
-            ))
-        }
-        _ => return Err(invalid("setblock mode must be replace or keep")),
+    let mode = match rest.get(1).copied().unwrap_or("replace") {
+        "replace" => SetBlockMode::Replace,
+        "keep" => SetBlockMode::Keep,
+        "destroy" => SetBlockMode::Destroy,
+        _ => return Err(invalid("setblock mode must be replace, keep or destroy")),
     };
     let coord = |text: &str, from: f64| -> io::Result<i32> {
         let value = relative_coordinate(text, from)?.floor();
@@ -743,7 +750,7 @@ pub fn setblock_args(
     if !(0..=255).contains(&y) {
         return Err(invalid("setblock height must be 0..255"));
     }
-    Ok((x, y, z, (u16::from(id) << 4) | u16::from(data), keep))
+    Ok((x, y, z, (u16::from(id) << 4) | u16::from(data), mode))
 }
 
 /// /clear [player] [item] [data=-1] [maxCount=-1]
@@ -1138,13 +1145,32 @@ mod tests {
                 origin
             )
             .unwrap(),
-            (10, 69, -10, 0x12, true)
+            (10, 69, -10, 0x12, SetBlockMode::Keep)
         );
         assert!(setblock_args(["0", "64", "0"], "chest", &[], origin).is_err());
         assert!(setblock_args(["0", "64", "0"], "137", &[], origin).is_err());
         assert!(setblock_args(["0", "-1", "0"], "stone", &[], origin).is_err());
-        assert!(setblock_args(["0", "64", "0"], "stone", &["0", "destroy"], origin).is_err());
         assert!(setblock_args(["NaN", "64", "0"], "stone", &[], origin).is_err());
+    }
+
+    /// The `destroy` mode parses; callers drop the old block's items with
+    /// the tool-independent harvest table before committing the edit.
+    #[test]
+    fn setblock_destroy_mode_parses_like_the_other_two() {
+        let origin = PlayerPosition {
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        assert_eq!(
+            setblock_args(["0", "64", "0"], "0", &["0", "destroy"], origin).unwrap(),
+            (0, 64, 0, 0, SetBlockMode::Destroy)
+        );
+        assert_eq!(
+            setblock_args(["0", "64", "0"], "stone", &[], origin).unwrap(),
+            (0, 64, 0, 0x10, SetBlockMode::Replace)
+        );
+        assert!(setblock_args(["0", "64", "0"], "stone", &["0", "smash"], origin).is_err());
     }
 
     #[test]

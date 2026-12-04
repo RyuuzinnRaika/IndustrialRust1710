@@ -4101,6 +4101,8 @@ fn play(
                         hardcore,
                         dimension: *session_dimension,
                         mobs,
+                        ground_items,
+                        ground_path,
                         root_world_path,
                         game_rules,
                         difficulty_state: difficulty,
@@ -8659,6 +8661,10 @@ struct PlayerAdminServices<'a> {
     hardcore: bool,
     dimension: dimensions::Dimension,
     mobs: &'a Mutex<Mobs>,
+    /// `/setblock ... destroy` shares the mining path's durable ground-item
+    /// staging so a command never edits the world without its drops.
+    ground_items: &'a Mutex<GroundItems>,
+    ground_path: &'a Path,
     root_world_path: &'a Path,
     game_rules: &'a Mutex<GameRules>,
     difficulty_state: &'a AtomicU8,
@@ -8679,6 +8685,8 @@ fn run_player_admin_command(
         hardcore,
         dimension,
         mobs,
+        ground_items,
+        ground_path,
         root_world_path,
         game_rules,
         difficulty_state,
@@ -8840,10 +8848,10 @@ fn run_player_admin_command(
             let origin = hub
                 .player_position(actor)?
                 .ok_or_else(|| bad("actor not online"))?;
-            let (bx, by, bz, next, keep) = commands::setblock_args([x, y, z], block, rest, origin)?;
+            let (bx, by, bz, next, mode) = commands::setblock_args([x, y, z], block, rest, origin)?;
             let mut state = world.lock().map_err(|_| bad("world mutex poisoned"))?;
             let current = state.get(bx, by, bz);
-            if keep && current != 0 {
+            if mode == commands::SetBlockMode::Keep && current != 0 {
                 return Err(bad("setblock keep requires air"));
             }
             if commands::is_tile_entity_block(current >> 4) {
@@ -8851,11 +8859,54 @@ fn run_player_admin_command(
                     "setblock replacement of TileEntity needs migration support",
                 ));
             }
+            // Destroy mode mirrors mining: stage every drop BEFORE the
+            // world write (world -> ground lock order) and publish only
+            // after the save succeeded, so a failed command never mints
+            // items and a successful one never loses them.
+            let staged = if mode == commands::SetBlockMode::Destroy && current != 0 {
+                let mut drops = Vec::new();
+                if let Some(drop) = survival::destroy_drops(current) {
+                    drops.push(Stack {
+                        id: drop.id,
+                        count: 1,
+                        damage: drop.damage,
+                        nbt: None,
+                    });
+                }
+                if let Some(bonus) = survival::additional_drop(current, (bx, by, bz), clock.ticks())
+                {
+                    drops.push(bonus);
+                }
+                if drops.is_empty() {
+                    None
+                } else {
+                    let ground = ground_items
+                        .lock()
+                        .map_err(|_| bad("ground items lock poisoned"))?;
+                    if !ground.has_capacity_for(drops.len()) {
+                        return Err(bad("setblock destroy needs free ground item slots"));
+                    }
+                    let staged_put =
+                        ground.stage_put_many(&drops, (bx, by, bz), DropSource::BlockBreak)?;
+                    Some((ground, staged_put))
+                }
+            } else {
+                None
+            };
             if !state.update_and_save(world_path, bx, by, bz, next)? {
                 return Err(bad("setblock made no change or coordinates outside world"));
             }
             let event = block_change_event(&state, bx, by, bz);
             drop(state);
+            if let Some((mut ground, staged_put)) = staged {
+                let items = ground.commit_staged_put(ground_path, staged_put)?;
+                drop(ground);
+                for item in items {
+                    for packet in item.spawn() {
+                        hub.broadcast(packet);
+                    }
+                }
+            }
             hub.broadcast_in_dimension_view(
                 *dimension,
                 PlayerPosition {
@@ -9030,6 +9081,10 @@ struct ConsoleGameData {
     difficulty_state: Arc<AtomicU8>,
     difficulty_path: Arc<PathBuf>,
     mobs: Arc<Mutex<Mobs>>,
+    /// `/setblock ... destroy` must be able to mint ground items from the
+    /// host console exactly like an operator in the session loop.
+    ground_items: Arc<Mutex<GroundItems>>,
+    ground_path: Arc<PathBuf>,
     hardcore: bool,
 }
 #[allow(clippy::too_many_arguments)] // Console worker coordinates the explicit shutdown flag.
@@ -9052,6 +9107,8 @@ fn start_clock_console(
         difficulty_state,
         difficulty_path,
         mobs,
+        ground_items,
+        ground_path,
         hardcore,
     } = game_data;
     let ConsoleAccess {
@@ -9216,11 +9273,11 @@ fn start_clock_console(
                     if [*x, *y, *z].iter().any(|v| v.contains('~')) {
                         return Err(bad("relative setblock requires a player sender"));
                     }
-                    let (bx, by, bz, next, keep) =
+                    let (bx, by, bz, next, mode) =
                         commands::setblock_args([x, y, z], block, rest, PlayerPosition::default())?;
                     let mut state = world.lock().map_err(|_| bad("world mutex poisoned"))?;
                     let current = state.get(bx, by, bz);
-                    if keep && current != 0 {
+                    if mode == commands::SetBlockMode::Keep && current != 0 {
                         return Err(bad("setblock keep requires air"));
                     }
                     if commands::is_tile_entity_block(current >> 4) {
@@ -9228,11 +9285,56 @@ fn start_clock_console(
                             "setblock replacement of TileEntity needs migration support",
                         ));
                     }
+                    // Same stage-before-write, publish-after-save contract
+                    // as the player-side command and survival mining.
+                    let staged = if mode == commands::SetBlockMode::Destroy && current != 0 {
+                        let mut drops = Vec::new();
+                        if let Some(drop) = survival::destroy_drops(current) {
+                            drops.push(Stack {
+                                id: drop.id,
+                                count: 1,
+                                damage: drop.damage,
+                                nbt: None,
+                            });
+                        }
+                        if let Some(bonus) =
+                            survival::additional_drop(current, (bx, by, bz), clock.ticks())
+                        {
+                            drops.push(bonus);
+                        }
+                        if drops.is_empty() {
+                            None
+                        } else {
+                            let ground = ground_items
+                                .lock()
+                                .map_err(|_| bad("ground items lock poisoned"))?;
+                            if !ground.has_capacity_for(drops.len()) {
+                                return Err(bad("setblock destroy needs free ground item slots"));
+                            }
+                            let staged_put = ground.stage_put_many(
+                                &drops,
+                                (bx, by, bz),
+                                DropSource::BlockBreak,
+                            )?;
+                            Some((ground, staged_put))
+                        }
+                    } else {
+                        None
+                    };
                     if !state.update_and_save(&world_path, bx, by, bz, next)? {
                         return Err(bad("setblock made no change or coordinates outside world"));
                     }
                     let event = block_change_event(&state, bx, by, bz);
                     drop(state);
+                    if let Some((mut ground, staged_put)) = staged {
+                        let items = ground.commit_staged_put(&ground_path, staged_put)?;
+                        drop(ground);
+                        for item in items {
+                            for packet in item.spawn() {
+                                hub.broadcast(packet);
+                            }
+                        }
+                    }
                     hub.broadcast_in_dimension_view(
                         dimensions::Dimension::Overworld,
                         PlayerPosition {
@@ -10379,6 +10481,8 @@ fn main() -> io::Result<()> {
             difficulty_state: Arc::clone(&shared_difficulty),
             difficulty_path: Arc::clone(&difficulty_path),
             mobs: Arc::clone(&mobs),
+            ground_items: Arc::clone(&ground_items),
+            ground_path: Arc::clone(&ground_path),
             hardcore,
         },
         Arc::clone(&world),

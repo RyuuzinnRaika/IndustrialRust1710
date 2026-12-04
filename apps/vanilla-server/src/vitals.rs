@@ -1,6 +1,9 @@
 //! Server-owned Minecraft 1.7.10 Survival food and health subset.
 //! Bounded food/exhaustion arithmetic and 20TPS healing/starvation.
-//! Does not yet implement potions, item NBT, food effects or full sprint logic.
+//! Food status effects are server-owned (`food_side_effects`); their ids,
+//! durations and amplifiers were read from the real client's compiled
+//! ItemFish/Potion bytecode (2026-12-05). Full potion brewing, item NBT
+//! and sprint logic are not modeled.
 use crate::inventory::Stack;
 
 /// Legacy, server-authoritative status effects added by consuming food.
@@ -81,8 +84,8 @@ impl Vitals {
             (297, _) => Some((5, 0.6)),     // bread
             (319, _) => Some((3, 0.3)),     // raw pork
             (320, _) => Some((8, 0.8)),     // cooked pork
-            (349, 0 | 1) => Some((2, 0.1)), // cod / salmon
-            (349, 2 | 3) => Some((1, 0.1)), // clownfish / pufferfish (effects TODO)
+            (349, 0 | 1) => Some((2, 0.1)), // cod / salmon raw
+            (349, 2 | 3) => Some((1, 0.1)), // clownfish / pufferfish (pufferfish effects: food_side_effects)
             (350, 0) => Some((5, 0.6)),     // cooked cod
             (350, 1) => Some((6, 0.8)),     // cooked salmon
             (357, _) => Some((2, 0.1)),     // cookie
@@ -91,8 +94,8 @@ impl Vitals {
             (364, _) => Some((8, 0.8)),     // steak
             (365, _) => Some((2, 0.3)),     // raw chicken
             (366, _) => Some((6, 0.6)),     // cooked chicken
-            (367, _) => Some((4, 0.1)),     // rotten flesh (Hunger effect TODO)
-            (375, _) => Some((2, 0.8)),     // spider eye (Poison effect TODO)
+            (367, _) => Some((4, 0.1)),     // rotten flesh (Hunger effect: food_side_effects)
+            (375, _) => Some((2, 0.8)),     // spider eye (Poison effect: food_side_effects)
             (391, _) => Some((3, 0.6)),     // carrot
             (392, _) => Some((1, 0.3)),     // potato
             (393, _) => Some((5, 0.6)),     // baked potato

@@ -296,6 +296,14 @@ pub fn additional_drop(block: u16, pos: (i32, i32, i32), tick: u64) -> Option<St
     })
 }
 
+/// `/setblock <x> <y> <z> <block> destroy`: vanilla's `World#destroyBlock`
+/// drops the removed block exactly as if a properly equipped harvest had
+/// occurred, regardless of the actor's tool or hand. Blocks absent from the
+/// harvest table (air, bedrock, water, unknown ids) drop nothing.
+pub fn destroy_drops(block: u16) -> Option<BlockDrop> {
+    rule(block).and_then(|spec| spec.drop)
+}
+
 /// Server-authoritative minimum for breaking a known block; tick quantized,
 /// 30 game ticks × hardness / speed if harvestable, otherwise 100 × hardness.
 /// Not all environmental penalties of vanilla 1.7.10 are modeled.
@@ -703,6 +711,37 @@ mod tests {
             count: 1,
             nbt: None,
         })
+    }
+
+    /// `/setblock ... destroy` harvests with the table's drop even when no
+    /// tool could mine the block by hand, and never mints items for blocks
+    /// vanilla drops nothing for (glass, bedrock, air).
+    #[test]
+    fn destroy_drops_follow_the_table_without_a_tool_gate() {
+        assert_eq!(
+            destroy_drops(16), // stone
+            Some(BlockDrop { id: 4, damage: 0 })
+        );
+        assert_eq!(
+            destroy_drops(256), // coal ore
+            Some(BlockDrop { id: 263, damage: 0 })
+        );
+        assert_eq!(
+            destroy_drops(32), // grass -> dirt
+            Some(BlockDrop { id: 3, damage: 0 })
+        );
+        assert_eq!(
+            destroy_drops((59 << 4) | 7), // mature wheat -> wheat item
+            Some(BlockDrop { id: 296, damage: 0 })
+        );
+        assert_eq!(
+            destroy_drops(59 << 4), // immature wheat -> seeds
+            Some(BlockDrop { id: 295, damage: 0 })
+        );
+        for raw in [320u16, 112, 0] {
+            // glass, bedrock, air
+            assert_eq!(destroy_drops(raw), None, "raw {raw} must drop nothing");
+        }
     }
     #[test]
     fn s03_all_five_tool_materials_have_legacy_speed_tier_and_durability() {
