@@ -65,12 +65,17 @@ an offline-mode player gets permission denied for `/give`, `/tp`,
   player inventory items; Ender Chest and external storage remain untouched.
   `maxCount=0` is read-only counting. Writes are owned, saved and resynced
   by the target player's session.
-- `/setblock <x> <y> <z> <block> [data=0] [replace|keep]`: accepts
+- `/setblock <x> <y> <z> <block> [data=0] [replace|keep|destroy]`: accepts
   absolute coordinates from console; in-game OPs may use `~` offsets.
   This phase intentionally supports a curated whitelist of ordinary terrain
-  blocks and numeric IDs only. It rejects overwriting existing TileEntities,
-  blocks requiring live tile data, and `destroy` mode (drops are not yet
-  transaction-safe). The world is saved before a Protocol 5 block-change packet
+  blocks and numeric IDs only. It rejects overwriting existing TileEntities
+  and blocks requiring live tile data. `destroy` drops the removed block the
+  way a properly equipped harvest would (stone yields cobblestone, mature
+  wheat yields wheat) plus the same deterministic bonus drops as survival
+  mining; drops are staged before the world save and published only after
+  it, so a failed command mints no items and a successful one loses none.
+  Blocks with no harvest drop (glass, bedrock, fire) mint nothing.
+  The world is saved before a Protocol 5 block-change packet
   reaches players in the same dimension.
 - No target selectors such as `@a` or `@p` yet; name-only targets are used.
 
