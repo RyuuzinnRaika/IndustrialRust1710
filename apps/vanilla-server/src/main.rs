@@ -2712,6 +2712,24 @@ fn play(
                 pending_movement_broadcast = None;
             }
         }
+        // Vanilla integrates mining speed from the environment of each game
+        // tick. While a dig is active, feed the player's current airborne/
+        // submerged state into the progress accumulator at loop cadence so a
+        // penalty only discounts the wall time actually spent in that state
+        // (jump-mining, bobbing in water), never the whole dig retroactively.
+        if let Some(dig) = mining.as_mut() {
+            let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
+            let (submerged, grounded) = mining_environment(&terrain, player);
+            drop(terrain);
+            dig.accumulate(
+                Instant::now(),
+                survival::environment_penalty_with_affinity(
+                    submerged,
+                    grounded,
+                    survival::helmet_has_aqua_affinity(inventory.mining_helmet()),
+                ),
+            );
+        }
         if now_tick > last_map_tick && now_tick.is_multiple_of(4) {
             last_map_tick = now_tick;
             if let Some(Stack {
