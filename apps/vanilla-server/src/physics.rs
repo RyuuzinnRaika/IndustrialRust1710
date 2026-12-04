@@ -441,6 +441,107 @@ pub fn block_hits_any_entity(
         .any(|body| block_hits_player(cell, block_id, metadata, body))
 }
 
+/// Vanilla `Entity#pushOutOfBlocks` for server-simulated bodies: when a
+/// solid block appears INSIDE an entity (a piston head sweeping into its
+/// cell, a late world edit), the waypoint mover rejects every candidate
+/// and the body would freeze inside the stone. Return the shortest
+/// translation that leaves the body fully clear — nearest face first,
+/// rising onto a block top only when that vertical escape is the shortest
+/// validated one. Downward escapes are never chosen: pushing a body under
+/// the floor or into the void is not a vanilla outcome. When no single
+/// escape is immediately clear (a body sealed in stone) return the nearest
+/// face push; applying this once per tick converges the way vanilla's
+/// repeated per-tick motion push does. `None` means the body already has
+/// clearance. This is the mob-side safety net; player positions remain
+/// client-authoritative and placement itself is already gated by
+/// `block_hits_any_entity`.
+pub fn push_out_of_block_sized(
+    world: &World,
+    position: &PlayerPosition,
+    half_width: f64,
+    height: f64,
+) -> Option<PlayerPosition> {
+    if !position.is_valid() || !half_width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    let (x, y, z) = (position.x, position.y, position.z);
+    let (bx0, bx1) = (x - half_width, x + half_width);
+    let (by0, by1) = (y, y + height);
+    let (bz0, bz1) = (z - half_width, z + half_width);
+    let min_x = (bx0 + EPS).floor() as i32;
+    let max_x = (bx1 - EPS).floor() as i32;
+    let min_y = (by0 + EPS).floor() as i32;
+    let max_y = (by1 - EPS).floor() as i32;
+    let min_z = (bz0 + EPS).floor() as i32;
+    let max_z = (bz1 - EPS).floor() as i32;
+    // A greedy nearest-face push can land the body inside a DIFFERENT
+    // block (lift 0.3 out of the floor, still buried in the slab above).
+    // Validate each candidate against the real collision test and take the
+    // shortest fully-clear escape; only when nothing is immediately free
+    // (a mob sealed in bedrock) fall back to the nearest face, which keeps
+    // converging on later ticks the way vanilla's repeated push does.
+    let mut clear: Option<(f64, PlayerPosition)> = None;
+    let mut nearest: Option<(f64, PlayerPosition)> = None;
+    for cx in min_x..=max_x {
+        for cy in min_y..=max_y {
+            for cz in min_z..=max_z {
+                for shape in shapes_at(world, cx, cy, cz) {
+                    let (sx0, sx1) = (cx as f64 + shape.x0, cx as f64 + shape.x1);
+                    let (sy0, sy1) = (cy as f64 + shape.y0, cy as f64 + shape.y1);
+                    let (sz0, sz1) = (cz as f64 + shape.z0, cz as f64 + shape.z1);
+                    let ox = bx1.min(sx1) - bx0.max(sx0);
+                    let oy = by1.min(sy1) - by0.max(sy0);
+                    let oz = bz1.min(sz1) - bz0.max(sz0);
+                    if ox <= EPS || oy <= EPS || oz <= EPS {
+                        continue; // plane-touching is not penetration
+                    }
+                    // Distance to each separating face. The vertical
+                    // escape only ever lifts the body onto the block top;
+                    // pushing down under the floor is not vanilla.
+                    let faces: [(f64, i8); 5] = [
+                        (bx1 - sx0, 0),
+                        (sx1 - bx0, 1),
+                        (bz1 - sz0, 2),
+                        (sz1 - bz0, 3),
+                        (sy1 - by0, 4),
+                    ];
+                    for (distance, face) in faces {
+                        if distance <= EPS {
+                            continue;
+                        }
+                        let slack = distance + 1e-3;
+                        let escape = match face {
+                            0 => PlayerPosition { x: x - slack, y, z },
+                            1 => PlayerPosition { x: x + slack, y, z },
+                            2 => PlayerPosition { x, y, z: z - slack },
+                            3 => PlayerPosition { x, y, z: z + slack },
+                            _ => PlayerPosition { x, y: y + slack, z },
+                        };
+                        if !escape.is_valid() {
+                            continue;
+                        }
+                        if nearest.is_none_or(|(best, _)| distance < best) {
+                            nearest = Some((distance, escape));
+                        }
+                        if collides_sized(world, &escape, half_width, height) {
+                            continue;
+                        }
+                        if clear.is_none_or(|(best, _)| distance < best) {
+                            clear = Some((distance, escape));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    clear.or(nearest).map(|(_, escape)| escape)
+}
+
+/// Player-sized convenience wrapper around `push_out_of_block_sized`.
+pub fn push_out_of_block(world: &World, position: &PlayerPosition) -> Option<PlayerPosition> {
+    push_out_of_block_sized(world, position, HALF_WIDTH, HEIGHT)
+}
+
 /// Reject AABB intersections with solid, half-height and stair shapes.
 pub fn collides(world: &World, position: &PlayerPosition) -> bool {
     let (min_x, max_x, min_z, max_z) = horizontal_box(position);
@@ -1571,5 +1672,56 @@ mod group_b_collision_tests {
         // Open trapdoor (meta 4) has a walk-through pose at feet height.
         assert!(!block_hits_player((0, 64, 0), 96, 4, &pose));
         assert!(block_hits_player((0, 64, 0), 96, 0, &pose));
+    }
+
+    /// Vanilla `Entity#pushOutOfBlocks`: a body inside a solid face-nudges
+    /// out along the shortest escape and never deeper; a clear body is
+    /// left alone.
+    #[test]
+    fn a_buried_body_is_nudged_to_the_nearest_free_face() {
+        let mut world = World::new();
+        world.import_block(0, 64, 0, 1 << 4).unwrap(); // full stone
+                                                       // Body buried east-of-centre in the column: the +X face is nearer.
+        let buried = at(0.55, 64.0, 0.5);
+        assert!(collides(&world, &buried));
+        let pushed = push_out_of_block(&world, &buried).expect("stone must push the body out");
+        assert!(
+            pushed.x > 1.0,
+            "must exit east of the column, got {pushed:?}"
+        );
+        assert_eq!(pushed.y, 64.0, "horizontal escape must not change height");
+        assert_eq!(pushed.z, 0.5);
+        assert!(!collides(&world, &pushed));
+        // A body standing clear is untouched.
+        assert_eq!(push_out_of_block(&world, &at(0.5, 64.0, 2.5)), None);
+        // A body exactly at the centre ties; either full face is a legal
+        // escape, but the result must be clear and level.
+        let centred = push_out_of_block(&world, &at(0.5, 64.0, 0.5)).expect("centre must escape");
+        assert!(!collides(&world, &centred));
+        assert_eq!(centred.y, 64.0);
+    }
+
+    /// A piston head sweeping into the feet cell lifts a mob onto the
+    /// plate; a block at head height pushes horizontally and is never an
+    /// excuse to shove the body downward.
+    #[test]
+    fn vertical_escapes_lift_only_and_head_blocks_push_sideways() {
+        let mut world = World::new();
+        world.import_block(0, 64, 0, 44 << 4).unwrap(); // lower slab
+                                                        // Feet 0.3 inside the slab top: the shortest validated escape is
+                                                        // standing up onto the slab, never down through the floor.
+        let sunk = at(0.5, 64.2, 0.5);
+        assert!(collides(&world, &sunk));
+        let escaped = push_out_of_block(&world, &sunk).expect("slab must push the feet out");
+        assert!(!collides(&world, &escaped));
+        assert!(escaped.y > 64.5, "must stand up onto the slab: {escaped:?}");
+
+        let mut world = World::new();
+        world.import_block(0, 65, 0, 1 << 4).unwrap(); // stone at head height
+        let ducked = at(0.5, 64.2, 0.5);
+        assert!(collides(&world, &ducked));
+        let pushed = push_out_of_block(&world, &ducked).expect("head block must push out");
+        assert_eq!(pushed.y, 64.2, "head-height block pushes horizontally only");
+        assert!(!collides(&world, &pushed));
     }
 }
