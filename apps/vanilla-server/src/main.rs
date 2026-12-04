@@ -6903,8 +6903,8 @@ fn play(
                                 nx as f64 + 0.5,
                                 ny as f64 + 0.5,
                                 nz as f64 + 0.5,
-                                1.0,
-                                sounds::placement_pitch((nx, ny, nz)),
+                                sounds::placement_volume(placed),
+                                sounds::placement_pitch(placed),
                             )?;
                             hub.broadcast(event);
                             hub.broadcast(Event {
