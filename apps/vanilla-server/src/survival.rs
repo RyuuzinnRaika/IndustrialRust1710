@@ -435,8 +435,24 @@ pub struct MiningProgress {
     /// environment penalty. A Haste effect gained, or Efficiency re-evaluated,
     /// partway through a dig must never retroactively shorten this baseline.
     minimum: Duration,
-    /// Combined classic underwater/head and airborne mining penalty.
+    /// Combined classic underwater/head and airborne mining penalty currently
+    /// in force. Vanilla integrates mining speed per game tick from the
+    /// environment of that tick, so this value is refreshed, not fixed.
     penalty: u32,
+    /// Wall-clock time discounted from the dig because segments ran under a
+    /// penalty > 1: every penalized segment of length `dt` at factor `p`
+    /// contributes `dt - dt / p` work shortfall. Weighted progress is the raw
+    /// elapsed time minus this shortfall.
+    shortfall: Duration,
+    /// Instant up to which `shortfall` has been integrated.
+    checkpoint: Instant,
+    /// `started` as recorded at construction. The un-integrated lead window
+    /// is `initial_started - started`, i.e. exactly the time fixtures add by
+    /// rewinding `started`; zero in production where `started` never moves.
+    initial_started: Instant,
+    /// Environment penalty in force when the dig began. The un-integrated
+    /// lead window is valued at this penalty.
+    start_penalty: u32,
 }
 impl MiningProgress {
     /// Normal grounded/dry entry point for earlier unit test callers.
@@ -494,23 +510,66 @@ impl MiningProgress {
         modifiers: &MiningModifiers,
     ) -> Option<Self> {
         let (minimum, _) = mine_rule_with_modifiers(block, held, modifiers)?;
+        let penalty = environment_penalty_with_affinity(
+            modifiers.head_submerged,
+            modifiers.on_ground,
+            modifiers.aqua_affinity,
+        );
+        let started = Instant::now();
         Some(Self {
             target,
-            started: Instant::now(),
+            started,
             block,
             tool: held,
             minimum,
-            penalty: environment_penalty_with_affinity(
-                modifiers.head_submerged,
-                modifiers.on_ground,
-                modifiers.aqua_affinity,
-            ),
+            penalty,
+            shortfall: Duration::ZERO,
+            checkpoint: started,
+            initial_started: started,
+            start_penalty: penalty,
         })
     }
     /// A Protocol 5 client sends only Start for blocks destroyed in its
     /// first mining tick. The shared finish path must commit these immediately.
     pub fn is_instant(&self) -> bool {
         self.minimum.saturating_mul(self.penalty) <= Duration::from_millis(50)
+    }
+
+    /// Integrate the environment penalty over the time already elapsed. The
+    /// server session loop calls this once per tick (~50ms) while a dig is
+    /// active, mirroring vanilla's per-tick speed integration: a segment of
+    /// wall time `dt` spent under penalty `p` only earns `dt / p` of break
+    /// progress, so the unearned part is recorded as a shortfall. Feeding
+    /// live environment changes here is what makes a jump at the finish (or
+    /// a dig that begins mid-jump and lands) cost only the seconds actually
+    /// spent airborne, instead of multiplying the entire dig.
+    pub fn accumulate(&mut self, now: Instant, penalty: u32) {
+        let penalty = penalty.max(1);
+        let now = now.max(self.checkpoint);
+        let segment = now.saturating_duration_since(self.checkpoint);
+        self.shortfall = self
+            .shortfall
+            .saturating_add(segment.saturating_sub(segment / self.penalty.max(1)));
+        self.checkpoint = now;
+        self.penalty = penalty;
+    }
+
+    /// Weighted break progress so far: raw elapsed wall time minus every
+    /// discounted penalized segment, including the tail since the last
+    /// `accumulate` call, valued under the penalty last known to be in force.
+    fn weighted_elapsed(&self, now: Instant) -> Duration {
+        let elapsed = now.saturating_duration_since(self.started);
+        // Segment from checkpoint forward (or to now) at the live penalty.
+        let tail = now.saturating_duration_since(self.checkpoint);
+        let tail_shortfall = tail.saturating_sub(tail / self.penalty.max(1));
+        // Lead window: time a fixture added by rewinding `started` before
+        // any accumulate call; zero in production where started never moves.
+        let lead = self.initial_started.saturating_duration_since(self.started);
+        let lead_shortfall = lead.saturating_sub(lead / self.start_penalty.max(1));
+        elapsed
+            .saturating_sub(self.shortfall)
+            .saturating_sub(tail_shortfall)
+            .saturating_sub(lead_shortfall)
     }
 
     /// Consume the attempt exactly once. The held tool must remain unchanged
@@ -586,23 +645,23 @@ impl MiningProgress {
             return None;
         }
         let (at_finish, result) = mine_rule_with_modifiers(current, held, modifiers)?;
-        // An in-flight dig can only be slowed, never sped up, by a modifier
-        // change: losing Haste lengthens the requirement, gaining it does not
-        // shorten the time already committed at Start.
-        let required = self
-            .minimum
-            .saturating_mul(self.penalty)
-            .max(at_finish.saturating_mul(environment_penalty_with_affinity(
-                modifiers.head_submerged,
-                modifiers.on_ground,
-                modifiers.aqua_affinity,
-            )));
+        // Vanilla integrates mining speed from the CURRENT environment at
+        // every game tick; it never multiplies the whole dig by whatever the
+        // player's state happens to be at the finish instant. Re-deriving an
+        // airborne/water penalty at the finish packet and retroactively
+        // applying it refused legitimate digs: a grounded 1.2s dirt dig
+        // (needs 0.75s) was rejected and the block re-sent whenever the
+        // finish landed one tick into a jump. The accumulator therefore
+        // discounts only the wall time actually spent under a penalty, and
+        // the finish may only lengthen the BASE (Haste/Efficiency loss).
+        let required = self.minimum.max(at_finish);
         // Vanilla reports completion in 20TPS client ticks, while start and
         // finish are timestamped by independently scheduled server socket polls.
         // Up to two ticks of phase/poll skew must not reject a legitimate finish.
         // Preserve at least one full server tick for non-instant blocks so an
         // immediate forged Finish cannot mine a short-duration block for free.
-        mining_elapsed_is_legal(self.started.elapsed(), required).then_some(result)
+        let weighted = self.weighted_elapsed(Instant::now());
+        mining_elapsed_is_legal(weighted, required).then_some(result)
     }
 }
 
@@ -616,7 +675,10 @@ fn environment_penalty(head_submerged: bool, on_ground: bool) -> u32 {
     environment_penalty_with_affinity(head_submerged, on_ground, false)
 }
 
-fn environment_penalty_with_affinity(
+/// Combined classic underwater/head and airborne mining penalty for the
+/// current tick. Public so the session loop can feed the live environment
+/// into `MiningProgress::accumulate` every tick.
+pub fn environment_penalty_with_affinity(
     head_submerged: bool,
     on_ground: bool,
     aqua_affinity: bool,
@@ -1104,34 +1166,93 @@ mod tests {
 
     #[test]
     fn s03_negative_tool_damage_cannot_bypass_environment_mining_penalties() {
-        // Invalid durability is bare-hand mining even if the player starts
-        // submerged and becomes airborne before the finish packet arrives.
+        // Invalid durability is bare-hand mining. A dig that STARTS submerged
+        // carries the x5 penalty, but a jump at the finish instant must not
+        // retroactively multiply the whole dig by the finish-only x25 state.
         let target = (-3, 63, 5);
         let block = 1_u16 << 4;
         let bare_minimum = mine_rule(block, None).unwrap().0;
         for damage in [i16::MIN, -1] {
             let malformed = stack(270, damage);
-            let mut early =
+            let mut too_fast =
                 MiningProgress::start_with_environment(target, block, malformed, true, true)
                     .unwrap();
-            early.started = Instant::now() - bare_minimum.saturating_mul(5);
+            too_fast.started = Instant::now() - bare_minimum;
             assert!(
-                early
+                too_fast
                     .finish_with_environment(target, block, malformed, true, false)
                     .is_none(),
-                "invalid damage {damage} bypassed the airborne penalty"
+                "invalid damage {damage} bypassed the underwater x5 penalty"
             );
 
             let mut complete =
                 MiningProgress::start_with_environment(target, block, malformed, true, true)
                     .unwrap();
-            complete.started = Instant::now() - bare_minimum.saturating_mul(25);
+            complete.started = Instant::now() - bare_minimum.saturating_mul(5);
             assert_eq!(
                 complete.finish_with_environment(target, block, malformed, true, false),
                 mine_rule(block, None).map(|(_, result)| result),
                 "invalid damage {damage} changed the bare-hand harvest result"
             );
         }
+    }
+
+    #[test]
+    fn airborne_at_the_finish_instant_does_not_reject_a_grounded_dig() {
+        // Reported bug: hopping while mining made blocks reappear. A grounded
+        // dig completed at its normal duration must succeed even if the
+        // finish packet happens while the player is airborne.
+        let target = (10, 63, 10);
+        let block = 3_u16 << 4; // dirt, hand-harvestable
+        let minimum = mine_rule(block, None).unwrap().0;
+        let mut dig =
+            MiningProgress::start_with_environment(target, block, None, false, true).unwrap();
+        dig.started = Instant::now() - minimum;
+        assert_eq!(
+            dig.finish_with_environment(target, block, None, false, false),
+            mine_rule(block, None).map(|(_, result)| result),
+            "a jump at the finish instant must not retroactively apply the x5 airborne penalty"
+        );
+    }
+
+    #[test]
+    fn finish_mid_jump_charges_only_the_airborne_milliseconds() {
+        // The production bug: the session loop ticks the jump penalty in
+        // right before the finish packet arrives. Weighted progress must
+        // discount only the airborne segment, not multiply the whole dig.
+        let target = (7, 63, 7);
+        let block = 3_u16 << 4; // dirt, hand-harvestable
+        let minimum = mine_rule(block, None).unwrap().0;
+        let mut dig =
+            MiningProgress::start_with_environment(target, block, None, false, true).unwrap();
+        dig.started = Instant::now() - minimum;
+        dig.accumulate(Instant::now(), 5); // loop tick sampled the jump
+        assert!(dig
+            .finish_with_environment(target, block, None, false, false)
+            .is_some());
+    }
+
+    #[test]
+    fn airborne_segments_earn_only_one_fifth_of_wall_time() {
+        // Anti-cheat floor of the accumulator: penalized wall time earns
+        // progress at 1/5. A dig that did all but 350ms of the grounded
+        // work then hung airborne for 400ms has earned less than the
+        // minimum minus the 100ms network slack and must stay rejected.
+        let target = (7, 63, 7);
+        let block = 3_u16 << 4;
+        let minimum = mine_rule(block, None).unwrap().0;
+        let mut dig =
+            MiningProgress::start_with_environment(target, block, None, false, true).unwrap();
+        dig.started = Instant::now()
+            - minimum
+                .saturating_sub(Duration::from_millis(350))
+                .max(Duration::from_millis(50));
+        dig.accumulate(Instant::now(), 5);
+        std::thread::sleep(Duration::from_millis(400));
+        dig.accumulate(Instant::now(), 1);
+        assert!(dig
+            .finish_with_environment(target, block, None, true, true)
+            .is_none());
     }
 
     #[test]
@@ -1209,9 +1330,13 @@ mod tests {
         )
         .unwrap();
         removed.started = Instant::now() - enough;
+        // The penalty committed at Start governs. Taking the helmet off at
+        // the very last tick legitimately finishes at ~1x; multiplying the
+        // whole dig by the helmet-less x5 would reject a real dig. A dig
+        // that STARTED without affinity stays held to the x5 (plain/late).
         assert!(removed
             .finish_with_environment_and_affinity(target, block, held, true, true, false,)
-            .is_none());
+            .is_some());
         let mut equipped_late = MiningProgress::start_with_environment_and_affinity(
             target, block, held, true, true, false,
         )
@@ -1250,9 +1375,17 @@ mod tests {
         let mut enter_water =
             MiningProgress::start_with_environment(target, block, held, false, true).unwrap();
         enter_water.started = Instant::now() - base.saturating_mul(2);
-        assert!(enter_water
-            .finish_with_environment(target, block, held, true, true)
-            .is_none());
+        // A player who mined dry and dove in mid-dig finishes anywhere in the
+        // [1x, 5x] band. A finish at 2x is legitimate; only a finish FASTER
+        // than the fully-grounded 1x base would signal a speed cheat, and the
+        // plain case above rejects that. Rejecting here would re-send a block
+        // the player legitimately broke (the reported "cannot dig" bug).
+        assert_eq!(
+            enter_water
+                .finish_with_environment(target, block, held, true, true)
+                .map(|result| result.drop),
+            mine_rule(block, held).map(|(_, result)| result.drop),
+        );
     }
 
     #[test]

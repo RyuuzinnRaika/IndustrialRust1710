@@ -66,6 +66,7 @@ mod scoreboard;
 mod security_limits;
 mod server_config;
 mod session_lock;
+mod sounds;
 mod spawn_protection;
 mod spawnpoint;
 mod survival;
@@ -2725,6 +2726,24 @@ fn play(
                 last_movement_broadcast = Instant::now();
                 pending_movement_broadcast = None;
             }
+        }
+        // Vanilla integrates mining speed from the environment of each game
+        // tick. While a dig is active, feed the player's current airborne/
+        // submerged state into the progress accumulator at loop cadence so a
+        // penalty only discounts the wall time actually spent in that state
+        // (jump-mining, bobbing in water), never the whole dig retroactively.
+        if let Some(dig) = mining.as_mut() {
+            let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
+            let (submerged, grounded) = mining_environment(&terrain, player);
+            drop(terrain);
+            dig.accumulate(
+                Instant::now(),
+                survival::environment_penalty_with_affinity(
+                    submerged,
+                    grounded,
+                    survival::helmet_has_aqua_affinity(inventory.mining_helmet()),
+                ),
+            );
         }
         if now_tick > last_map_tick && now_tick.is_multiple_of(4) {
             last_map_tick = now_tick;
@@ -6792,6 +6811,20 @@ fn play(
                             } else {
                                 stack.damage as u16 & 15
                             };
+                            // Vanilla's canPlaceBlockAt aborts when the new
+                            // collision box would overlap the placer itself;
+                            // jumping and placing on the clicked ground face
+                            // must not bury the player in the fresh block.
+                            let hits_placer = physics::block_hits_player(
+                                (nx, ny, nz),
+                                block_id,
+                                metadata,
+                                &PlayerPosition {
+                                    x: location.0,
+                                    y: location.1,
+                                    z: location.2,
+                                },
+                            );
                             if (world::is_placeable(block_id) || block_id == 61)
                                 && w.can_support(nx, ny, nz, (block_id << 4) | metadata)
                                 && block_id != 7
@@ -6799,6 +6832,7 @@ fn play(
                                 && (!matches!(block_id, 50 | 75 | 76)
                                     || torch_attachment_metadata(face).is_some())
                                 && !invalid_chest_merge
+                                && !hits_placer
                                 && w.get(x, y, z) != 0
                                 && w.get(nx, ny, nz) == 0
                                 && near(location, nx, ny, nz)
@@ -6900,7 +6934,24 @@ fn play(
                     if world::in_bounds(nx, ny, nz) {
                         let event = block_change_event(&w, nx, ny, nz);
                         if changed {
+                            // Vanilla plays the block's step-sound place
+                            // sample at the block centre; the 1.7.10 client
+                            // does not synthesize it from C08, so without
+                            // this the placement is silent.
+                            let placed = w.get(nx, ny, nz) >> 4;
+                            let sound = sounds::named_sound_body(
+                                sounds::placement_sound(placed),
+                                nx as f64 + 0.5,
+                                ny as f64 + 0.5,
+                                nz as f64 + 0.5,
+                                sounds::placement_volume(placed),
+                                sounds::placement_pitch(placed),
+                            )?;
                             hub.broadcast(event);
+                            hub.broadcast(Event {
+                                id: sounds::NAMED_SOUND,
+                                body: sound,
+                            });
                             if let Some(partner) = if matches!(w.get(nx, ny, nz) >> 4, 54 | 146) {
                                 chest_neighbor(&w, (nx, ny, nz))
                             } else {

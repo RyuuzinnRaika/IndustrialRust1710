@@ -384,6 +384,47 @@ pub fn collides_sized(
     })
 }
 
+/// Vanilla 1.7.10 refuses to create a block whose collision box overlaps the
+/// placing player's own bounding box: `Block#canPlaceBlockAt` only calls
+/// `World#checkNoEntityCollision` when `getCollisionBoundingBox` is non-null,
+/// and a failed check aborts `setBlock`. Without this, jumping and placing on
+/// the clicked ground face embeds the placer inside the new block. Blocks
+/// with no collision volume (torches, signs, flowers, buttons, rails, …)
+/// stay placeable in any pose because `shapes()` is empty for them.
+/// The candidate cell need not be empty here; the caller keeps its own
+/// target-must-be-air requirement.
+pub fn block_hits_player(
+    cell: (i32, i32, i32),
+    block_id: u16,
+    metadata: u16,
+    player: &PlayerPosition,
+) -> bool {
+    if !player.is_valid() {
+        // A corrupt pose cannot be reasoned about; let the caller's own
+        // validation reject the placement rather than guessing a hit.
+        return false;
+    }
+    let (bx, by, bz) = cell;
+    shapes(block_id, metadata).into_iter().any(|shape| {
+        overlap(
+            player.x - HALF_WIDTH,
+            player.x + HALF_WIDTH,
+            bx as f64 + shape.x0,
+            bx as f64 + shape.x1,
+        ) && overlap(
+            player.y,
+            player.y + HEIGHT,
+            by as f64 + shape.y0,
+            by as f64 + shape.y1,
+        ) && overlap(
+            player.z - HALF_WIDTH,
+            player.z + HALF_WIDTH,
+            bz as f64 + shape.z0,
+            bz as f64 + shape.z1,
+        )
+    })
+}
+
 /// Reject AABB intersections with solid, half-height and stair shapes.
 pub fn collides(world: &World, position: &PlayerPosition) -> bool {
     let (min_x, max_x, min_z, max_z) = horizontal_box(position);
@@ -1423,5 +1464,73 @@ mod group_b_collision_tests {
                 z: 0.5
             }
         ));
+    }
+
+    fn at(x: f64, y: f64, z: f64) -> PlayerPosition {
+        PlayerPosition { x, y, z }
+    }
+
+    /// The reported regression: jump, then place on the clicked ground face.
+    /// Vanilla aborts that setBlock because the new box overlaps the placer.
+    #[test]
+    fn jump_placement_at_the_placers_own_pose_is_a_hit() {
+        // Feet still inside the clicked cell's column volume: vanilla's
+        // checkNoEntityCollision aborts setBlock, the item is not consumed.
+        let standing = at(0.5, 64.0, 0.5);
+        let rising = at(0.5, 64.42, 0.5);
+        let falling = at(0.5, 64.785027703789, 0.5);
+        for pose in [standing, rising, falling] {
+            assert!(
+                block_hits_player((0, 64, 0), 1, 0, &pose),
+                "stone at the placer's own cell must abort placement at y={}",
+                pose.y
+            );
+        }
+        // Once the feet clear the cell top (jump apex), the same click is
+        // legal vanilla play: the block is placed and the player lands on it.
+        let apex = at(0.5, 65.249187078745, 0.5);
+        assert!(!block_hits_player((0, 64, 0), 1, 0, &apex));
+        // Head-height cell of the same column is also occupied by the box.
+        assert!(block_hits_player((0, 65, 0), 1, 0, &standing));
+        assert!(block_hits_player((0, 65, 0), 1, 0, &rising));
+        // Apex box 65.249..67.049 spans cells 65..=67 of the own column.
+        assert!(block_hits_player((0, 65, 0), 1, 0, &apex));
+        assert!(block_hits_player((0, 66, 0), 1, 0, &apex));
+        assert!(block_hits_player((0, 67, 0), 1, 0, &apex));
+        assert!(!block_hits_player((0, 68, 0), 1, 0, &apex));
+    }
+
+    #[test]
+    fn placements_outside_the_player_box_and_zero_shape_blocks_are_clear() {
+        let pose = at(0.5, 64.0, 0.5);
+        // Adjacent ground cells remain placeable.
+        assert!(!block_hits_player((1, 64, 0), 1, 0, &pose));
+        assert!(!block_hits_player((0, 64, 1), 1, 0, &pose));
+        // A block placed two cells up (jumping onto it) never touches the box.
+        assert!(!block_hits_player((0, 66, 0), 1, 0, &pose));
+        // Zero-collision blocks (vanilla's null bounding box) stay placeable
+        // at the player's own pose: torch 50, sign 63, flower 37, button 77.
+        for (id, meta) in [(50u16, 0u16), (63, 2), (37, 0), (77, 0), (31, 0), (6, 0)] {
+            assert!(
+                !block_hits_player((0, 64, 0), id, meta, &pose),
+                "id {id} must not hit the placer"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_height_shapes_hit_only_their_own_half() {
+        let pose = at(0.5, 64.0, 0.5);
+        // A lower slab shares the feet cell volume.
+        assert!(block_hits_player((0, 64, 0), 44, 0, &pose));
+        // An upper slab occupies cell y ..y+0.5..y+1 of the same column.
+        assert!(block_hits_player((0, 64, 0), 44, 8, &pose));
+        // A player standing at 64.5 on a slab top: the lower-slab box below
+        // only touches at the plane, so vanilla's strict test stays clear.
+        let on_slab = at(0.5, 64.5, 0.5);
+        assert!(!block_hits_player((0, 64, 0), 44, 0, &on_slab));
+        // Open trapdoor (meta 4) has a walk-through pose at feet height.
+        assert!(!block_hits_player((0, 64, 0), 96, 4, &pose));
+        assert!(block_hits_player((0, 64, 0), 96, 0, &pose));
     }
 }
