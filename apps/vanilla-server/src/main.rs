@@ -6825,6 +6825,24 @@ fn play(
                                     z: location.2,
                                 },
                             );
+                            // World#checkNoEntityCollision tests *every*
+                            // collidable entity, not just the placer: a third
+                            // party must not be able to bury another player
+                            // inside the fresh block. Peers' live foot
+                            // positions come from the session hub; the placer
+                            // is checked above via its authoritative location.
+                            let peers: Vec<PlayerPosition> = hub
+                                .participants()?
+                                .into_iter()
+                                .filter(|(id, _)| *id != entity_id)
+                                .map(|(_, position)| position)
+                                .collect();
+                            let hits_peer = physics::block_hits_any_entity(
+                                (nx, ny, nz),
+                                block_id,
+                                metadata,
+                                &peers,
+                            );
                             if (world::is_placeable(block_id) || block_id == 61)
                                 && w.can_support(nx, ny, nz, (block_id << 4) | metadata)
                                 && block_id != 7
@@ -6833,6 +6851,7 @@ fn play(
                                     || torch_attachment_metadata(face).is_some())
                                 && !invalid_chest_merge
                                 && !hits_placer
+                                && !hits_peer
                                 && w.get(x, y, z) != 0
                                 && w.get(nx, ny, nz) == 0
                                 && near(location, nx, ny, nz)
