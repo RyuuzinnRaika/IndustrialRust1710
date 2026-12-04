@@ -3405,6 +3405,24 @@ impl Mobs {
                 BTreeMap::new()
             };
             for mob in self.entities.values_mut() {
+                // Vanilla Entity#pushOutOfBlocks safety net: when a piston
+                // head sweeps into this mob's cell (or a late edit buries
+                // it), every waypoint candidate below is rejected and the
+                // mob would freeze inside the stone. Nudge it toward the
+                // nearest free face each tick, the way vanilla's repeated
+                // motion push converges. The shared player hull is
+                // deliberate: navigation::advance_step and spider climbing
+                // validate their candidates against physics::collides, so
+                // pushing with the wider spawn hull would fight positions
+                // the mover itself just accepted (a wall-clinging spider).
+                // Ghasts store a center position and the dragon owns a
+                // server orbit; neither has a feet-origin box to translate.
+                if !matches!(mob.kind, Kind::Ghast | Kind::EnderDragon) {
+                    if let Some(pushed) = physics::push_out_of_block(world, &mob.position) {
+                        mob.position = pushed;
+                        events.push(multiplayer::teleport(mob.id, &pushed, 0.0, 0.0));
+                    }
+                }
                 if mob.baby {
                     mob.age_ticks = mob.age_ticks.saturating_add(1);
                     if mob.age_ticks >= 24000 {
@@ -5150,6 +5168,36 @@ mod tests {
         // The old 0.45 half-width stopped at x=0.55; the correct
         // 1.7.10 zombie reaches the wall without tunnelling through it.
         assert!(mobs.entities[&id].position.x > 0.6);
+    }
+
+    /// The per-tick `pushOutOfBlocks` safety net: a mob buried by a late
+    /// world edit (piston head, command) must escape on the next tick and
+    /// publish its teleport instead of freezing inside the stone.
+    #[test]
+    fn a_mob_buried_in_a_fresh_block_is_pushed_out_by_the_tick() {
+        let mut world = World::new();
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::Zombie, at, false);
+        let id = mobs.next_id - 1;
+        world.import_block(0, 64, 0, 1 << 4).unwrap();
+        let events = mobs.tick(21, &world, &[]);
+        let position = mobs.entities[&id].position;
+        assert_ne!(position, at, "buried mob must be nudged, not frozen");
+        assert!(
+            !physics::collides(&world, &position),
+            "push-out left the mob inside stone at {position:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.id == 0x18 && event.body[..4] == id.to_be_bytes()),
+            "push-out publishes an entity teleport"
+        );
     }
 
     #[test]
