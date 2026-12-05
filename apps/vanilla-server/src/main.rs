@@ -1454,6 +1454,7 @@ fn periodic_effect_interval(kind: u8, amplifier: u8) -> u64 {
     let base = match kind {
         10 => 50_u64, // regeneration
         19 => 25_u64, // poison
+        20 => 40_u64, // wither
         _ => return u64::MAX,
     };
     (base.checked_shr(u32::from(amplifier)).unwrap_or(0)).max(1)
@@ -2234,6 +2235,17 @@ fn play(
                         packet.push(removed_kind);
                         send(s, 0x1e, &packet)?;
                     }
+                } else if commands::instant_effect_kind(kind) {
+                    // 6/7/23 apply once and are never stored or expired.
+                    // Save before the client sees the new health so a crash
+                    // cannot resurrect a command-granted heal.
+                    vitals.apply_instant(kind, amplifier);
+                    player.save_state_in_dimension(
+                        player_path,
+                        *vitals,
+                        session_dimension.protocol_id() as i32,
+                    )?;
+                    send(s, 0x06, &health_packet(*vitals))?;
                 } else {
                     let now = clock.ticks();
                     active_effects.retain(|old| old.kind != kind);
@@ -3143,13 +3155,9 @@ fn play(
                     vitals.apply_hunger_effect_tick(effect.amplifier);
                 }
                 if now_tick >= effect.next_periodic && now_tick < effect.expires_at {
-                    let amount = f32::from(effect.amplifier) + 1.0;
-                    if effect.kind == 10 {
-                        vitals.health = (vitals.health + amount).min(20.0);
-                    }
-                    if effect.kind == 19 {
-                        vitals.health = (vitals.health - amount).max(1.0);
-                    }
+                    // Periodic heal/damage rules live in Vitals: regen heals,
+                    // poison floors at 1 HP, wither is lethal.
+                    vitals.apply_periodic(effect.kind, effect.amplifier);
                     effect.next_periodic = now_tick
                         .saturating_add(periodic_effect_interval(effect.kind, effect.amplifier));
                 }
