@@ -2623,7 +2623,8 @@ mod redstone_regression_tests {
     #[test]
     fn pistons_destroy_surface_redstone_devices_instead_of_moving_them() {
         // These attached redstone blocks are destroyed by a piston push in
-        // vanilla 1.7.10. Their item drops are handled separately.
+        // vanilla 1.7.10. Their item drops are produced by
+        // World::tick_drop_for_change, not by this map-building path.
         for fragile_id in [69u16, 70, 72, 77, 93, 94, 143, 147, 148, 149, 150] {
             assert!(piston_breakable(fragile_id << 4));
             for blocks_before_fragile in [0, 1] {
@@ -2672,7 +2673,8 @@ mod redstone_regression_tests {
     #[test]
     fn pistons_destroy_attached_signs_ladders_tripwire_and_cakes() {
         // Attached and fragile blocks break instead of translating with a
-        // piston. Item-drop generation is not implemented by this change.
+        // piston. Their items are produced by World::tick_drop_for_change
+        // (evaluated pre-tick), matching what a hand harvest would yield.
         for fragile_id in [63u16, 65, 68, 92, 131, 132] {
             assert!(piston_breakable(fragile_id << 4));
             for solids_ahead in [0, 1] {
