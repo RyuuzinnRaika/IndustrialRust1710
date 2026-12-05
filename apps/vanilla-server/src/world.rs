@@ -1388,6 +1388,14 @@ impl World {
                 return crate::survival::additional_drop(old, pos, self.fluid_phase)
                     .map(|stack| WorldDrop { pos, stack });
             }
+            // Tall grass and ferns have no guaranteed block item; the
+            // server's mining path yields at most a probabilistic seed via
+            // additional_drop, so tick/piston destruction shares exactly
+            // that roll instead of silently discarding the potential seed.
+            31 => {
+                return crate::survival::additional_drop(old, pos, self.fluid_phase)
+                    .map(|stack| WorldDrop { pos, stack });
+            }
             _ => return None,
         };
         let stack = crate::inventory::Stack {
@@ -7232,6 +7240,70 @@ mod tests {
             );
             fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn piston_destroyed_tall_grass_follows_the_mining_seed_roll() {
+        // The server's mining oracle (survival::additional_drop) gives a
+        // fern a deterministic 1-in-8 seed roll keyed on cell + tick.
+        // Piston destruction must share that roll: it must drop a seed
+        // where mining would, and must never mint one where mining would
+        // not (so pistons never exceed what a player harvest yields).
+        let mut winner: Option<i32> = None;
+        for ox in 0..64_i32 {
+            let pos = (ox + 1, 64, 0);
+            if crate::survival::additional_drop((31 << 4) | 1, pos, 1).is_some() {
+                winner = Some(ox);
+                break;
+            }
+        }
+        let ox = winner.expect("a fern column yielding a seed within 64 cells");
+
+        let seeded = |ox: i32, meta: u16| -> Vec<(i16, i16)> {
+            let path = std::env::temp_dir().join(format!(
+                "ir1710-piston-grass-{}-{meta}.irw",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&path);
+            let mut world = World::new();
+            // Bushes need dirt/grass soil; the default stone floor would
+            // detach them before the piston arrives.
+            world.import_block(ox + 1, 63, 0, 2 << 4).unwrap();
+            world
+                .update_and_save(&path, ox - 1, 64, 0, (69 << 4) | 13)
+                .unwrap();
+            world
+                .update_and_save(&path, ox, 64, 0, (33 << 4) | 5)
+                .unwrap();
+            world
+                .update_and_save(&path, ox + 1, 64, 0, (31 << 4) | meta)
+                .unwrap();
+            world.block_tick(&path, 64).unwrap();
+            assert_eq!(
+                world.get(ox + 1, 64, 0) >> 4,
+                34,
+                "piston head must replace meta {meta}"
+            );
+            let drops: Vec<(i16, i16)> = world
+                .drain_drops()
+                .into_iter()
+                .filter(|drop| drop.pos == (ox + 1, 64, 0))
+                .map(|drop| (drop.stack.id, drop.stack.damage))
+                .collect();
+            fs::remove_file(path).unwrap();
+            drops
+        };
+
+        let drops = seeded(ox, 1);
+        assert!(
+            drops.iter().any(|(id, _)| *id == 295),
+            "fern on a winning roll must drop its seed: {drops:?}"
+        );
+        let control = seeded(ox, 0);
+        assert!(
+            !control.iter().any(|(id, _)| *id == 295),
+            "meta-0 bush must not mint a seed: {control:?}"
+        );
     }
 
     #[test]
