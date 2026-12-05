@@ -1,6 +1,7 @@
 //! B14: bounded, server-authoritative rideable minecart foundation.
-//! Straight/sloped rails, corners and collision guards are supported.
-//! Junction switching, vanilla momentum exchange and durable NBT remain TODO.
+//! Straight/sloped rails, corners, collision guards, powered-rail junction
+//! switching and same-axis momentum exchange are supported. Contents carts
+//! (chest/furnace/hopper/TNT) remain out of scope.
 use crate::multiplayer::{self, Event};
 use crate::physics;
 use crate::player::PlayerPosition;
@@ -182,6 +183,16 @@ struct CartSave {
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, reason)
+}
+
+/// Fold the IEEE negative zero back to +0.0 after velocity division; the
+/// snapshot validator and JSON output should never observe "-0.0".
+fn normalize_zero(value: f64) -> f64 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
 }
 
 #[derive(Clone, Default)]
@@ -468,8 +479,12 @@ impl Minecarts {
         let mut occupied: BTreeMap<_, _> = self
             .carts
             .iter()
-            .map(|(&id, cart)| (id, cart.position))
+            .map(|(&id, cart)| (id, (cart.position, cart.east_west)))
             .collect();
+        // Momentum exchange is applied after the whole pass: two carts
+        // cannot be mutably borrowed at once, and velocities (unlike
+        // positions) cannot create an overlap by being written late.
+        let mut exchanges: Vec<(i32, i32, f64)> = Vec::new();
         for cart in self.carts.values_mut() {
             let steps = now.saturating_sub(cart.last_tick).min(20);
             if steps == 0 {
@@ -507,7 +522,23 @@ impl Minecarts {
                 };
                 let mut next_axis = east_west;
                 let mut next_direction = cart.direction;
-                if id == 66 && (6..=9).contains(&meta) {
+                // Vanilla's junction switch: an ACTIVE powered rail placed in
+                // line with the direction of travel past a curved rail takes
+                // the cart straight through the corner; unpowered, the curve
+                // captures it. The override deliberately skips the
+                // reciprocal-connection rule below - that is exactly what
+                // makes the corner+powered-rail station switch work in 1.7.10.
+                let straight_switch = id == 66 && (6..=9).contains(&meta) && {
+                    let step = advance.signum() as i32;
+                    let ahead = (
+                        current_cell.0 + if east_west { step } else { 0 },
+                        current_cell.1,
+                        current_cell.2 + if east_west { 0 } else { step },
+                    );
+                    let state = world.get(ahead.0, ahead.1, ahead.2);
+                    state >> 4 == 27 && state & 8 != 0
+                };
+                if !straight_switch && id == 66 && (6..=9).contains(&meta) {
                     let center = if east_west {
                         f64::from(current_cell.0) + 0.5
                     } else {
@@ -564,7 +595,8 @@ impl Minecarts {
                     cart.speed = 0.0;
                     break;
                 };
-                if current_cell != next_cell
+                if !straight_switch
+                    && current_cell != next_cell
                     && !tracks_connected(current_cell, id, meta, next_cell, next_id, next_meta)
                 {
                     cart.speed = 0.0;
@@ -582,25 +614,52 @@ impl Minecarts {
                     cart.speed = 0.0;
                     break;
                 }
-                let collision = occupied.iter().any(|(&id, position)| {
-                    id != cart.id
-                        && (position.x - next.x).abs() < 0.9
-                        && (position.y - next.y).abs() < 0.75
-                        && (position.z - next.z).abs() < 0.9
-                });
-                if collision {
+                let hit = occupied
+                    .iter()
+                    .find_map(|(&other_id, (position, other_axis))| {
+                        (other_id != cart.id
+                            && (position.x - next.x).abs() < 0.9
+                            && (position.y - next.y).abs() < 0.75
+                            && (position.z - next.z).abs() < 0.9)
+                            .then_some((other_id, *other_axis))
+                    });
+                if let Some((other_id, other_axis)) = hit {
+                    // Vanilla's equal-mass exchange: two carts sharing a rail
+                    // axis trade velocities along it, so a runner launches a
+                    // parked cart and stops itself. Carts on different axes
+                    // still stop - no velocity swap is safe when one would
+                    // have to leave its rail line - and either way the
+                    // mover never enters the occupied volume.
+                    if other_axis == next_axis {
+                        exchanges.push((cart.id, other_id, cart.speed * f64::from(cart.direction)));
+                    }
                     cart.speed = 0.0;
                     break;
                 }
                 cart.position = next;
                 cart.east_west = next_axis;
                 cart.direction = next_direction;
-                occupied.insert(cart.id, next);
+                occupied.insert(cart.id, (next, next_axis));
             }
             events.push((
                 cart.position,
                 multiplayer::teleport(cart.id, &cart.position, 0.0, 0.0),
             ));
+        }
+        // Apply the deferred velocity swaps. Speed stays signed against each
+        // cart's own direction convention; `-0.0` is normalized so the JSON
+        // snapshot never grows a negative-zero field.
+        for (mover_id, hit_id, mover_velocity) in exchanges {
+            let hit_velocity = self
+                .carts
+                .get(&hit_id)
+                .map_or(0.0, |cart| cart.speed * f64::from(cart.direction));
+            if let Some(hit) = self.carts.get_mut(&hit_id) {
+                hit.speed = normalize_zero(mover_velocity / f64::from(hit.direction));
+            }
+            if let Some(mover) = self.carts.get_mut(&mover_id) {
+                mover.speed = normalize_zero(hit_velocity / f64::from(mover.direction));
+            }
         }
         events
     }
@@ -1142,5 +1201,117 @@ mod tests {
             FIRST_ID
         );
         assert_eq!(carts.cart_for(11), Some(FIRST_ID));
+    }
+
+    /// Vanilla's station switch: the curved rail captures the cart unless an
+    /// ACTIVE powered rail sits directly ahead in the direction of travel,
+    /// which drags the cart straight through the corner. Unpowered, the cart
+    /// takes the branch; powered, it never leaves the straight line.
+    #[test]
+    fn active_powered_rail_ahead_overrides_a_corner() {
+        for (power_bit, expect_straight) in [(0u16, false), (8u16, true)] {
+            let mut world = World::new();
+            // Approach west->corner(7: south+west exits)->straight ahead.
+            world.import_block(-1, 65, 0, (66 << 4) | 1).unwrap();
+            world.import_block(0, 65, 0, (66 << 4) | 7).unwrap();
+            world
+                .import_block(1, 65, 0, (27 << 4) | 1 | power_bit)
+                .unwrap();
+            world
+                .import_block(2, 65, 0, (27 << 4) | 1 | power_bit)
+                .unwrap();
+            // The southern branch, only meaningful in the unpowered case.
+            world.import_block(0, 65, 1, 66 << 4).unwrap();
+            world.import_block(0, 65, 2, 66 << 4).unwrap();
+            let origin = PlayerPosition {
+                x: -0.5,
+                y: 65.5,
+                z: 0.5,
+            };
+            let mut carts = Minecarts::default();
+            carts.place(&world, origin, 0).unwrap();
+            let cart = carts.carts.get_mut(&FIRST_ID).unwrap();
+            cart.speed = 0.4;
+            cart.direction = 1;
+            for tick in 1..=10 {
+                carts.tick(&world, tick);
+            }
+            let result = &carts.carts[&FIRST_ID];
+            if expect_straight {
+                assert!(
+                    result.position.x > 1.5,
+                    "active powered rail must pull the cart straight: {:?}",
+                    result.position
+                );
+                assert_eq!(result.position.z, 0.5, "straight switch drifted laterally");
+            } else {
+                assert!(
+                    (result.position.x - 0.5).abs() < 1e-6,
+                    "unpowered switch must turn at the corner center: {:?}",
+                    result.position
+                );
+                assert!(
+                    result.position.z > 1.5,
+                    "unpowered switch must take the branch: {:?}",
+                    result.position
+                );
+            }
+        }
+    }
+
+    /// Equal-mass momentum exchange: a runner hitting a parked cart on the
+    /// same rail axis launches it and stops itself; the gap never collapses.
+    #[test]
+    fn running_cart_launches_a_parked_one_on_the_same_axis() {
+        let mut world = World::new();
+        for x in 0..8 {
+            world.import_block(x, 65, 0, (66 << 4) | 1).unwrap();
+        }
+        let mut carts = Minecarts::default();
+        carts
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 0.5,
+                    y: 65.5,
+                    z: 0.5,
+                },
+                0,
+            )
+            .unwrap();
+        carts
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 1.7,
+                    y: 65.5,
+                    z: 0.5,
+                },
+                0,
+            )
+            .unwrap();
+        carts.carts.get_mut(&FIRST_ID).unwrap().speed = 0.4;
+        let parked = FIRST_ID + 1;
+        let mut previous_gap = 1.2;
+        for tick in 1..=10 {
+            carts.tick(&world, tick);
+            let runner = &carts.carts[&FIRST_ID];
+            let target = &carts.carts[&parked];
+            let gap = target.position.x - runner.position.x;
+            assert!(gap >= 0.9 - 1e-9, "carts overlapped after tick {tick}");
+            if tick >= 3 {
+                assert!(
+                    target.position.x > 1.7,
+                    "parked cart was never launched: {:?}",
+                    target.position
+                );
+                assert!(gap >= previous_gap - 1e-9 || target.speed > runner.speed);
+            }
+            previous_gap = gap;
+        }
+        assert!(
+            carts.carts[&FIRST_ID].position.x < 1.5,
+            "runner kept rolling past the collision point"
+        );
     }
 }
