@@ -102,11 +102,13 @@ These limits prevent accidental inventory loss and incorrect 1.7.10 block NBT.
   worlds; world collision, capacity, Peaceful and position limits are enforced.
   Entities are saved before the spawn packet is broadcast. Commands from
   the host console require absolute coordinates; verified OP players can
-  use `~` coordinates or omit the position. The optional `dataTag` accepts a
-  validated pre-1.8 subset — `CustomName:"name"` (DataWatcher string 2),
-  `CustomNameVisible:1` (byte 3) and `NoAI:1`, each optionally byte-suffixed
-  (`1b`). Unknown keys are refused rather than ignored, so a typo can never
-  silently drop a tag; this is not full SNBT. Bosses, other NBT payloads,
+  use `~` coordinates or omit the position. The optional `dataTag` is parsed
+  with the full SNBT grammar (nested compounds, lists, typed arrays, `b/s/l/
+  f/d` suffixes, quoted or bare strings with escapes), bounded against hostile
+  input. The command then applies a pre-1.8 key schema: `CustomName:"name"`
+  (DataWatcher string 2), `CustomNameVisible:1` and `NoAI:1`, each any 0/1
+  integer tag. Unknown keys are refused rather than ignored, so a typo can
+  never silently drop a tag. Bosses, other NBT payloads,
   selectors, and entities without existing AI are not yet supported.
 
 These commands share the existing verified-OP level-2 gate and console audit log.
