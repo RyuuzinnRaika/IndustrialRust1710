@@ -2040,6 +2040,8 @@ fn play(
     let mut active_window: u8 = 0;
     let mut active_chest: Option<ChestPosition> = None;
     let mut active_chest_partner: Option<ChestPosition> = None;
+    // Chest minecart container window: keyed by the cart entity id.
+    let mut active_cart: Option<i32> = None;
     let mut active_ender_chest: Option<ChestPosition> = None;
     let mut active_furnace: Option<FurnacePosition> = None;
     let mut active_hopper: Option<HopperPosition> = None;
@@ -2181,6 +2183,7 @@ fn play(
                 }
                 active_window = 0;
                 active_chest = None;
+                active_cart = None;
                 active_ender_chest = None;
                 active_chest_partner = None;
                 active_furnace = None;
@@ -3706,6 +3709,58 @@ fn play(
                             .lock()
                             .map_err(|_| bad("mob mutex poisoned"))?
                             .is_riding(entity_id);
+                    // A chest minecart opens its 27-slot container instead of
+                    // accepting a rider (Java 1.7.10 EntityMinecartChest).
+                    if let Some(slots) = minecarts
+                        .lock()
+                        .map_err(|_| bad("minecarts mutex poisoned"))?
+                        .slots(target_id)
+                    {
+                        let reachable = minecarts
+                            .lock()
+                            .map_err(|_| bad("minecarts mutex poisoned"))?
+                            .cart_position(target_id)
+                            .is_some_and(|at| {
+                                near(
+                                    location,
+                                    at.x.floor() as i32,
+                                    at.y.floor() as i32,
+                                    at.z.floor() as i32,
+                                )
+                            });
+                        if reachable {
+                            active_window = next_window;
+                            next_window = if next_window >= 100 {
+                                1
+                            } else {
+                                next_window + 1
+                            };
+                            active_cart = Some(target_id);
+                            active_chest = None;
+                            active_chest_partner = None;
+                            active_ender_chest = None;
+                            active_furnace = None;
+                            active_hopper = None;
+                            active_device = None;
+                            active_brewer = None;
+                            active_anvil = None;
+                            active_enchant = None;
+                            let opened = window_open::encode(
+                                active_window,
+                                WindowKind::Chest,
+                                "Minecart with Chest",
+                                27,
+                            )?;
+                            send(s, 0x2d, &opened)?;
+                            send(
+                                s,
+                                0x30,
+                                &inventory.chest_window_items(active_window, &slots),
+                            )?;
+                            send(s, 0x2f, &inventory.cursor_packet())?;
+                        }
+                        continue;
+                    }
                     if !already_riding {
                         if let Some(attach) = minecarts
                             .lock()
@@ -3944,6 +3999,73 @@ fn play(
                         }
                     };
                     if let Some((events, dropped)) = boat_break {
+                        for event in events {
+                            hub.broadcast(event);
+                        }
+                        for item in dropped {
+                            for event in item.spawn() {
+                                hub.broadcast(event);
+                            }
+                        }
+                        continue;
+                    }
+                    // Attack also breaks a minecart within reach. Survival
+                    // yields the cart item plus chest contents; Creative only
+                    // destroys the entity. One journal transaction covers the
+                    // cart sidecar and the ground pool, mirroring boats.
+                    let cart_break = {
+                        let mut carts = minecarts
+                            .lock()
+                            .map_err(|_| bad("minecarts mutex poisoned"))?;
+                        let mut staged = carts.clone();
+                        if let Some((events, position, drops)) =
+                            staged.break_cart(target_id, *player)
+                        {
+                            let cart_file = Minecarts::location(world_path);
+                            let journal_path = world_path.with_extension("pending-txn.json");
+                            let dropped = if survival && !drops.is_empty() {
+                                let mut ground = ground_items
+                                    .lock()
+                                    .map_err(|_| bad("ground items mutex poisoned"))?;
+                                if !ground.has_capacity_for(drops.len()) {
+                                    None
+                                } else {
+                                    let at = (
+                                        position.x.floor() as i32,
+                                        position.y.floor() as i32,
+                                        position.z.floor() as i32,
+                                    );
+                                    let (staged_ground, spawned) = ground.stage_put_many(
+                                        &drops,
+                                        at,
+                                        DropSource::BlockBreak,
+                                    )?;
+                                    journal::commit(
+                                        &journal_path,
+                                        &[
+                                            (cart_file.as_path(), staged.encoded()?),
+                                            (ground_path, staged_ground.encoded()?),
+                                        ],
+                                    )?;
+                                    *ground = staged_ground;
+                                    Some(spawned)
+                                }
+                            } else {
+                                journal::commit(
+                                    &journal_path,
+                                    &[(cart_file.as_path(), staged.encoded()?)],
+                                )?;
+                                Some(Vec::new())
+                            };
+                            if dropped.is_some() {
+                                *carts = staged;
+                            }
+                            dropped.map(|spawned| (events, spawned))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((events, dropped)) = cart_break {
                         for event in events {
                             hub.broadcast(event);
                         }
@@ -4465,6 +4587,7 @@ fn play(
                                         active_window = 0;
                                     }
                                     active_chest = None;
+                                    active_cart = None;
                                     active_ender_chest = None;
                                     active_chest_partner = None;
                                     active_furnace = None;
@@ -5765,13 +5888,18 @@ fn play(
                     }
                     continue;
                 }
-                // Minecart item 328 places a bounded rideable cart on rails.
+                // Minecart item 328 places a bounded rideable cart on rails;
+                // chest minecart item 342 places the same cart with a
+                // persistent 27-slot container.
                 if (0..=5).contains(&face)
                     && world::in_bounds(x, y, z)
                     && near(location, x, y, z)
-                    && inventory.held().is_some_and(|item| item.id == 328)
+                    && inventory
+                        .held()
+                        .is_some_and(|item| matches!(item.id, 328 | 342))
                     && inventory.can_place(held)
                 {
+                    let is_chest_cart = inventory.held().is_some_and(|item| item.id == 342);
                     let railway = world.lock().map_err(|_| bad("world mutex poisoned"))?;
                     let position = PlayerPosition {
                         x: f64::from(x) + 0.5,
@@ -5792,9 +5920,11 @@ fn play(
                             None
                         };
                         let mut staged_carts = carts.clone();
+                        let new_id = staged_carts.next_cart_id();
                         let spawned = staged_carts
-                            .place(&railway, position, now_tick)
+                            .place(&railway, position, now_tick, is_chest_cart)
                             .ok_or_else(|| bad("minecart vanished after preflight"))?;
+                        let metadata = new_id.and_then(|id| staged_carts.metadata_event(id));
                         let cart_file = Minecarts::location(world_path);
                         let debited = if let Some(candidate) = candidate {
                             // Survival debit and placement must be one transaction.
@@ -5821,6 +5951,9 @@ fn play(
                             send(s, 0x2f, &inventory.set_slot(inventory.held_slot())?)?;
                         }
                         hub.broadcast_in_view(position, spawned);
+                        if let Some(metadata) = metadata {
+                            hub.broadcast_in_view(position, metadata);
+                        }
                     }
                     continue;
                 }
@@ -6288,6 +6421,7 @@ fn play(
                         next_window + 1
                     };
                     active_chest = None;
+                    active_cart = None;
                     active_ender_chest = None;
                     active_chest_partner = None;
                     active_furnace = Some(pos);
@@ -6332,6 +6466,7 @@ fn play(
                         next_window + 1
                     };
                     active_chest = None;
+                    active_cart = None;
                     active_chest_partner = None;
                     active_ender_chest = Some((x, y, z));
                     active_furnace = None;
@@ -6368,6 +6503,7 @@ fn play(
                     let pos = (x, y, z);
                     active_chest = Some(pos);
                     active_ender_chest = None;
+                    active_cart = None;
                     active_chest_partner = world
                         .lock()
                         .map_err(|_| bad("world mutex poisoned"))
@@ -6423,6 +6559,7 @@ fn play(
                     };
                     active_brewer = Some(pos);
                     active_chest = None;
+                    active_cart = None;
                     active_ender_chest = None;
                     active_chest_partner = None;
                     active_furnace = None;
@@ -6483,6 +6620,7 @@ fn play(
                     };
                     active_device = Some(pos);
                     active_chest = None;
+                    active_cart = None;
                     active_ender_chest = None;
                     active_chest_partner = None;
                     active_furnace = None;
@@ -6533,6 +6671,7 @@ fn play(
                     active_anvil = None;
                     active_enchant = None;
                     active_chest = None;
+                    active_cart = None;
                     active_ender_chest = None;
                     active_chest_partner = None;
                     active_furnace = None;
@@ -6577,6 +6716,7 @@ fn play(
                         next_window + 1
                     };
                     active_chest = None;
+                    active_cart = None;
                     active_ender_chest = None;
                     active_chest_partner = None;
                     active_furnace = None;
@@ -6626,6 +6766,7 @@ fn play(
                         next_window + 1
                     };
                     active_chest = None;
+                    active_cart = None;
                     active_ender_chest = None;
                     active_chest_partner = None;
                     active_furnace = None;
@@ -6657,6 +6798,7 @@ fn play(
                     // Window 0 is always the player's personal 2x2 grid.
                     active_window = next_window;
                     active_chest = None;
+                    active_cart = None;
                     active_ender_chest = None;
                     active_chest_partner = None;
                     active_furnace = None;
@@ -7086,12 +7228,45 @@ fn play(
                     && slot >= 0
                     && mode == 4
                     && matches!(button, 0 | 1)
-                    && (active_window == 0 || active_chest.is_some())
+                    && (active_window == 0 || active_chest.is_some() || active_cart.is_some())
                 {
                     let mut candidate = inventory.clone();
                     let mut staged_chests = None;
+                    let mut staged_carts = None;
                     let mut chest_guard = None;
-                    let removed = if let Some(pos) = active_chest {
+                    let mut removed = None;
+                    if let Some(cart_id) = active_cart {
+                        // Q from a chest-minecart window: the same container
+                        // throw as chest blocks, journaled with the cart file.
+                        let (still_open, original) = {
+                            let carts = minecarts
+                                .lock()
+                                .map_err(|_| bad("minecarts mutex poisoned"))?;
+                            let still_open = carts.cart_position(cart_id).is_some_and(|at| {
+                                near(
+                                    location,
+                                    at.x.floor() as i32,
+                                    at.y.floor() as i32,
+                                    at.z.floor() as i32,
+                                )
+                            });
+                            (still_open, carts.slots(cart_id))
+                        };
+                        if let (true, Some(original)) = (still_open, original) {
+                            let mut next = original.clone();
+                            let drop = candidate.drop_gui_chest_slot(&mut next, slot, button);
+                            if drop.is_some() && original != next {
+                                let carts = minecarts
+                                    .lock()
+                                    .map_err(|_| bad("minecarts mutex poisoned"))?;
+                                let mut staged = carts.clone();
+                                if staged.set_slots(cart_id, &next) {
+                                    staged_carts = Some(staged);
+                                }
+                            }
+                            removed = drop;
+                        }
+                    } else if let Some(pos) = active_chest {
                         let still_open = {
                             let w = world.lock().map_err(|_| bad("world mutex poisoned"))?;
                             w.get(pos.0, pos.1, pos.2) >> 4 == 54
@@ -7103,8 +7278,8 @@ fn play(
                             let guard = chests.lock().map_err(|_| bad("chest lock poisoned"))?;
                             let original = chest_window_state(&guard, pos, active_chest_partner);
                             let mut next = original.clone();
-                            let removed = candidate.drop_gui_chest_slot(&mut next, slot, button);
-                            if removed.is_some() && original != next {
+                            let drop = candidate.drop_gui_chest_slot(&mut next, slot, button);
+                            if drop.is_some() && original != next {
                                 staged_chests = Some(stage_chest_window(
                                     &guard,
                                     pos,
@@ -7113,13 +7288,11 @@ fn play(
                                 )?);
                             }
                             chest_guard = Some(guard);
-                            removed
-                        } else {
-                            None
+                            removed = drop;
                         }
                     } else {
-                        candidate.drop_gui_inventory_slot(slot, button)
-                    };
+                        removed = candidate.drop_gui_inventory_slot(slot, button);
+                    }
                     if let Some(stack) = removed {
                         let mut ground = ground_items
                             .lock()
@@ -7141,6 +7314,10 @@ fn play(
                             if let Some(staged) = staged_chests.as_ref() {
                                 writes.push((chest_path, staged.encoded()?));
                             }
+                            let cart_file = Minecarts::location(world_path);
+                            if let Some(staged) = staged_carts.as_ref() {
+                                writes.push((cart_file.as_path(), staged.encoded()?));
+                            }
                             journal::commit(
                                 &world_path.with_extension("pending-txn.json"),
                                 &writes,
@@ -7151,6 +7328,11 @@ fn play(
                                 (chest_guard.as_mut(), staged_chests)
                             {
                                 **guard = staged;
+                            }
+                            if let Some(staged) = staged_carts {
+                                *minecarts
+                                    .lock()
+                                    .map_err(|_| bad("minecarts mutex poisoned"))? = staged;
                             }
                             accepted = true;
                             drop(ground);
@@ -7368,6 +7550,87 @@ fn play(
                         }
                     }
                     drop(machines);
+                } else if let Some(cart_id) = active_cart {
+                    // Chest-minecart clicks reuse the chest slot engine;
+                    // only the storage (the cart sidecar) differs.
+                    let (still_open, original) = {
+                        let carts = minecarts
+                            .lock()
+                            .map_err(|_| bad("minecarts mutex poisoned"))?;
+                        let still_open = carts.cart_position(cart_id).is_some_and(|at| {
+                            near(
+                                location,
+                                at.x.floor() as i32,
+                                at.y.floor() as i32,
+                                at.z.floor() as i32,
+                            )
+                        });
+                        (still_open, carts.slots(cart_id).unwrap_or_default())
+                    };
+                    let mut changed_slots = original.clone();
+                    let mut candidate = inventory.clone();
+                    let change = if still_open && requested_window {
+                        candidate.chest_click_window(
+                            active_window,
+                            &mut changed_slots,
+                            slot,
+                            button,
+                            mode,
+                        )
+                    } else {
+                        None
+                    };
+                    if change.is_some() {
+                        accepted = true;
+                        let inventory_changed = candidate != *inventory;
+                        let storage_changed = original != changed_slots;
+                        let cart_file = Minecarts::location(world_path);
+                        if inventory_changed && storage_changed {
+                            let mut carts = minecarts
+                                .lock()
+                                .map_err(|_| bad("minecarts mutex poisoned"))?;
+                            let mut staged = carts.clone();
+                            if !staged.set_slots(cart_id, &changed_slots) {
+                                return Err(bad("chest minecart vanished mid-click"));
+                            }
+                            journal::commit(
+                                &world_path.with_extension("pending-txn.json"),
+                                &[
+                                    (inventory_path, candidate.encoded()?),
+                                    (cart_file.as_path(), staged.encoded()?),
+                                ],
+                            )?;
+                            *inventory = candidate;
+                            *carts = staged;
+                        } else if storage_changed {
+                            let mut carts = minecarts
+                                .lock()
+                                .map_err(|_| bad("minecarts mutex poisoned"))?;
+                            let mut staged = carts.clone();
+                            if !staged.set_slots(cart_id, &changed_slots) {
+                                return Err(bad("chest minecart vanished mid-click"));
+                            }
+                            journal::commit(
+                                &world_path.with_extension("pending-txn.json"),
+                                &[(cart_file.as_path(), staged.encoded()?)],
+                            )?;
+                            *carts = staged;
+                        } else if inventory_changed {
+                            candidate.save(inventory_path)?;
+                            *inventory = candidate;
+                        }
+                    }
+                    // A cart destroyed remotely leaves the viewer a valid,
+                    // empty container; every later click re-validates reach
+                    // and the live registry, so no item can be conjured.
+                    response_items = minecarts
+                        .lock()
+                        .map_err(|_| bad("minecarts mutex poisoned"))?
+                        .slots(cart_id)
+                        .map(|slots| inventory.chest_window_items(active_window, &slots))
+                        .unwrap_or_else(|| {
+                            inventory.chest_window_items(active_window, &vec![None; 27])
+                        });
                 } else if let Some(pos) = active_chest {
                     let still_open = {
                         let w = world.lock().map_err(|_| bad("world mutex poisoned"))?;
@@ -7647,6 +7910,7 @@ fn play(
                     // deleting them when the player closes a crafting window.
                     active_window = 0;
                     active_chest = None;
+                    active_cart = None;
                     active_ender_chest = None;
                     active_chest_partner = None;
                     active_furnace = None;
@@ -7814,6 +8078,7 @@ fn play(
                     }
                     active_window = 0;
                     active_chest = None;
+                    active_cart = None;
                     active_chest_partner = None;
                     active_ender_chest = None;
                     active_furnace = None;
