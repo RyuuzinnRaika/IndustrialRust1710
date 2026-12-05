@@ -183,7 +183,9 @@ fn rule(block: u16) -> Option<BlockRule> {
         35 => (0.8, None, 0, false, item(35, damage)),
         87 => (0.4, Some(ToolKind::Pickaxe), 0, false, item(87, 0)),
         88 => (0.5, Some(ToolKind::Shovel), 0, false, item(88, 0)),
-        153 => (3.0, Some(ToolKind::Pickaxe), 0, true, item(153, 0)),
+        // BlockOre special-cases Nether quartz: it yields Item.quartz (406)
+        // directly, unlike iron/gold ore which drop the ore item to smelt.
+        153 => (3.0, Some(ToolKind::Pickaxe), 0, true, item(406, 0)),
         89 => (0.3, None, 0, false, item(348, 0)),
         170 => (0.5, Some(ToolKind::Axe), 0, false, item(170, 0)),
         // Previously absent 1.7.10 blocks were treated as unbreakable.
@@ -742,6 +744,27 @@ mod tests {
             // glass, bedrock, air
             assert_eq!(destroy_drops(raw), None, "raw {raw} must drop nothing");
         }
+    }
+
+    /// Nether quartz ore is the BlockOre special case: it yields the
+    /// quartz item (406), not the ore block, at pickaxe tier 0+.
+    #[test]
+    fn nether_quartz_ore_drops_the_quartz_item_not_itself() {
+        assert_eq!(
+            destroy_drops(153 << 4),
+            Some(BlockDrop { id: 406, damage: 0 })
+        );
+        let pick = Stack {
+            id: 257,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        };
+        assert_eq!(
+            mine_rule(153 << 4, Some(pick)).unwrap().1.drop,
+            Some(BlockDrop { id: 406, damage: 0 })
+        );
+        assert_eq!(mine_rule(153 << 4, None).unwrap().1.drop, None);
     }
     #[test]
     fn s03_all_five_tool_materials_have_legacy_speed_tier_and_durability() {

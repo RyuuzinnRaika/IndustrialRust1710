@@ -525,6 +525,7 @@ fn item_id(name: &str) -> io::Result<i16> {
         "gold_ore" => 14,
         "iron_ore" => 15,
         "coal_ore" => 16,
+        "quartz_ore" => 153,
         "log" => 17,
         "glass" => 20,
         "wool" => 35,
@@ -536,6 +537,7 @@ fn item_id(name: &str) -> io::Result<i16> {
         "obsidian" => 49,
         "command_block" => 137,
         "quartz_block" => 155,
+        "quartz" => 406,
         "iron_shovel" => 256,
         "iron_pickaxe" => 257,
         "iron_axe" => 258,
@@ -682,6 +684,7 @@ pub fn safe_setblock_id(name: &str) -> io::Result<u8> {
         "emerald_ore" => 129,
         "emerald_block" => 133,
         "quartz_block" => 155,
+        "quartz_ore" => 153,
         "stained_hardened_clay" => 159,
         "hay_block" => 170,
         "hardened_clay" => 172,
@@ -690,7 +693,7 @@ pub fn safe_setblock_id(name: &str) -> io::Result<u8> {
             .parse::<u8>()
             .map_err(|_| invalid("unknown legacy block name"))?,
     };
-    if !matches!(id, 0..=5 | 12..=18 | 20 | 22 | 24 | 35 | 41 | 42 | 45 | 49 | 57 | 80 | 82 | 87..=89 | 98 | 103 | 112 | 121 | 129 | 133 | 155 | 159 | 170 | 172 | 173)
+    if !matches!(id, 0..=5 | 12..=18 | 20 | 22 | 24 | 35 | 41 | 42 | 45 | 49 | 57 | 80 | 82 | 87..=89 | 98 | 103 | 112 | 121 | 129 | 133 | 153 | 155 | 159 | 170 | 172 | 173)
     {
         return Err(invalid(
             "setblock only supports non-TileEntity terrain blocks",
