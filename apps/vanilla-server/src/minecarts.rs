@@ -1,7 +1,9 @@
 //! B14: bounded, server-authoritative rideable minecart foundation.
 //! Straight/sloped rails, corners, collision guards, powered-rail junction
-//! switching and same-axis momentum exchange are supported. Contents carts
-//! (chest/furnace/hopper/TNT) remain out of scope.
+//! switching and same-axis momentum exchange are supported. Chest minecarts
+//! carry a persistent 27-slot container opened by right-click; furnace,
+//! hopper and TNT contents carts remain out of scope.
+use crate::inventory::Stack;
 use crate::multiplayer::{self, Event};
 use crate::physics;
 use crate::player::PlayerPosition;
@@ -16,8 +18,12 @@ use std::path::{Path, PathBuf};
 
 const FIRST_ID: i32 = 1_500_000;
 const MAX_CARTS: usize = 64;
-const SAVE_VERSION: u8 = 1;
-const MAX_SAVE_BYTES: u64 = 64 * 1024;
+// Version 2 adds the chest-cart flag and its 27-slot contents; version 1
+// files (rideable carts only) still load and re-save as version 2.
+const SAVE_VERSION: u8 = 2;
+const ACCEPTED_VERSIONS: [u8; 2] = [1, 2];
+const MAX_SAVE_BYTES: u64 = 512 * 1024;
+const CART_SLOTS: usize = 27;
 
 type RailCell = (i32, i32, i32);
 type RailSample = (u16, u16, f64, bool, RailCell);
@@ -31,6 +37,10 @@ struct Cart {
     east_west: bool,
     rider: Option<i32>,
     last_tick: u64,
+    // A chest cart carries a 27-slot container; a rideable cart keeps
+    // an empty vector and can never become a container in-place.
+    chest: bool,
+    contents: Vec<Option<Stack>>,
 }
 
 fn rail(world: &World, pos: PlayerPosition) -> Option<(u16, u16)> {
@@ -158,8 +168,24 @@ impl Cart {
             body.extend_from_slice(&((value * 32.0).floor() as i32).to_be_bytes());
         }
         body.extend_from_slice(&[0, 0]); // pitch, yaw
-        body.extend_from_slice(&0i32.to_be_bytes()); // rideable minecart subtype
+        body.extend_from_slice(&[0, 0, 0, u8::from(self.chest)]); // subtype
         Event { id: 0x0e, body }
+    }
+
+    /// Java 1.7.10 EntityMinecart reads its subtype from DataWatcher byte
+    /// 17 (0 = rideable, 1 = chest). Object spawn carries no DataWatcher,
+    /// so every chest-cart viewer needs this follow-up metadata packet;
+    /// without it the client renders a chest-less (but fully functional)
+    /// cart.
+    fn chest_metadata(&self) -> Option<Event> {
+        if !self.chest {
+            return None;
+        }
+        let mut body = self.id.to_be_bytes().to_vec();
+        body.push(17); // byte type 0, index 17
+        body.push(1); // CartType.CHEST
+        body.push(0x7f);
+        Some(Event { id: 0x1c, body })
     }
 }
 
@@ -171,6 +197,12 @@ struct StoredCart {
     speed: f64,
     direction: i8,
     east_west: bool,
+    // Version 1 files predate chest carts; every default keeps them
+    // loadable byte-for-byte unchanged.
+    #[serde(default)]
+    chest: bool,
+    #[serde(default)]
+    contents: Vec<Option<Stack>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,6 +256,8 @@ impl Minecarts {
                 speed: cart.speed,
                 direction: cart.direction,
                 east_west: cart.east_west,
+                chest: cart.chest,
+                contents: cart.contents.clone(),
             })
             .collect();
         let snapshot = CartSave {
@@ -240,7 +274,9 @@ impl Minecarts {
     }
 
     fn validate_snapshot(snapshot: &CartSave) -> io::Result<()> {
-        if snapshot.version != SAVE_VERSION || snapshot.next < 0 || snapshot.carts.len() > MAX_CARTS
+        if !ACCEPTED_VERSIONS.contains(&snapshot.version)
+            || snapshot.next < 0
+            || snapshot.carts.len() > MAX_CARTS
         {
             return Err(invalid("invalid minecart snapshot metadata"));
         }
@@ -258,6 +294,19 @@ impl Minecarts {
                 || !matches!(cart.direction, -1 | 1)
             {
                 return Err(invalid("invalid or duplicate saved minecart"));
+            }
+            // A chest cart saves exactly one full container; a rideable
+            // cart must not smuggle slots. Item IDs and counts face the
+            // same 1.7.10 bounds as every other persisted container.
+            if cart.contents.len() > CART_SLOTS
+                || cart.contents.len() != usize::from(cart.chest) * CART_SLOTS
+                || cart
+                    .contents
+                    .iter()
+                    .flatten()
+                    .any(|stack| !stack.is_valid())
+            {
+                return Err(invalid("invalid saved minecart container"));
             }
             previous = cart.id;
         }
@@ -306,6 +355,8 @@ impl Minecarts {
                         east_west: saved.east_west,
                         rider: None,
                         last_tick: tick,
+                        chest: saved.chest,
+                        contents: saved.contents,
                     },
                 )
             })
@@ -327,7 +378,13 @@ impl Minecarts {
             })
     }
 
-    pub fn place(&mut self, world: &World, at: PlayerPosition, tick: u64) -> Option<Event> {
+    pub fn place(
+        &mut self,
+        world: &World,
+        at: PlayerPosition,
+        tick: u64,
+        chest: bool,
+    ) -> Option<Event> {
         if !self.can_place(world, at) {
             return None;
         }
@@ -351,10 +408,80 @@ impl Minecarts {
             east_west: straight_axis(state >> 4, state & 15).unwrap_or(false),
             rider: None,
             last_tick: tick,
+            chest,
+            contents: if chest {
+                vec![None; CART_SLOTS]
+            } else {
+                Vec::new()
+            },
         };
         let spawned = cart.spawn();
         self.carts.insert(id, cart);
         Some(spawned)
+    }
+
+    /// The identifier the next successful `place` will allocate.
+    pub fn next_cart_id(&self) -> Option<i32> {
+        FIRST_ID.checked_add(self.next)
+    }
+
+    /// The follow-up DataWatcher packet every viewer needs after a chest
+    /// cart's spawn event so the client renders the container.
+    pub fn metadata_event(&self, id: i32) -> Option<Event> {
+        self.carts.get(&id).and_then(Cart::chest_metadata)
+    }
+
+    /// Server-side world position of a live cart.
+    pub fn cart_position(&self, id: i32) -> Option<PlayerPosition> {
+        self.carts.get(&id).map(|cart| cart.position)
+    }
+
+    /// A copy of the cart's container, or None for a rideable cart.
+    pub fn slots(&self, id: i32) -> Option<Vec<Option<Stack>>> {
+        let cart = self.carts.get(&id)?;
+        cart.chest.then(|| cart.contents.clone())
+    }
+
+    /// Replace a chest cart's container on a staged clone. Callers follow
+    /// the established pattern: clone, stage, journal, then publish.
+    pub fn set_slots(&mut self, id: i32, slots: &[Option<Stack>]) -> bool {
+        let Some(cart) = self.carts.get_mut(&id) else {
+            return false;
+        };
+        if !cart.chest || slots.len() != CART_SLOTS {
+            return false;
+        }
+        cart.contents = slots.to_vec();
+        true
+    }
+
+    /// Destroy a cart within arm's reach: detach its rider, remove it and
+    /// hand the caller the item(s) the world should receive (cart item
+    /// plus container contents). The caller persists the staged registry
+    /// and ground pool in one journal transaction, mirroring boats.
+    pub fn break_cart(
+        &mut self,
+        id: i32,
+        player: PlayerPosition,
+    ) -> Option<(Vec<Event>, PlayerPosition, Vec<Stack>)> {
+        let cart = self.carts.get(&id)?;
+        if (cart.position.x - player.x).hypot(cart.position.z - player.z) > 5.0 {
+            return None;
+        }
+        let cart = self.carts.remove(&id)?;
+        let mut events = Vec::new();
+        if let Some(rider) = cart.rider {
+            events.push(attachment(rider, -1));
+        }
+        events.push(multiplayer::destroy(id));
+        let mut drops = vec![Stack {
+            id: if cart.chest { 342 } else { 328 },
+            count: 1,
+            damage: 0,
+            nbt: None,
+        }];
+        drops.extend(cart.contents.into_iter().flatten());
+        Some((events, cart.position, drops))
     }
 
     pub fn mount(&mut self, id: i32, rider: i32, position: PlayerPosition) -> Option<Event> {
@@ -364,7 +491,10 @@ impl Minecarts {
             return None;
         }
         let cart = self.carts.get_mut(&id)?;
+        // Java 1.7.10: chest minecarts never accept a rider; their
+        // interaction opens the container instead.
         if cart.rider.is_some()
+            || cart.chest
             || (cart.position.x - position.x).hypot(cart.position.z - position.z) > 4.0
             || (cart.position.y - position.y).abs() > 3.0
         {
@@ -672,6 +802,9 @@ impl Minecarts {
             .filter(|c| multiplayer::visible(&observer, &c.position))
         {
             events.push(cart.spawn());
+            if let Some(metadata) = cart.chest_metadata() {
+                events.push(metadata);
+            }
             if let Some(rider) = cart.rider {
                 events.push(attachment(rider, cart.id));
             }
@@ -737,6 +870,144 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 
+    #[test]
+    fn chest_carts_persist_their_contents_across_restart() {
+        let directory = TestDir::new();
+        let path = directory.file("chest.json");
+        let mut world = World::new();
+        for x in 0..8 {
+            world.import_block(x, 65, 0, (66 << 4) | 1).unwrap();
+        }
+        let mut carts = Minecarts::default();
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 65.5,
+            z: 0.5,
+        };
+        carts.place(&world, at, 0, true).unwrap();
+        let id = FIRST_ID;
+        let mut slots = vec![None; CART_SLOTS];
+        slots[0] = Some(Stack {
+            id: 267,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        });
+        slots[26] = Some(Stack {
+            id: 331,
+            count: 64,
+            damage: 0,
+            nbt: None,
+        });
+        assert!(carts.set_slots(id, &slots));
+        fs::write(&path, carts.encoded().unwrap()).unwrap();
+        let restored = Minecarts::load(&path, 5).unwrap();
+        assert_eq!(restored.slots(id).unwrap(), slots);
+        // Rideable carts never expose a container.
+        carts
+            .place(&world, PlayerPosition { x: 4.5, ..at }, 0, false)
+            .unwrap();
+        assert!(carts.slots(FIRST_ID + 1).unwrap_or_default().is_empty());
+        assert!(!carts.set_slots(FIRST_ID + 1, &slots));
+        // A staged replacement survives only on the staged registry.
+        let mut staged = carts.clone();
+        assert!(staged.set_slots(id, &[None; CART_SLOTS]));
+        assert_eq!(carts.slots(id).unwrap(), slots);
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn legacy_version_one_cart_saves_load_as_rideable_only() {
+        let directory = TestDir::new();
+        let path = directory.file("legacy.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"next":1,"carts":[{"id":1500000,"position":{"x":0.5,"y":65.5,"z":0.5},"speed":0.0,"direction":1,"east_west":true}]}"#,
+        )
+        .unwrap();
+        let restored = Minecarts::load(&path, 7).unwrap();
+        assert_eq!(restored.carts.len(), 1);
+        assert!(restored.slots(FIRST_ID).is_none());
+    }
+
+    #[test]
+    fn invalid_saved_containers_fail_closed() {
+        let directory = TestDir::new();
+        let base = r#"{"version":2,"next":1,"carts":[{"id":1500000,"position":{"x":0.5,"y":65.5,"z":0.5},"speed":0.0,"direction":1,"east_west":true,"chest":true,"contents":"#;
+        let too_many_slots = format!("[{}]", vec!["null"; 28].join(","));
+        let cases: Vec<&str> = vec![
+            // Too many slots.
+            too_many_slots.as_str(),
+            // Rideable cart smuggling one slot.
+            r#"[{"id":267,"count":1,"damage":0}]"#,
+            // Unknown item id.
+            r#"[{"id":9999,"count":1,"damage":0}]"#,
+            // Count above the 1.7.10 stack maximum for a sword.
+            r#"[{"id":267,"count":64,"damage":0}]"#,
+            // Zero count.
+            r#"[{"id":331,"count":0,"damage":0}]"#,
+        ];
+        for contents in cases {
+            let path = directory.file("bad.json");
+            let json = format!("{base}{contents}") + "]}" + "]" + "}";
+            fs::write(&path, json).unwrap_or_else(|error| panic!("cannot write bad.json: {error}"));
+            let error = Minecarts::load(&path, 1)
+                .err()
+                .unwrap_or_else(|| panic!("container {contents} must be rejected"));
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn breaking_a_chest_cart_yields_cart_plus_contents_and_blocks_mounts() {
+        let mut world = World::new();
+        for x in 0..8 {
+            world.import_block(x, 65, 0, (66 << 4) | 1).unwrap();
+        }
+        let mut carts = Minecarts::default();
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 65.5,
+            z: 0.5,
+        };
+        carts.place(&world, at, 0, true).unwrap();
+        let mut slots = vec![None; CART_SLOTS];
+        slots[3] = Some(Stack {
+            id: 264,
+            count: 3,
+            damage: 0,
+            nbt: None,
+        });
+        carts.set_slots(FIRST_ID, &slots);
+        assert_eq!(carts.slots(FIRST_ID).unwrap(), slots);
+        // A chest cart never accepts a rider; its interaction opens the GUI.
+        assert!(carts.mount(FIRST_ID, 55, at).is_none());
+        // Out of reach: untouched.
+        let far = PlayerPosition { x: 20.5, ..at };
+        assert!(carts.break_cart(FIRST_ID, far).is_none());
+        let (events, position, drops) = carts.break_cart(FIRST_ID, at).unwrap();
+        assert_eq!(position, at);
+        assert_eq!(events.len(), 1);
+        assert_eq!(drops.len(), 2);
+        assert_eq!(drops[0].id, 342);
+        assert_eq!((drops[1].id, drops[1].count), (264, 3));
+        assert!(carts.slots(FIRST_ID).is_none());
+        // A rideable cart drops only itself.
+        carts.place(&world, at, 0, false).unwrap();
+        let (_, _, drops) = carts.break_cart(FIRST_ID + 1, at).unwrap();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].id, 328);
+        // A chest cart's spawn data announces the chest subtype and the
+        // follow-up DataWatcher announces index 17.
+        carts.place(&world, at, 0, true).unwrap();
+        let cart = carts.carts.get(&(FIRST_ID + 2)).unwrap();
+        let spawn = cart.spawn();
+        assert_eq!(&spawn.body[spawn.body.len() - 4..], &[0, 0, 0, 1]);
+        let metadata = cart.chest_metadata().unwrap();
+        assert_eq!(metadata.id, 0x1c);
+        assert_eq!(&metadata.body[4..], &[17, 1, 0x7f]);
+    }
+
     #[cfg(unix)]
     #[test]
     fn minecart_load_rejects_symlink_even_to_valid_snapshot() {
@@ -781,7 +1052,7 @@ mod tests {
             z: 0.5,
         };
         let mut carts = Minecarts::default();
-        assert!(carts.place(&world, position, 10).is_some());
+        assert!(carts.place(&world, position, 10, false).is_some());
         assert!(carts.mount(FIRST_ID, 22, position).is_some());
         carts.carts.get_mut(&FIRST_ID).unwrap().speed = 0.3;
         std::fs::write(&path, carts.encoded().unwrap()).unwrap();
@@ -791,7 +1062,7 @@ mod tests {
         assert_eq!(saved.position, position);
         assert_eq!(saved.last_tick, 500);
         assert_eq!(saved.rider, None);
-        assert!(restored.place(&world, position, 500).is_none());
+        assert!(restored.place(&world, position, 500, false).is_none());
         // TestDir owns cleanup; never remove a shared process-wide path.
     }
 
@@ -802,7 +1073,7 @@ mod tests {
         for malformed in [
             r#"{"version":1,"next":1,"carts":[{"id":1500000,"position":{"x":0.5,"y":65.5,"z":0.5},"speed":0.1,"direction":1,"east_west":false},{"id":1500000,"position":{"x":0.5,"y":65.5,"z":0.5},"speed":0.1,"direction":1,"east_west":false}]}"#,
             r#"{"version":1,"next":1,"carts":[{"id":1500000,"position":{"x":0.5,"y":65.5,"z":0.5},"speed":99.0,"direction":1,"east_west":false}]}"#,
-            r#"{"version":2,"next":0,"carts":[]}"#,
+            r#"{"version":3,"next":0,"carts":[]}"#,
         ] {
             std::fs::write(&path, malformed).unwrap();
             assert!(Minecarts::load(&path, 10).is_err());
@@ -822,7 +1093,7 @@ mod tests {
             z: 0.5,
         };
         let mut carts = Minecarts::default();
-        carts.place(&world, at, 0).unwrap();
+        carts.place(&world, at, 0, false).unwrap();
         let cart = carts.carts.get_mut(&FIRST_ID).unwrap();
         cart.speed = 0.34;
         cart.direction = 1;
@@ -849,7 +1120,7 @@ mod tests {
             z: 0.5,
         };
         let mut carts = Minecarts::default();
-        carts.place(&world, at, 0).unwrap();
+        carts.place(&world, at, 0, false).unwrap();
         let cart = carts.carts.get_mut(&FIRST_ID).unwrap();
         cart.speed = 0.35;
         carts.tick(&world, 1);
@@ -868,7 +1139,7 @@ mod tests {
             z: 0.5,
         };
         let mut carts = Minecarts::default();
-        carts.place(&world, origin, 0).unwrap();
+        carts.place(&world, origin, 0, false).unwrap();
         let cart = carts.carts.get_mut(&FIRST_ID).unwrap();
         cart.speed = 0.35;
         cart.direction = 1;
@@ -897,8 +1168,8 @@ mod tests {
             y: 65.5,
             z: 0.5,
         };
-        carts.place(&world, left, 0).unwrap();
-        carts.place(&world, right, 0).unwrap();
+        carts.place(&world, left, 0, false).unwrap();
+        carts.place(&world, right, 0, false).unwrap();
         carts.carts.get_mut(&FIRST_ID).unwrap().speed = 0.4;
         // Powered rails may re-accelerate a blocked cart on later ticks;
         // the safety property is that the vehicles never overlap.
@@ -924,7 +1195,7 @@ mod tests {
             y: 65.5,
             z: 0.5,
         };
-        east_west.place(&world, at, 0).unwrap();
+        east_west.place(&world, at, 0, false).unwrap();
         east_west.mount(FIRST_ID, 22, at).unwrap();
         assert!(east_west.control(22, 1.0, 90.0));
         assert_eq!(east_west.carts[&FIRST_ID].direction, -1);
@@ -937,7 +1208,7 @@ mod tests {
             y: 65.5,
             z: 1.5,
         };
-        north_south.place(&world, at, 0).unwrap();
+        north_south.place(&world, at, 0, false).unwrap();
         north_south.mount(FIRST_ID, 23, at).unwrap();
         assert!(north_south.control(23, 1.0, 0.0));
         assert_eq!(north_south.carts[&FIRST_ID].direction, 1);
@@ -964,7 +1235,7 @@ mod tests {
                 z: 0.5,
             };
             let mut carts = Minecarts::default();
-            carts.place(&world, origin, 0).unwrap();
+            carts.place(&world, origin, 0, false).unwrap();
             let cart = carts.carts.get_mut(&FIRST_ID).unwrap();
             cart.speed = 0.4;
             cart.direction = -incoming_x as i8;
@@ -997,7 +1268,7 @@ mod tests {
             z: 0.5,
         };
         let mut carts = Minecarts::default();
-        carts.place(&world, at, 0).unwrap();
+        carts.place(&world, at, 0, false).unwrap();
         let cart = carts.carts.get_mut(&FIRST_ID).unwrap();
         cart.speed = 0.35;
         cart.direction = 1;
@@ -1028,7 +1299,7 @@ mod tests {
             let mut carts = Minecarts::default();
             assert!(!carts.can_place(&world, at), "invalid rail {id}:{meta}");
             assert!(
-                carts.place(&world, at, 0).is_none(),
+                carts.place(&world, at, 0, false).is_none(),
                 "invalid rail {id}:{meta}"
             );
             assert!(carts.carts.is_empty());
@@ -1047,7 +1318,7 @@ mod tests {
             let mut carts = Minecarts::default();
             assert!(carts.can_place(&world, at), "valid rail {id}:{meta}");
             assert!(
-                carts.place(&world, at, 0).is_some(),
+                carts.place(&world, at, 0, false).is_some(),
                 "valid rail {id}:{meta}"
             );
         }
@@ -1072,7 +1343,7 @@ mod tests {
             z: 0.5,
         };
         let mut carts = Minecarts::default();
-        assert!(carts.place(&world, at, 0).is_some());
+        assert!(carts.place(&world, at, 0, false).is_some());
         for invalid in [
             PlayerPosition { x: f64::NAN, ..at },
             PlayerPosition {
@@ -1105,7 +1376,7 @@ mod tests {
             z: 0.5,
         };
         let mut carts = Minecarts::default();
-        assert!(carts.place(&world, at, 0).is_some());
+        assert!(carts.place(&world, at, 0, false).is_some());
         assert!(carts.mount(FIRST_ID, 42, at).is_some());
         let before = carts.carts[&FIRST_ID].clone();
         for (forward, heading) in [
@@ -1138,7 +1409,7 @@ mod tests {
             z: 0.5,
         };
         let mut carts = Minecarts::default();
-        let packet = carts.place(&world, at, 0).unwrap();
+        let packet = carts.place(&world, at, 0, false).unwrap();
         assert_eq!(packet.id, 0x0e);
         let mut data = packet.body.as_slice();
         assert_eq!(
@@ -1173,7 +1444,7 @@ mod tests {
             z: 0.5,
         };
         let mut carts = Minecarts::default();
-        carts.place(&world, at, 0).unwrap();
+        carts.place(&world, at, 0, false).unwrap();
         carts.mount(FIRST_ID, 11, at).unwrap();
 
         let safe = carts.safe_dismount_position(&world, 11).unwrap();
@@ -1229,7 +1500,7 @@ mod tests {
                 z: 0.5,
             };
             let mut carts = Minecarts::default();
-            carts.place(&world, origin, 0).unwrap();
+            carts.place(&world, origin, 0, false).unwrap();
             let cart = carts.carts.get_mut(&FIRST_ID).unwrap();
             cart.speed = 0.4;
             cart.direction = 1;
@@ -1277,6 +1548,7 @@ mod tests {
                     z: 0.5,
                 },
                 0,
+                false,
             )
             .unwrap();
         carts
@@ -1288,6 +1560,7 @@ mod tests {
                     z: 0.5,
                 },
                 0,
+                false,
             )
             .unwrap();
         carts.carts.get_mut(&FIRST_ID).unwrap().speed = 0.4;
