@@ -864,8 +864,10 @@ pub fn effect_args(parts: &[&str]) -> io::Result<EffectRequest> {
 }
 
 /// /summon <LegacyEntityName> [x y z] [dataTag]. Java 1.7.10 accepts a
-/// trailing NBT compound; this server validates a curated subset and
-/// rejects every other key or syntax (full SNBT stays out of scope).
+/// trailing NBT compound; the argument is parsed with the full SNBT
+/// grammar (see `snbt`) and then checked against this command's key
+/// schema, so any valid dataTag syntax parses while unknown keys stay
+/// refused.
 pub fn summon_coordinates(
     args: &[&str],
     origin: Option<PlayerPosition>,
@@ -893,41 +895,35 @@ pub fn summon_coordinates(
     ))
 }
 
-/// Parse the curated /summon dataTag subset. Accepted grammar (the chat
-/// line splits on spaces, so no whitespace anywhere):
-/// `{CustomName:"text",CustomNameVisible:1b,NoAI:1}` with 0/1 (optionally
-/// byte-suffixed) numbers. An absent or empty compound yields defaults;
-/// unknown keys are refused, never ignored, so a typo can never silently
-/// drop a safety tag like NoAI.
+/// Parse the /summon dataTag with the full SNBT grammar (compounds,
+/// lists, typed suffixes, quoted or bare strings — see `snbt`), then
+/// apply the command's key schema: CustomName (string 1..=64 bytes),
+/// CustomNameVisible and NoAI (0/1 integer). Unknown keys are refused,
+/// never ignored, so a typo can never silently drop a safety tag like
+/// NoAI. An absent argument yields defaults.
 fn summon_nbt(compound: Option<&str>) -> io::Result<crate::mobs::SummonOptions> {
     let mut options = crate::mobs::SummonOptions::default();
     let Some(text) = compound else {
         return Ok(options);
     };
-    let inner = text
-        .strip_prefix('{')
-        .and_then(|t| t.strip_suffix('}'))
-        .ok_or_else(|| invalid("summon dataTag must be one {...} compound"))?;
-    if inner.is_empty() {
-        return Ok(options);
-    }
-    for entry in inner.split(',') {
-        let (key, value) = entry
-            .split_once(':')
-            .ok_or_else(|| invalid("summon dataTag entries need key:value"))?;
-        match key {
+    let value = crate::snbt::parse(text)
+        .map_err(|reason| io::Error::new(ErrorKind::InvalidInput, reason))?;
+    let crate::snbt::Snbt::Compound(entries) = value else {
+        return Err(invalid("summon dataTag must be one {...} compound"));
+    };
+    for (key, value) in entries {
+        match key.as_str() {
             "CustomName" => {
-                let name = value
-                    .strip_prefix('"')
-                    .and_then(|v| v.strip_suffix('"'))
-                    .ok_or_else(|| invalid("CustomName needs a quoted string"))?;
+                let crate::snbt::Snbt::String(name) = value else {
+                    return Err(invalid("CustomName needs a string"));
+                };
                 if name.is_empty() || name.len() > 64 {
                     return Err(invalid("CustomName must be 1..=64 bytes"));
                 }
                 if name.chars().any(|c| c.is_control()) {
                     return Err(invalid("CustomName contains control characters"));
                 }
-                options.custom_name = Some(name.to_owned());
+                options.custom_name = Some(name);
             }
             "CustomNameVisible" => options.name_visible = summon_flag(value)?,
             "NoAI" => options.no_ai = summon_flag(value)?,
@@ -937,10 +933,18 @@ fn summon_nbt(compound: Option<&str>) -> io::Result<crate::mobs::SummonOptions> 
     Ok(options)
 }
 
-fn summon_flag(value: &str) -> io::Result<bool> {
-    match value.strip_suffix('b').unwrap_or(value) {
-        "0" => Ok(false),
-        "1" => Ok(true),
+/// A dataTag flag is any 1.7.10 integer tag holding 0 or 1; floats and
+/// strings are refused rather than coerced.
+fn summon_flag(value: crate::snbt::Snbt) -> io::Result<bool> {
+    match value {
+        crate::snbt::Snbt::Byte(0)
+        | crate::snbt::Snbt::Short(0)
+        | crate::snbt::Snbt::Int(0)
+        | crate::snbt::Snbt::Long(0) => Ok(false),
+        crate::snbt::Snbt::Byte(1)
+        | crate::snbt::Snbt::Short(1)
+        | crate::snbt::Snbt::Int(1)
+        | crate::snbt::Snbt::Long(1) => Ok(true),
         _ => Err(invalid("summon dataTag flags must be 0 or 1")),
     }
 }
@@ -1331,7 +1335,7 @@ mod tests {
         );
         assert!(summon_coordinates(&[], None).is_err());
         assert!(summon_coordinates(&["~", "64", "1"], None).is_err());
-        // The curated subset parses; byte suffixes are optional.
+        // The full SNBT grammar parses; byte suffixes are optional.
         let (_, options) = summon_coordinates(
             &["1", "64", "2", "{CustomName:\"Betsy\",NoAI:1b}"],
             Some(player),
@@ -1347,19 +1351,35 @@ mod tests {
         .unwrap();
         assert!(options.name_visible);
         assert!(!options.no_ai);
+        // Grammar vanilla accepts: bare strings, escapes, quoted keys,
+        // and any integer width for flags.
+        let (_, options) = summon_coordinates(
+            &["1", "64", "2", "{CustomName:Betsy,NoAI:1s}"],
+            Some(player),
+        )
+        .unwrap();
+        assert_eq!(options.custom_name.as_deref(), Some("Betsy"));
+        assert!(options.no_ai);
+        let (_, options) = summon_coordinates(
+            &["1", "64", "2", "{\"CustomName\":\"a\\\"b\"}"],
+            Some(player),
+        )
+        .unwrap();
+        assert_eq!(options.custom_name.as_deref(), Some("a\"b"));
         assert!(summon_coordinates(&["1", "64", "2", "{}"], Some(player))
             .unwrap()
             .1
             .custom_name
             .is_none());
-        // Everything else is refused rather than silently ignored.
+        // Everything outside the schema is refused rather than ignored.
         for bad in [
-            "{CustomName:A}",    // unquoted string
             "{NoAI:2}",          // not a flag value
+            "{NoAI:1f}",         // floats never coerce
             "{SleepingFor:%0}",  // unknown key
             "{CustomName:\"\"}", // empty name
             "{CustomName:\"a\"", // unterminated compound
             "{CustomName}",      // missing value
+            "{a:1,a:2}",         // duplicate key
         ] {
             assert!(
                 summon_coordinates(&["1", "64", "2", bad], Some(player)).is_err(),

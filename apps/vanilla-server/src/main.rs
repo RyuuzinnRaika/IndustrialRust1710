@@ -66,6 +66,7 @@ mod scoreboard;
 mod security_limits;
 mod server_config;
 mod session_lock;
+mod snbt;
 mod sounds;
 mod spawn_protection;
 mod spawnpoint;
