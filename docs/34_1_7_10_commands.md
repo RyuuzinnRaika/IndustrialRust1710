@@ -90,14 +90,18 @@ These limits prevent accidental inventory loss and incorrect 1.7.10 block NBT.
   clock and Protocol 5 add/remove packets. Durations are bounded to
   1200 seconds, amplifier to 0..3. The server does not persist effects on logout.
   Unsupported effects and 1.8+ particle visibility arguments are rejected.
-- `/summon <entity> [x y z]`: supports 1.7.10 capitalized entity names such
-  as `Zombie`, `Cow`, `Pig`, `Creeper`, `Skeleton`, and a selected
+- `/summon <entity> [x y z] [dataTag]`: supports 1.7.10 capitalized entity
+  names such as `Zombie`, `Cow`, `Pig`, `Creeper`, `Skeleton`, and a selected
   list of other existing Mob types. Supports flat and natural Overworld
   worlds; world collision, capacity, Peaceful and position limits are enforced.
   Entities are saved before the spawn packet is broadcast. Commands from
   the host console require absolute coordinates; verified OP players can
-  use `~` coordinates or omit the position. Bosses, NBT payloads, selectors,
-  and entities without existing AI are not yet supported.
+  use `~` coordinates or omit the position. The optional `dataTag` accepts a
+  validated pre-1.8 subset — `CustomName:"name"` (DataWatcher string 2),
+  `CustomNameVisible:1` (byte 3) and `NoAI:1`, each optionally byte-suffixed
+  (`1b`). Unknown keys are refused rather than ignored, so a typo can never
+  silently drop a tag; this is not full SNBT. Bosses, other NBT payloads,
+  selectors, and entities without existing AI are not yet supported.
 
 These commands share the existing verified-OP level-2 gate and console audit log.
 
