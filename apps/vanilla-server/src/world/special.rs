@@ -73,6 +73,39 @@ pub(super) fn blast_breakable(id: u16) -> bool {
     )
 }
 
+/// Item an explosion yields for one destroyed cell: the tool-independent
+/// harvest-table item (`survival::destroy_drops`), at a stable ~1-in-3
+/// rate keyed on the cell and the tick. Vanilla draws each block's drop
+/// chance from an unseedable Random, so exact sequences are unreproducible
+/// even between two Java servers; the server models the same rate
+/// deterministically instead. Blocks whose harvest entry is empty (glass,
+/// bedrock, fluids) stay silent, matching vanilla.
+pub(super) fn blast_harvest_item(
+    block: u16,
+    (x, y, z): (i32, i32, i32),
+    phase: u64,
+) -> Option<Stack> {
+    let mut roll = phase
+        ^ (x as i64 as u64).wrapping_mul(0x9e3779b185ebca87)
+        ^ (y as i64 as u64).wrapping_mul(0xc2b2ae3d27d4eb4f)
+        ^ (z as i64 as u64).wrapping_mul(0x165667b19e3779f9);
+    roll ^= roll >> 30;
+    roll = roll.wrapping_mul(0xbf58476d1ce4e5b9);
+    roll ^= roll >> 27;
+    roll = roll.wrapping_mul(0x94d049bb133111eb);
+    roll ^= roll >> 31;
+    if !roll.is_multiple_of(3) {
+        return None;
+    }
+    let drop = crate::survival::destroy_drops(block)?;
+    Some(Stack {
+        id: drop.id,
+        count: 1,
+        damage: drop.damage,
+        nbt: None,
+    })
+}
+
 type StagedBlockBatch = (World, Vec<(i32, i32, i32)>);
 pub type StagedSpecialItem = (World, Vec<(i32, i32, i32)>, Option<Stack>, bool);
 
@@ -1527,6 +1560,114 @@ mod tests {
         assert!(air_blast.spawn_primed_tnt(0, 100, 0, 1));
         air_blast.block_tick(&path, 64).unwrap();
         assert_eq!(air_blast.get(1, 100, 0), 0);
+        fs::remove_file(path).ok();
+    }
+
+    /// The blast roll must be a stable third-rate keyed on cell + tick
+    /// (retries cannot double-drop or starve a cell), and the item must
+    /// come from the tool-independent harvest table.
+    #[test]
+    fn blast_harvest_uses_the_harvest_table_on_a_stable_third_roll() {
+        let stone = 1u16 << 4;
+        let hits = (0..64_u64)
+            .filter(|phase| blast_harvest_item(stone, (7, 64, -3), *phase).is_some())
+            .count();
+        assert!(
+            (14..=50).contains(&hits),
+            "third-rate over 64 phases produced {hits}"
+        );
+        let hit = (0..64_u64)
+            .find(|phase| blast_harvest_item(stone, (7, 64, -3), *phase).is_some())
+            .unwrap();
+        let miss = (0..64_u64)
+            .find(|phase| blast_harvest_item(stone, (7, 64, -3), *phase).is_none())
+            .unwrap();
+        assert_eq!(
+            blast_harvest_item(stone, (7, 64, -3), hit).map(|stack| stack.id),
+            Some(4),
+            "stone yields cobblestone"
+        );
+        assert_eq!(
+            blast_harvest_item(stone, (7, 64, -3), hit),
+            blast_harvest_item(stone, (7, 64, -3), hit),
+            "the same cell and tick must roll identically"
+        );
+        assert!(blast_harvest_item(stone, (7, 64, -3), miss).is_none());
+        // Iron ore yields the ore item for the furnace, like mining.
+        assert_eq!(
+            blast_harvest_item(15u16 << 4, (7, 64, -3), hit).map(|stack| stack.id),
+            Some(15)
+        );
+        // Glass, bedrock and air have no harvest entry at any phase.
+        for block in [20u16 << 4, 7 << 4, 0] {
+            assert!(
+                (0..64_u64).all(|phase| blast_harvest_item(block, (7, 64, -3), phase).is_none()),
+                "block {block} must never drop from a blast"
+            );
+        }
+    }
+
+    /// A TNT burst through stone must hand the tick transaction exactly the
+    /// rolled harvest items of the cells it deleted: nothing for the misses,
+    /// nothing for the primed TNT block itself, and nothing extra.
+    #[test]
+    fn blast_destroyed_solids_yield_their_rolled_harvest_items() {
+        let path = file("tnt-blast-drops");
+        let mut world = World::new();
+        // The TNT entity explodes from an AIR cell (its block already became
+        // the entity); rays only shed 0.225 per 0.3 air step, so face-adjacent
+        // cells are broken with strength to spare.
+        for (x, y, z) in [
+            (3, 100, 0),
+            (5, 100, 0),
+            (4, 99, 0),
+            (4, 101, 0),
+            (4, 100, -1),
+            (4, 100, 1),
+        ] {
+            world.import_block(x, y, z, 1 << 4).unwrap();
+        }
+        assert!(world.spawn_primed_tnt(4, 100, 0, 1));
+        world.save(&path).unwrap();
+        let before = world.clone();
+        world.block_tick(&path, 64).unwrap();
+        let phase = world.fluid_phase;
+        let mut expected: std::collections::BTreeSet<((i32, i32, i32), i16)> =
+            std::collections::BTreeSet::new();
+        let mut destroyed = 0;
+        // Scan the whole blast envelope, not just the seeded patch, so the
+        // comparison accounts for every cell the TNT could have removed.
+        for x in -1..=9 {
+            for y in 95..=105 {
+                for z in -5..=5 {
+                    let previous = before.get(x, y, z);
+                    if previous != 0 && world.get(x, y, z) == 0 {
+                        destroyed += 1;
+                        if let Some(stack) = blast_harvest_item(previous, (x, y, z), phase) {
+                            expected.insert(((x, y, z), stack.id));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            destroyed >= 5,
+            "the blast must delete a real volume: {destroyed}"
+        );
+        assert!(
+            !expected.is_empty(),
+            "the third-rate roll over {destroyed} cells must yield at least one item"
+        );
+        let yielded: std::collections::BTreeSet<((i32, i32, i32), i16)> = world
+            .drain_drops()
+            .into_iter()
+            .map(|drop| (drop.pos, drop.stack.id))
+            .collect();
+        assert_eq!(yielded, expected, "drop set must equal the rolled harvest");
+        assert!(
+            !yielded.iter().any(|(_, id)| *id == 46),
+            "a primed TNT block never drops itself"
+        );
         fs::remove_file(path).ok();
     }
 
