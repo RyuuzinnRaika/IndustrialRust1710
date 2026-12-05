@@ -64,6 +64,36 @@ impl Vitals {
         self.health = (self.health - 5.0).max(0.0);
     }
 
+    /// Server-side half of the instant `/effect` IDs, applied once at the
+    /// command rather than stored and expired. 6/7 use EXACTLY the constants
+    /// the shipped brewing path applies for drinking potions, so the command
+    /// and the potion can never disagree; 23 Saturation matches vanilla
+    /// FoodStats.addStats(amplifier + 1, 1.0).
+    pub fn apply_instant(&mut self, kind: u8, amplifier: u8) {
+        match kind {
+            6 => self.health = (self.health + 4.0 * f32::from(amplifier + 1)).min(20.0),
+            7 => self.health = (self.health - 6.0 * f32::from(amplifier + 1)).max(0.0),
+            23 => {
+                let amount = f32::from(amplifier) + 1.0;
+                self.food = self.food.saturating_add(amplifier as i32 + 1).min(20);
+                self.saturation = (self.saturation + amount).min(self.food as f32);
+            }
+            _ => {}
+        }
+    }
+
+    /// One periodic damage/heal application of a stored status effect, at
+    /// the interval `periodic_effect_interval` prescribes. Poison floors at
+    /// 1 HP like vanilla; Wither is the lethal flat-1 variant.
+    pub fn apply_periodic(&mut self, kind: u8, amplifier: u8) {
+        match kind {
+            10 => self.health = (self.health + f32::from(amplifier) + 1.0).min(20.0),
+            19 => self.health = (self.health - f32::from(amplifier) - 1.0).max(1.0),
+            20 => self.health = (self.health - 1.0).max(0.0),
+            _ => {}
+        }
+    }
+
     pub fn valid(&self) -> bool {
         self.health.is_finite()
             && (0.0..=20.0).contains(&self.health)
@@ -99,7 +129,7 @@ impl Vitals {
             (391, _) => Some((3, 0.6)),     // carrot
             (392, _) => Some((1, 0.3)),     // potato
             (393, _) => Some((5, 0.6)),     // baked potato
-            (394, _) => Some((2, 0.3)),     // poisonous potato (Poison effect TODO)
+            (394, _) => Some((2, 0.3)),     // poisonous potato (Poison effect: food_side_effects)
             (400, _) => Some((8, 0.3)),     // pumpkin pie
             (396, _) => Some((6, 1.2)),     // golden carrot
             _ => None,
@@ -253,6 +283,48 @@ mod tests {
             ]
         );
         assert!(food_side_effects(food(349, 2), 20).is_empty());
+    }
+
+    /// `/effect` instant IDs apply once, clamped, and 6/7 agree with the
+    /// potion constants exactly; Wither (20) kills where Poison floors at 1.
+    #[test]
+    fn instant_and_periodic_effect_rules_are_exact() {
+        let mut vitals = Vitals {
+            health: 10.0,
+            ..Vitals::default()
+        };
+        vitals.apply_instant(6, 0);
+        assert_eq!(vitals.health, 14.0);
+        vitals.apply_instant(6, 3);
+        assert_eq!(vitals.health, 20.0, "instant health clamps at 20");
+        vitals.apply_instant(7, 1);
+        assert_eq!(vitals.health, 8.0);
+        vitals.apply_instant(7, 3);
+        assert_eq!(vitals.health, 0.0, "instant damage can kill");
+
+        let mut hungry = Vitals {
+            health: 15.0,
+            food: 18,
+            saturation: 0.5,
+            ..Vitals::default()
+        };
+        hungry.apply_instant(23, 1);
+        assert_eq!(hungry.food, 20);
+        assert_eq!(hungry.saturation, 2.5);
+        hungry.saturation = 19.0;
+        hungry.apply_instant(23, 3);
+        assert_eq!(hungry.saturation, 20.0, "saturation never exceeds food");
+
+        let mut poisoned = Vitals {
+            health: 2.0,
+            ..Vitals::default()
+        };
+        poisoned.apply_periodic(19, 0);
+        assert_eq!(poisoned.health, 1.0, "poison must not kill");
+        poisoned.apply_periodic(20, 0);
+        assert_eq!(poisoned.health, 0.0, "wither is lethal");
+        poisoned.apply_periodic(10, 1);
+        assert_eq!(poisoned.health, 2.0);
     }
 
     #[test]

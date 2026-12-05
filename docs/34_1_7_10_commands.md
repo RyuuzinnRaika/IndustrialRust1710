@@ -85,11 +85,17 @@ These limits prevent accidental inventory loss and incorrect 1.7.10 block NBT.
 
 - `/effect <player> <id|name> [seconds=30] [amplifier=0]`, and
   `/effect <player> clear`. Seconds `0` removes just that effect.
-  Currently accepted IDs are `1` Speed, `10` Regeneration, `17`
-  Hunger, `19` Poison: these use the existing per-session status-effect
-  clock and Protocol 5 add/remove packets. Durations are bounded to
+  Accepted IDs are `1` Speed, `6` instant Health, `7` instant Damage,
+  `9` Nausea, `10` Regeneration, `15` Blindness, `16` Night Vision,
+  `17` Hunger, `18` Slowness, `19` Poison, `20` Wither and `23` instant
+  Saturation: these use the existing per-session status-effect clock and
+  Protocol 5 add/remove packets. Health/Damage/Saturation apply once and
+  are never stored; Regeneration, Poison and Wither tick on the server
+  (poison floors at 1 HP, wither can kill); Nausea, Blindness and Night
+  Vision are client-rendered from the same packet. Durations are bounded to
   1200 seconds, amplifier to 0..3. The server does not persist effects on logout.
-  Unsupported effects and 1.8+ particle visibility arguments are rejected.
+  Absorption, Resistance, Fire Resistance, Water Breathing, Invisibility and
+  1.8+ particle visibility arguments are rejected.
 - `/summon <entity> [x y z] [dataTag]`: supports 1.7.10 capitalized entity
   names such as `Zombie`, `Cow`, `Pig`, `Creeper`, `Skeleton`, and a selected
   list of other existing Mob types. Supports flat and natural Overworld

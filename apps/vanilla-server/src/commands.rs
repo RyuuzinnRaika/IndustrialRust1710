@@ -783,7 +783,11 @@ pub fn clear_args(
 }
 
 /// Only effects supported by the current authoritative survival tick are
-/// accepted. Additional effect IDs need server-side movement/damage rules.
+/// accepted: 1 Speed, 6/7 instant health/damage, 9 Nausea, 10 Regeneration,
+/// 15 Blindness, 16 Night Vision, 17 Hunger, 18 Slowness, 19 Poison,
+/// 20 Wither and 23 Saturation. The remaining IDs need server-side mining,
+/// attack or damage-source rules that do not exist yet (3/4/5/11/12/13) or
+/// multi-client effect broadcast (14), so they stay refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectRequest {
     Clear,
@@ -795,7 +799,11 @@ pub enum EffectRequest {
     },
 }
 pub fn valid_effect_kind(kind: u8) -> bool {
-    matches!(kind, 1 | 10 | 17 | 19)
+    matches!(kind, 1 | 6 | 7 | 9 | 10 | 15 | 16 | 17 | 18 | 19 | 20 | 23)
+}
+/// Instant IDs apply once at the command and are never stored/expired.
+pub fn instant_effect_kind(kind: u8) -> bool {
+    matches!(kind, 6 | 7 | 23)
 }
 pub fn effect_args(parts: &[&str]) -> io::Result<EffectRequest> {
     if parts.len() == 1 && parts[0] == "clear" {
@@ -808,9 +816,15 @@ pub fn effect_args(parts: &[&str]) -> io::Result<EffectRequest> {
     }
     let kind = match parts[0] {
         "speed" => 1,
+        "nausea" => 9,
         "regeneration" => 10,
+        "blindness" => 15,
+        "night_vision" => 16,
         "hunger" => 17,
+        "slowness" => 18,
         "poison" => 19,
+        "wither" => 20,
+        "saturation" => 23,
         text => text
             .parse::<u8>()
             .map_err(|_| invalid("unknown legacy effect"))?,
@@ -1256,7 +1270,37 @@ mod tests {
                 seconds: 30
             }
         );
-        assert!(effect_args(&["night_vision"]).is_err());
+        // The expanded simulated/client-rendered set, by legacy name.
+        for (name, kind) in [
+            ("nausea", 9u8),
+            ("blindness", 15),
+            ("night_vision", 16),
+            ("slowness", 18),
+            ("wither", 20),
+            ("saturation", 23),
+        ] {
+            assert_eq!(
+                effect_args(&[name]).unwrap(),
+                EffectRequest::Add {
+                    kind,
+                    amplifier: 0,
+                    seconds: 30
+                },
+                "alias {name}"
+            );
+        }
+        assert!(instant_effect_kind(6));
+        assert!(instant_effect_kind(7));
+        assert!(instant_effect_kind(23));
+        assert!(!instant_effect_kind(20));
+        // IDs without server rules stay refused, by name and by number.
+        for unimplemented in ["3", "4", "5", "11", "12", "13", "14", "22"] {
+            assert!(
+                effect_args(&[unimplemented]).is_err(),
+                "must refuse effect {unimplemented}"
+            );
+        }
+        assert!(effect_args(&["absorption"]).is_err());
         assert!(effect_args(&["regeneration", "1201"]).is_err());
         assert!(effect_args(&["regeneration", "30", "4"]).is_err());
         assert!(effect_args(&["give", "Bob", "10"]).is_err());
