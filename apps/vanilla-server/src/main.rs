@@ -2852,7 +2852,8 @@ fn play(
             // Preserve the existing authoritative melee animation synchronization.
             updates.extend(creatures.take_melee_animations());
             let hurt = if survival { incoming.amount } else { 0 };
-            let drops = creatures.take_drops();
+            let mut drops = creatures.take_drops();
+            let mut blast_loot = Vec::new();
             let button_presses = creatures.take_button_presses();
             drop(creatures);
             for (x, y, z) in grazed_blocks.into_iter().chain(broken_doors) {
@@ -2876,13 +2877,18 @@ fn play(
                 );
                 // Save once per blast, not once per destroyed block. Publish
                 // no block updates or explosion graphics before durable state.
-                let changed = w.creeper_blast_and_save(world_path, center, explosion.radius)?;
+                let (changed, blast_drops) =
+                    w.creeper_blast_and_save(world_path, center, explosion.radius)?;
+                for drop in blast_drops {
+                    blast_loot.push((drop.stack, drop.pos));
+                }
                 hub.broadcast_in_view(explosion.position, explosion.packet());
                 for (x, y, z) in changed {
                     hub.broadcast_in_view(explosion.position, block_change_event(&w, x, y, z));
                 }
             }
             drop(w);
+            drops.extend(blast_loot);
             for update in updates {
                 hub.broadcast(update);
             }

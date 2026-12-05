@@ -44,6 +44,8 @@ enum Generation {
 type Position = (i32, u8, i32);
 // Reuse a compact name for the block tick's changed positions and committed drops.
 pub type BlockTickResult = (Vec<(i32, i32, i32)>, Vec<crate::ground_items::GroundItem>);
+// Changed cells and the rolled harvest items a single creeper blast yields.
+pub type CreeperBlastResult = (Vec<(i32, i32, i32)>, Vec<WorldDrop>);
 #[derive(Default, Clone, Debug)]
 pub struct World {
     edits: BTreeMap<Position, u16>,
@@ -1417,6 +1419,32 @@ impl World {
         Some(WorldDrop { pos, stack })
     }
 
+    /// Drop for one merged world-tick change: the attachment/piston rules,
+    /// with an explosion fallback for solid cells a blast deletes. Fragile
+    /// blocks keep their deterministic tick drop; the fallback never fires
+    /// for a cell the rules above already produced.
+    fn change_drop(
+        &self,
+        pos: Position,
+        next: u16,
+        blast_cells: &std::collections::BTreeSet<Position>,
+    ) -> Option<WorldDrop> {
+        self.tick_drop_for_change(pos, next).or_else(|| {
+            (next == 0 && blast_cells.contains(&pos)).then(|| self.blast_drop_for_cell(pos))?
+        })
+    }
+
+    /// Item an explosion leaves behind in one cell: the tool-independent
+    /// harvest-table item at a stable ~1-in-3 roll keyed on cell and tick.
+    fn blast_drop_for_cell(&self, (x, y, z): Position) -> Option<WorldDrop> {
+        let old = self.get(x, i32::from(y), z);
+        let stack = special::blast_harvest_item(old, (x, i32::from(y), z), self.fluid_phase)?;
+        Some(WorldDrop {
+            pos: (x, i32::from(y), z),
+            stack,
+        })
+    }
+
     /// Bounded 20TPS flow/conduction step. IRW save occurs once per tick.
     /// Empty fluid destinations and wire strengths are staged before mutation.
     #[cfg(test)]
@@ -1790,7 +1818,7 @@ impl World {
         if let Some((ground, _)) = ground.as_ref() {
             let mut reserved = 0usize;
             for (&pos, &next) in &changes {
-                let mut needed = usize::from(self.tick_drop_for_change(pos, next).is_some());
+                let mut needed = usize::from(self.change_drop(pos, next, &blast_cells).is_some());
                 if let Some((stored, _)) = decorations.as_ref() {
                     let old_id = self.get(pos.0, i32::from(pos.1), pos.2) >> 4;
                     if old_id != next >> 4 {
@@ -1898,7 +1926,7 @@ impl World {
             // before mutation, but expose them only after a successful save.
             let mut detached_drops: Vec<WorldDrop> = changes
                 .iter()
-                .filter_map(|(&pos, &next)| self.tick_drop_for_change(pos, next))
+                .filter_map(|(&pos, &next)| self.change_drop(pos, next, &blast_cells))
                 .take(256)
                 .collect();
             // A falling flower pot carries its flower; a removed jukebox
@@ -2190,12 +2218,15 @@ impl World {
     /// 64 broken blocks while holding the shared World mutex. On Windows this
     /// could stall player movement and leave a half-exploded world on a failed
     /// save. Select from the original state, then publish only after one save.
+    /// Returns the changed cells plus the harvest items the blast yields;
+    /// the caller commits them to the ground pool afterwards, mirroring Mob
+    /// loot so a crash loses items rather than duplicating them.
     pub fn creeper_blast_and_save(
         &mut self,
         path: &Path,
         center: (i32, i32, i32),
         radius: f64,
-    ) -> io::Result<Vec<(i32, i32, i32)>> {
+    ) -> io::Result<CreeperBlastResult> {
         if !radius.is_finite() || !(0.0..=4.0).contains(&radius) {
             return Err(invalid("invalid creeper explosion radius"));
         }
@@ -2225,8 +2256,22 @@ impl World {
             }
         }
         if changed.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
+        // Snapshot the harvest items from the original blocks before the
+        // blast mutates them; the roll is keyed on cell + tick so a retry of
+        // the same tick is stable, and only a committed removal yields an item.
+        let drops: Vec<WorldDrop> = changed
+            .iter()
+            .filter_map(|&(x, y, z, previous)| {
+                special::blast_harvest_item(previous, (x, y, z), self.fluid_phase).map(|stack| {
+                    WorldDrop {
+                        pos: (x, y, z),
+                        stack,
+                    }
+                })
+            })
+            .collect();
         let mut next = self.clone();
         for &(x, y, z, previous) in &changed {
             let key = (x, y as u8, z);
@@ -2247,7 +2292,10 @@ impl World {
         }
         next.save(path)?;
         *self = next;
-        Ok(changed.into_iter().map(|(x, y, z, _)| (x, y, z)).collect())
+        Ok((
+            changed.into_iter().map(|(x, y, z, _)| (x, y, z)).collect(),
+            drops,
+        ))
     }
 
     /// Locate the other half of an intact 1.7.10 bed or door before mining.
@@ -3839,7 +3887,7 @@ mod tests {
         world.import_block(0, 64, 1, 54 << 4).unwrap(); // chest contents protected
         world.import_block(5, 64, 0, 1 << 4).unwrap();
         world.save(&path).unwrap();
-        let changed = world
+        let (changed, _) = world
             .creeper_blast_and_save(&path, (0, 64, 0), 3.0)
             .unwrap();
         assert!(changed.contains(&(0, 64, 0)));
@@ -3852,6 +3900,61 @@ mod tests {
         assert_eq!(reloaded.get(0, 64, 0), 0);
         assert_eq!(reloaded.get(1, 64, 0), 0);
         assert_eq!(reloaded.get(0, 64, 1), 54 << 4);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The creeper transaction returns the same rolled harvest set for the
+    /// cells it deleted; the caller commits them to the ground pool after
+    /// the durable blast save.
+    #[test]
+    fn creeper_blast_returns_the_rolled_harvest_items() {
+        let path = std::env::temp_dir().join(format!(
+            "industrialrust1710-creeper-drops-{}.irw",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut world = World::new();
+        for x in -2..=2 {
+            for z in -2..=2 {
+                world.import_block(x, 64, z, 1 << 4).unwrap();
+            }
+        }
+        world.save(&path).unwrap();
+        let before = world.clone();
+        let phase = world.fluid_phase;
+        let (changed, drops) = world
+            .creeper_blast_and_save(&path, (0, 64, 0), 3.0)
+            .unwrap();
+        assert!(!changed.is_empty());
+        // Recompute the roll over every cell the blast could reach, from
+        // the snapshot, so floor blocks use their own harvest entries.
+        let mut expected: std::collections::BTreeSet<((i32, i32, i32), i16)> =
+            std::collections::BTreeSet::new();
+        let mut destroyed = 0;
+        for y in 61..=67 {
+            for x in -3..=3 {
+                for z in -3..=3 {
+                    let previous = before.get(x, y, z);
+                    if previous != 0 && world.get(x, y, z) == 0 {
+                        destroyed += 1;
+                        if let Some(stack) = special::blast_harvest_item(previous, (x, y, z), phase)
+                        {
+                            expected.insert(((x, y, z), stack.id));
+                        }
+                    }
+                }
+            }
+        }
+        let yielded: std::collections::BTreeSet<((i32, i32, i32), i16)> = drops
+            .into_iter()
+            .map(|drop| (drop.pos, drop.stack.id))
+            .collect();
+        assert_eq!(yielded, expected, "creeper loot must equal the roll");
+        assert!(destroyed >= 8, "the blast must delete a real volume");
+        assert!(
+            !expected.is_empty(),
+            "a full blast volume at a third rate cannot all miss"
+        );
         std::fs::remove_file(path).unwrap();
     }
 
@@ -3976,7 +4079,7 @@ mod tests {
         }
 
         // Blast centered on the chunk corner cell (15, 64, 15).
-        let changed = world
+        let (changed, _) = world
             .creeper_blast_and_save(&path, (15, 64, 15), 3.0)
             .unwrap();
         let changed_set: std::collections::BTreeSet<_> = changed.iter().copied().collect();
