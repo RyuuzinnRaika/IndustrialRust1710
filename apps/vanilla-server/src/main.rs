@@ -8823,10 +8823,10 @@ fn run_player_admin_command(
             let origin = hub
                 .player_position(actor)?
                 .ok_or_else(|| bad("actor not online"))?;
-            let pos = commands::summon_coordinates(coords, Some(origin))?;
+            let (pos, nbt) = commands::summon_coordinates(coords, Some(origin))?;
             let state = world.lock().map_err(|_| bad("world mutex poisoned"))?;
             let mut entities = mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
-            let spawn = entities.summon_command(&state, entity, pos)?;
+            let spawn = entities.summon_command(&state, entity, pos, &nbt)?;
             drop(entities);
             drop(state);
             hub.broadcast_in_dimension_view(*dimension, pos, spawn);
@@ -9356,10 +9356,10 @@ fn start_clock_console(
                     Ok(())
                 })(),
                 ["/summon", entity, coords @ ..] => (|| -> io::Result<()> {
-                    let pos = commands::summon_coordinates(coords, None)?;
+                    let (pos, nbt) = commands::summon_coordinates(coords, None)?;
                     let state = world.lock().map_err(|_| bad("world mutex poisoned"))?;
                     let mut entities = mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
-                    let spawn = entities.summon_command(&state, entity, pos)?;
+                    let spawn = entities.summon_command(&state, entity, pos, &nbt)?;
                     drop(entities);
                     drop(state);
                     hub.broadcast_in_dimension_view(dimensions::Dimension::Overworld, pos, spawn);

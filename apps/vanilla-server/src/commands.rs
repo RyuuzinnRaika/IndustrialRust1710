@@ -97,7 +97,7 @@ const COMMAND_GUIDE: &[CommandGuide] = &[
     },
     CommandGuide {
         name: "/summon",
-        usage: "/summon <entity> [x y z] (console requires coordinates)",
+        usage: "/summon <entity> [x y z] [dataTag] (console requires coordinates)",
         example: "/summon Zombie 0 64 0",
         access: "Player: verified OP 2; console: local audit",
         console_only: false,
@@ -846,20 +846,21 @@ pub fn effect_args(parts: &[&str]) -> io::Result<EffectRequest> {
     })
 }
 
-/// /summon <LegacyEntityName> [x y z]. The pre-1.8 optional SNBT compound
-/// is rejected until entity NBT validation is implemented.
+/// /summon <LegacyEntityName> [x y z] [dataTag]. Java 1.7.10 accepts a
+/// trailing NBT compound; this server validates a curated subset and
+/// rejects every other key or syntax (full SNBT stays out of scope).
 pub fn summon_coordinates(
     args: &[&str],
     origin: Option<PlayerPosition>,
-) -> io::Result<PlayerPosition> {
-    let coords = match args {
-        [] => return origin.ok_or_else(|| invalid("console /summon requires x y z")),
-        [x, y, z] => [*x, *y, *z],
-        _ => {
-            return Err(invalid(
-                "Usage: /summon <entity> [x y z] (NBT not implemented)",
-            ))
+) -> io::Result<(PlayerPosition, crate::mobs::SummonOptions)> {
+    let (coords, compound) = match args {
+        [] => {
+            let origin = origin.ok_or_else(|| invalid("console /summon requires x y z"))?;
+            return Ok((origin, crate::mobs::SummonOptions::default()));
         }
+        [x, y, z] => ([*x, *y, *z], None),
+        [x, y, z, nbt] => ([*x, *y, *z], Some(*nbt)),
+        _ => return Err(invalid("Usage: /summon <entity> [x y z] [dataTag]")),
     };
     if origin.is_none() && coords.iter().any(|v| v.starts_with('~')) {
         return Err(invalid("console summon requires absolute coordinates"));
@@ -869,7 +870,62 @@ pub fn summon_coordinates(
         y: 0.0,
         z: 0.0,
     });
-    teleport_coordinates(coords[0], coords[1], coords[2], origin)
+    Ok((
+        teleport_coordinates(coords[0], coords[1], coords[2], origin)?,
+        summon_nbt(compound)?,
+    ))
+}
+
+/// Parse the curated /summon dataTag subset. Accepted grammar (the chat
+/// line splits on spaces, so no whitespace anywhere):
+/// `{CustomName:"text",CustomNameVisible:1b,NoAI:1}` with 0/1 (optionally
+/// byte-suffixed) numbers. An absent or empty compound yields defaults;
+/// unknown keys are refused, never ignored, so a typo can never silently
+/// drop a safety tag like NoAI.
+fn summon_nbt(compound: Option<&str>) -> io::Result<crate::mobs::SummonOptions> {
+    let mut options = crate::mobs::SummonOptions::default();
+    let Some(text) = compound else {
+        return Ok(options);
+    };
+    let inner = text
+        .strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}'))
+        .ok_or_else(|| invalid("summon dataTag must be one {...} compound"))?;
+    if inner.is_empty() {
+        return Ok(options);
+    }
+    for entry in inner.split(',') {
+        let (key, value) = entry
+            .split_once(':')
+            .ok_or_else(|| invalid("summon dataTag entries need key:value"))?;
+        match key {
+            "CustomName" => {
+                let name = value
+                    .strip_prefix('"')
+                    .and_then(|v| v.strip_suffix('"'))
+                    .ok_or_else(|| invalid("CustomName needs a quoted string"))?;
+                if name.is_empty() || name.len() > 64 {
+                    return Err(invalid("CustomName must be 1..=64 bytes"));
+                }
+                if name.chars().any(|c| c.is_control()) {
+                    return Err(invalid("CustomName contains control characters"));
+                }
+                options.custom_name = Some(name.to_owned());
+            }
+            "CustomNameVisible" => options.name_visible = summon_flag(value)?,
+            "NoAI" => options.no_ai = summon_flag(value)?,
+            _ => return Err(invalid("unsupported /summon dataTag key")),
+        }
+    }
+    Ok(options)
+}
+
+fn summon_flag(value: &str) -> io::Result<bool> {
+    match value.strip_suffix('b').unwrap_or(value) {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(invalid("summon dataTag flags must be 0 or 1")),
+    }
 }
 
 /// Java 1.7.10 numeric enchantment IDs; aliases are intentionally excluded
@@ -1208,15 +1264,18 @@ mod tests {
     }
 
     #[test]
-    fn summon_arguments_reject_nbt_and_unverified_console_relative_origin() {
+    fn summon_arguments_parse_the_validated_data_tag_subset() {
         let player = PlayerPosition {
             x: 7.0,
             y: 70.0,
             z: 9.0,
         };
-        assert_eq!(summon_coordinates(&[], Some(player)).unwrap(), player);
+        let (position, options) = summon_coordinates(&[], Some(player)).unwrap();
+        assert_eq!(position, player);
+        assert_eq!(options, crate::mobs::SummonOptions::default());
+        let (position, _) = summon_coordinates(&["~1", "~", "10"], Some(player)).unwrap();
         assert_eq!(
-            summon_coordinates(&["~1", "~", "10"], Some(player)).unwrap(),
+            position,
             PlayerPosition {
                 x: 8.0,
                 y: 70.0,
@@ -1225,7 +1284,41 @@ mod tests {
         );
         assert!(summon_coordinates(&[], None).is_err());
         assert!(summon_coordinates(&["~", "64", "1"], None).is_err());
-        assert!(summon_coordinates(&["1", "64", "2", "{CustomName:A}"], Some(player)).is_err());
+        // The curated subset parses; byte suffixes are optional.
+        let (_, options) = summon_coordinates(
+            &["1", "64", "2", "{CustomName:\"Betsy\",NoAI:1b}"],
+            Some(player),
+        )
+        .unwrap();
+        assert_eq!(options.custom_name.as_deref(), Some("Betsy"));
+        assert!(options.no_ai);
+        assert!(!options.name_visible);
+        let (_, options) = summon_coordinates(
+            &["1", "64", "2", "{CustomNameVisible:1,NoAI:0}"],
+            Some(player),
+        )
+        .unwrap();
+        assert!(options.name_visible);
+        assert!(!options.no_ai);
+        assert!(summon_coordinates(&["1", "64", "2", "{}"], Some(player))
+            .unwrap()
+            .1
+            .custom_name
+            .is_none());
+        // Everything else is refused rather than silently ignored.
+        for bad in [
+            "{CustomName:A}",    // unquoted string
+            "{NoAI:2}",          // not a flag value
+            "{SleepingFor:%0}",  // unknown key
+            "{CustomName:\"\"}", // empty name
+            "{CustomName:\"a\"", // unterminated compound
+            "{CustomName}",      // missing value
+        ] {
+            assert!(
+                summon_coordinates(&["1", "64", "2", bad], Some(player)).is_err(),
+                "must reject {bad}"
+            );
+        }
     }
 
     #[test]

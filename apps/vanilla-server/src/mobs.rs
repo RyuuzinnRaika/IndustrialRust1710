@@ -253,6 +253,55 @@ mod uuid36 {
 fn zero_uuid() -> [u8; 36] {
     [0; 36]
 }
+/// A /summon CustomName stored as bytes so `Mob` stays `Copy`. The 64-byte
+/// cap matches vanilla's own name limit; `len` 0 means no name was set.
+#[derive(Clone, Copy, Debug)]
+struct CustomName {
+    bytes: [u8; 64],
+    len: u8,
+}
+impl Default for CustomName {
+    fn default() -> Self {
+        Self {
+            bytes: [0; 64],
+            len: 0,
+        }
+    }
+}
+impl CustomName {
+    fn text(&self) -> Option<&str> {
+        (self.len > 0)
+            .then(|| std::str::from_utf8(&self.bytes[..self.len as usize]).ok())
+            .flatten()
+    }
+    fn set(&mut self, name: &str) {
+        self.len = name.len().min(64) as u8;
+        self.bytes[..self.len as usize].copy_from_slice(&name.as_bytes()[..self.len as usize]);
+    }
+}
+/// Serde codec for the capped name buffer (serde lacks array N>32 impls).
+mod name64 {
+    use super::CustomName;
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(name: &CustomName, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(name.text().unwrap_or(""))
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<CustomName, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let mut out = CustomName::default();
+        out.set(&text);
+        Ok(out)
+    }
+}
+/// The curated `/summon` NBT subset handed over by `commands`; each field
+/// maps to exactly one 1.7.10 entity concept (DataWatcher name pair, the
+/// NoAI AI tag). Full SNBT, items and boss data remain out of scope.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SummonOptions {
+    pub custom_name: Option<String>,
+    pub name_visible: bool,
+    pub no_ai: bool,
+}
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 struct Mob {
     id: i32,
@@ -328,6 +377,17 @@ struct Mob {
     leash_holder: Option<i32>,
     #[serde(skip)]
     last_ride_tick: u64,
+    /// /summon CustomName: the 1.7.10 Entity DataWatcher string at index 2.
+    #[serde(default, with = "name64")]
+    custom_name: CustomName,
+    /// DataWatcher byte index 3: render the nametag without a crosshair.
+    #[serde(default)]
+    name_visible: bool,
+    /// /summon NoAI: the server simulation never walks, targets, bites,
+    /// ignites, breeds or breaks doors for this Mob. Block push-out, damage
+    /// and the hit flash stay active, as they are physics, not AI.
+    #[serde(default)]
+    no_ai: bool,
 }
 impl Mob {
     fn spawn(self) -> Event {
@@ -393,6 +453,16 @@ impl Mob {
             // Java 1.7.10 EntityOcelot: byte 16 (0x02 sitting, 0x04 tamed)
             // and string 19 (owner UUID).
             self.push_ocelot_fields(&mut body);
+        }
+        if let Some(name) = self.custom_name.text() {
+            // Java 1.7.10 Entity: string index 2 (custom name) and byte
+            // index 3 (always render the nametag). Trackers draw the tag
+            // from these; a re-tracked player sees the same name.
+            body.push((5 << 5) | 2);
+            write_varint(name.len() as u32, &mut body);
+            body.extend_from_slice(name.as_bytes());
+            body.push(3);
+            body.push(u8::from(self.name_visible));
         }
         // All living mobs expose health as a float at DataWatcher index 6,
         // not only bosses. New joiners must observe the current shared HP.
@@ -1669,6 +1739,9 @@ impl Mobs {
             rider: None,
             leash_holder: None,
             last_ride_tick: 0,
+            custom_name: CustomName::default(),
+            name_visible: false,
+            no_ai: false,
         };
         let event = mob.spawn();
         self.entities.insert(id, mob);
@@ -1676,12 +1749,15 @@ impl Mobs {
     }
     /// Persist a bounded 1.7.10 Mob summon *before* publishing the spawn
     /// packet. Reuse the same entity IDs, AI and save format as natural spawns.
-    /// NBT and bosses require their own validated command implementation.
+    /// The curated NBT subset (CustomName, CustomNameVisible, NoAI) arrives
+    /// already validated by `commands::summon_arguments`; full SNBT,
+    /// equipment and bosses require their own implementations.
     pub fn summon_command(
         &mut self,
         world: &World,
         entity: &str,
         at: PlayerPosition,
+        nbt: &SummonOptions,
     ) -> io::Result<Event> {
         let kind = match entity {
             "Zombie" => Kind::Zombie,
@@ -1731,7 +1807,18 @@ impl Mobs {
             ));
         }
         let previous_id = self.next_id;
-        let packet = self.insert(kind, at, false);
+        let mut packet = self.insert(kind, at, false);
+        if nbt.no_ai || nbt.name_visible || nbt.custom_name.is_some() {
+            // Apply the tag before the save below and rebuild the spawn
+            // packet, so the first tracker and the durable snapshot agree.
+            let mob = self.entities.get_mut(&previous_id).expect("inserted Mob");
+            mob.no_ai = nbt.no_ai;
+            mob.name_visible = nbt.name_visible;
+            if let Some(name) = &nbt.custom_name {
+                mob.custom_name.set(name);
+            }
+            packet = mob.spawn();
+        }
         if let Err(error) = self.save(world) {
             self.entities.remove(&previous_id);
             self.next_id = previous_id;
@@ -1784,6 +1871,7 @@ impl Mobs {
             .values()
             .filter(|mob| {
                 mob.kind == Kind::Zombie
+                    && !mob.no_ai
                     && mob.health > 0
                     && (mob.bite_tick == 0 || now.saturating_sub(mob.bite_tick) >= ATTACK_INTERVAL)
             })
@@ -3423,6 +3511,13 @@ impl Mobs {
                         events.push(multiplayer::teleport(mob.id, &pushed, 0.0, 0.0));
                     }
                 }
+                // /summon NoAI: physics above (the block push-out) stays
+                // active, but every AI decision below - walking, targeting,
+                // biting, fusing, breeding, door breaking - is skipped, the
+                // way vanilla gates EntityLiving's AI updates on the tag.
+                if mob.no_ai {
+                    continue;
+                }
                 if mob.baby {
                     mob.age_ticks = mob.age_ticks.saturating_add(1);
                     if mob.age_ticks >= 24000 {
@@ -3903,6 +3998,7 @@ impl Mobs {
                 .values()
                 .filter(|m| {
                     m.kind == Kind::IronGolem
+                        && !m.no_ai
                         && (m.bite_tick == 0 || now.saturating_sub(m.bite_tick) >= 20)
                 })
                 .copied()
@@ -3948,6 +4044,7 @@ impl Mobs {
                 .values()
                 .filter(|wolf| {
                     wolf.kind == Kind::Wolf
+                        && !wolf.no_ai
                         && wolf.tamed
                         && !wolf.sitting
                         && (wolf.bite_tick == 0 || now.saturating_sub(wolf.bite_tick) >= 10)
@@ -5200,6 +5297,93 @@ mod tests {
         );
     }
 
+    /// The curated /summon dataTag: the DataWatcher name pair (string 2,
+    /// visibility byte 3) rides on the spawn packet, NoAI freezes every
+    /// server AI decision while the mob stays damageable, and both tags
+    /// survive the durable snapshot round trip.
+    #[test]
+    fn summon_data_tag_names_the_mob_and_noai_freezes_only_ai() {
+        let world = World::new();
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-summon-nbt-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut mobs = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        // The prototype floor tops out at y=64; standing mobs walk on it.
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        let options = SummonOptions {
+            custom_name: Some("Betsy".to_owned()),
+            name_visible: true,
+            no_ai: true,
+        };
+        let packet = mobs.summon_command(&world, "Zombie", at, &options).unwrap();
+        // Spawn packet carries string index 2 "Betsy" and byte index 3 = 1.
+        let mut expected = Vec::new();
+        expected.push((5 << 5) | 2);
+        expected.push(5);
+        expected.extend_from_slice(b"Betsy");
+        expected.push(3);
+        expected.push(1);
+        assert!(
+            packet.body.windows(expected.len()).any(|w| w == expected),
+            "spawn packet missing the name DataWatcher pair"
+        );
+
+        // Control: an ordinary zombie across the watcher does close in, so
+        // the NoAI assertions below cannot pass on a dead simulation setup.
+        let control_at = PlayerPosition {
+            x: 10.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        mobs.summon_command(&world, "Zombie", control_at, &SummonOptions::default())
+            .unwrap();
+        let control_id = mobs.next_id - 1;
+        let watcher = PlayerPosition {
+            x: 5.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        let id = mobs.next_id - 2;
+        for tick in 21..=61 {
+            let events = mobs.tick(tick, &world, &[watcher]);
+            assert_eq!(mobs.entities[&id].position, at, "NoAI zombie wandered");
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| event.id == 0x18 && event.body[..4] == id.to_be_bytes()),
+                "NoAI zombie published movement at tick {tick}"
+            );
+        }
+        assert!(
+            mobs.entities[&control_id].position.x < 10.4,
+            "control zombie never approached; the NoAI check would be vacuous"
+        );
+        // Still damageable: only AI is off, not the entity itself.
+        assert!(
+            mobs.damage_from_dispenser_arrow(id, 42).is_some(),
+            "NoAI zombie took no damage"
+        );
+        assert!(
+            mobs.entities[&id].health < 20,
+            "NoAI zombie health unchanged"
+        );
+
+        // Durable across restart.
+        let loaded = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let stored = &loaded.entities[&id];
+        assert!(stored.no_ai);
+        assert!(stored.name_visible);
+        assert_eq!(stored.custom_name.text(), Some("Betsy"));
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn mob_motion_is_transient_across_snapshots() {
         let mut mobs = Mobs::default();
@@ -5403,11 +5587,13 @@ mod tests {
             y: 90.0,
             z: 0.5,
         };
-        let packet = mobs.summon_command(&world, "Cow", at).unwrap();
+        let packet = mobs
+            .summon_command(&world, "Cow", at, &SummonOptions::default())
+            .unwrap();
         assert_eq!(packet.id, 0x0f);
         assert_eq!(mobs.entities.len(), 1);
         assert!(mobs
-            .summon_command(&world, "minecraft:netherite", at)
+            .summon_command(&world, "minecraft:netherite", at, &SummonOptions::default())
             .is_err());
         let loaded = Mobs::load_or_new(&world, true, 2, &path).unwrap();
         assert_eq!(loaded.entities.len(), 1);
