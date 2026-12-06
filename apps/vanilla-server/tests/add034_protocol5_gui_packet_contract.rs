@@ -292,13 +292,15 @@ fn add034_only_protocol5_packets_reach_the_client() {
 
     // Chest: place, open, click a slot, close.
     creative_set(&mut client, 36, 54, 1);
-    use_block(&mut client, gx, 63, gz, Some((54, 1)));
+    // Chest two cells off the spawn column: #1351 rejects a solid block
+    // inside the placer's own cell (vanilla self-overlap).
+    use_block(&mut client, gx - 2, 63, gz, Some((54, 1)));
     client
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x23 && payload.len() >= 11 && payload[9] == 54
         })
         .expect("chest placement");
-    let chest_window = open_window(&mut client, gx, 64, gz);
+    let chest_window = open_window(&mut client, gx - 2, 64, gz);
     let _ = click(&mut client, chest_window, 0, 1);
     client.send(&frame(0x0d, &[chest_window]));
 

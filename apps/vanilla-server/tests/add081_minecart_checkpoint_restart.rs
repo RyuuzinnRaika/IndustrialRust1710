@@ -222,7 +222,7 @@ fn add081_minecart_checkpoint_persists_and_restarts_after_twenty_ticks() {
         );
         let saved = fs::read(&minecarts).expect("read persisted minecarts");
         let snapshot: Value = serde_json::from_slice(&saved).expect("valid minecart JSON");
-        assert_eq!(snapshot["version"], 1);
+        assert_eq!(snapshot["version"], 2);
         assert_eq!(snapshot["next"], 0);
         assert_eq!(snapshot["carts"], serde_json::json!([]));
         if let Some(previous) = &first_snapshot {

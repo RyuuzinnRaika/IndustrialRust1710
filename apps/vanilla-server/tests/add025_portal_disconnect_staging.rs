@@ -367,6 +367,13 @@ fn add025_portal_disconnect_resumes_in_exactly_one_dimension() {
     // second stone lands on top of the first — under load a single
     // response can arrive late and poison a naive scan. The probe
     // stones form the bottom of the platform column.
+    // Step aside before probing: on this seed the spawn point embeds the
+    // player inside the surface gravel, and #1351 rejects any placement
+    // that overlaps the placer. Two cells east, hovering two blocks up,
+    // keeps the whole probe column and its verification clicks in reach
+    // while no target cell contains the player.
+    move_to(&mut client, cx as f64 + 2.5, 66.0, cz as f64 + 0.5);
+    client.collect(Duration::from_millis(300));
     creative_set(&mut client, 36, 1, 64);
     let mut ground_top = None;
     for y in (48..=72).rev() {

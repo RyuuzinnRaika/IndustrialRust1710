@@ -1645,7 +1645,9 @@ fn native_protocol5_crafting_inventory_and_workbench_gui_roundtrip() {
     click(&mut client, 0, 36, 9, 0); // hold crafted table in hotbar
 
     // Place the crafting table atop the default grass and open its 3x3 GUI.
-    let mut place = 0i32.to_be_bytes().to_vec();
+    // Two cells off the spawn column: #1351 rejects a solid block placed
+    // inside the placer's own cell (vanilla self-overlap).
+    let mut place = 2i32.to_be_bytes().to_vec();
     place.push(63);
     place.extend_from_slice(&0i32.to_be_bytes());
     place.push(1); // top face
@@ -1658,7 +1660,7 @@ fn native_protocol5_crafting_inventory_and_workbench_gui_roundtrip() {
     until_packet(&mut client, 0x23, |p| {
         p.len() >= 11 && p[4] == 64 && p[9] == 58
     });
-    let mut use_table = 0i32.to_be_bytes().to_vec();
+    let mut use_table = 2i32.to_be_bytes().to_vec();
     use_table.push(64);
     use_table.extend_from_slice(&0i32.to_be_bytes());
     use_table.push(1);
@@ -1710,7 +1712,8 @@ fn native_single_chest_shared_storage_and_protocol5_gui() {
     let server = NativeServer::start();
     let (mut alice, _, _) = server.join("RustTester");
 
-    // Authoritative Creative chest placement on the default flat grass.
+    // Authoritative Creative chest placement on the default flat grass,
+    // two cells off the spawn column (#1351 vanilla self-overlap reject).
     let creative = |slot: i16, id: i16, count: u8| {
         let mut p = slot.to_be_bytes().to_vec();
         p.extend_from_slice(&id.to_be_bytes());
@@ -1721,7 +1724,7 @@ fn native_single_chest_shared_storage_and_protocol5_gui() {
     };
     alice.write_all(&creative(36, 54, 1)).unwrap();
     until_packet(&mut alice, 0x2f, |p| p.starts_with(&[0, 0, 36]));
-    let mut place = 0i32.to_be_bytes().to_vec();
+    let mut place = 2i32.to_be_bytes().to_vec();
     place.push(63);
     place.extend_from_slice(&0i32.to_be_bytes());
     place.push(1);
@@ -1735,7 +1738,7 @@ fn native_single_chest_shared_storage_and_protocol5_gui() {
         p.len() >= 11 && p[4] == 64 && p[9] == 54
     });
 
-    let mut open = 0i32.to_be_bytes().to_vec();
+    let mut open = 2i32.to_be_bytes().to_vec();
     open.push(64);
     open.extend_from_slice(&0i32.to_be_bytes());
     open.push(1);
@@ -1772,7 +1775,7 @@ fn native_single_chest_shared_storage_and_protocol5_gui() {
     let stored = server.directory.join("flat.chests.json");
     await_file(&stored);
     let snapshot: Value = serde_json::from_slice(&fs::read(&stored).unwrap()).unwrap();
-    assert_eq!(snapshot["entries"]["0,64,0"][0]["count"], 5);
+    assert_eq!(snapshot["entries"]["2,64,0"][0]["count"], 5);
 
     let (mut bob, _, _) = server.join("TwinAlpha");
     bob.write_all(&frame(8, &open)).unwrap();
@@ -1827,7 +1830,7 @@ fn native_open_window_packets_cover_other_interactive_gui_blocks() {
             p.starts_with(&[0, 0, 36, item_id[0], item_id[1]])
         });
 
-        let mut place = 0i32.to_be_bytes().to_vec();
+        let mut place = 2i32.to_be_bytes().to_vec();
         place.push(63);
         place.extend_from_slice(&0i32.to_be_bytes());
         place.push(1);
@@ -1839,7 +1842,7 @@ fn native_open_window_packets_cover_other_interactive_gui_blocks() {
         player.write_all(&frame(8, &place)).unwrap();
         until_packet(&mut player, 0x23, |p| p.len() >= 11 && p[4] == 64);
 
-        let mut open = 0i32.to_be_bytes().to_vec();
+        let mut open = 2i32.to_be_bytes().to_vec();
         open.push(64);
         open.extend_from_slice(&0i32.to_be_bytes());
         open.push(1);
@@ -1853,7 +1856,7 @@ fn native_open_window_packets_cover_other_interactive_gui_blocks() {
         // A Creative Start Dig removes the now-empty GUI block instantly.
         // Verify the real server reports air before exercising the next case.
         let mut dig = vec![0u8];
-        dig.extend_from_slice(&0i32.to_be_bytes());
+        dig.extend_from_slice(&2i32.to_be_bytes());
         dig.push(64);
         dig.extend_from_slice(&0i32.to_be_bytes());
         dig.push(1);
@@ -1898,7 +1901,7 @@ fn reg131_protocol5_chest_number_key_swaps_and_survives_reconnect() {
 
     client.write_all(&creative(36, 54, 1)).unwrap();
     until_packet(&mut client, 0x2f, |b| b.starts_with(&[0, 0, 36]));
-    let mut place = 0i32.to_be_bytes().to_vec();
+    let mut place = 2i32.to_be_bytes().to_vec();
     place.push(63);
     place.extend_from_slice(&0i32.to_be_bytes());
     place.push(1);
@@ -1919,7 +1922,7 @@ fn reg131_protocol5_chest_number_key_swaps_and_survives_reconnect() {
     client.write_all(&creative(37, 17, 2)).unwrap();
     until_packet(&mut client, 0x2f, |b| b.starts_with(&[0, 0, 37]));
 
-    let mut open = 0i32.to_be_bytes().to_vec();
+    let mut open = 2i32.to_be_bytes().to_vec();
     open.push(64);
     open.extend_from_slice(&0i32.to_be_bytes());
     open.push(1);
@@ -1947,8 +1950,8 @@ fn reg131_protocol5_chest_number_key_swaps_and_survives_reconnect() {
     assert_eq!(inv["slots"][36]["id"], 17);
     assert_eq!(inv["slots"][36]["count"], 2);
     assert!(inv["slots"][37].is_null());
-    assert_eq!(storage["entries"]["0,64,0"][0]["id"], 5);
-    assert_eq!(storage["entries"]["0,64,0"][0]["count"], 3);
+    assert_eq!(storage["entries"]["2,64,0"][0]["id"], 5);
+    assert_eq!(storage["entries"]["2,64,0"][0]["count"], 3);
 
     let (accepted_bad, _) = click(&mut client, 63, 0, 2, 4);
     assert!(
@@ -1965,7 +1968,7 @@ fn reg131_protocol5_chest_number_key_swaps_and_survives_reconnect() {
         serde_json::from_slice(&fs::read(&inventory_path).unwrap()).unwrap();
     let final_chest: Value = serde_json::from_slice(&fs::read(&chest_path).unwrap()).unwrap();
     assert_eq!(final_inventory["slots"][36]["id"], 17);
-    assert_eq!(final_chest["entries"]["0,64,0"][0]["id"], 5);
+    assert_eq!(final_chest["entries"]["2,64,0"][0]["id"], 5);
 }
 
 #[test]
@@ -1982,7 +1985,7 @@ fn native_ender_chest_is_personal_and_survives_reopening_over_tcp() {
     };
     alice.write_all(&creative(36, 130, 1)).unwrap();
     until_packet(&mut alice, 0x2f, |p| p.starts_with(&[0, 0, 36]));
-    let mut placement = 0i32.to_be_bytes().to_vec();
+    let mut placement = 2i32.to_be_bytes().to_vec();
     placement.push(63);
     placement.extend_from_slice(&0i32.to_be_bytes());
     placement.push(1);
@@ -1994,7 +1997,7 @@ fn native_ender_chest_is_personal_and_survives_reopening_over_tcp() {
     alice.write_all(&frame(8, &placement)).unwrap();
     until_packet(&mut alice, 0x23, |p| p.len() >= 11 && p[4] == 64);
 
-    let mut open = 0i32.to_be_bytes().to_vec();
+    let mut open = 2i32.to_be_bytes().to_vec();
     open.push(64);
     open.extend_from_slice(&0i32.to_be_bytes());
     open.push(1);
@@ -2213,7 +2216,7 @@ fn native_furnace_protocol5_gui_fuel_and_20tps_smelting() {
     // Place an unlit furnace above the grass at the origin.
     alice.write_all(&creative(36, 61, 1)).unwrap();
     until_packet(&mut alice, 0x2f, |p| p.starts_with(&[0, 0, 36]));
-    let mut place = 0i32.to_be_bytes().to_vec();
+    let mut place = 2i32.to_be_bytes().to_vec();
     place.push(63);
     place.extend_from_slice(&0i32.to_be_bytes());
     place.push(1);
@@ -2226,7 +2229,7 @@ fn native_furnace_protocol5_gui_fuel_and_20tps_smelting() {
     until_packet(&mut alice, 0x23, |p| {
         p.len() >= 11 && p[4] == 64 && p[9] == 61
     });
-    let mut open = 0i32.to_be_bytes().to_vec();
+    let mut open = 2i32.to_be_bytes().to_vec();
     open.push(64);
     open.extend_from_slice(&0i32.to_be_bytes());
     open.push(1);
@@ -2276,7 +2279,7 @@ fn native_furnace_protocol5_gui_fuel_and_20tps_smelting() {
     let deadline = Instant::now() + Duration::from_secs(16);
     let completed = loop {
         let document: Value = serde_json::from_slice(&fs::read(&saved_path).unwrap()).unwrap();
-        let furnace = &document["entries"]["0,64,0"];
+        let furnace = &document["entries"]["2,64,0"];
         if furnace["slots"][2]["id"] == 265 {
             break furnace.clone();
         }
@@ -2317,7 +2320,7 @@ fn native_furnace_protocol5_gui_fuel_and_20tps_smelting() {
     drop(alice);
     server.wait_idle();
     let updated: Value = serde_json::from_slice(&fs::read(saved_path).unwrap()).unwrap();
-    assert!(updated["entries"]["0,64,0"]["slots"][2].is_null());
+    assert!(updated["entries"]["2,64,0"]["slots"][2].is_null());
     let inv = server.directory.join("players/twinalpha.inventory.json");
     await_file(&inv);
     let value: Value = serde_json::from_slice(&fs::read(inv).unwrap()).unwrap();
@@ -3487,9 +3490,10 @@ fn native_protocol5_gravity_sand_falls_after_support_is_mined() {
     client.write_all(&frame(0x10, &creative)).unwrap();
     until_packet(&mut client, 0x2f, |b| b == [0, 0, 36, 0, 12, 64, 0, 0, 0]);
 
-    // Place sand above grass (y64). Supported sand should remain stationary.
+    // Place sand above grass (y64) two cells off the spawn column (#1351
+    // vanilla self-overlap reject). Supported sand should remain stationary.
     let mut place = Vec::new();
-    place.extend_from_slice(&0i32.to_be_bytes());
+    place.extend_from_slice(&2i32.to_be_bytes());
     place.push(63);
     place.extend_from_slice(&0i32.to_be_bytes());
     place.push(1);
@@ -3506,7 +3510,7 @@ fn native_protocol5_gravity_sand_falls_after_support_is_mined() {
     // Removing the grass wakes sand one block above it. The world tick,
     // not the client, moves it downward and sends both block updates.
     let mut dig = vec![0u8];
-    dig.extend_from_slice(&0i32.to_be_bytes());
+    dig.extend_from_slice(&2i32.to_be_bytes());
     dig.push(63);
     dig.extend_from_slice(&0i32.to_be_bytes());
     dig.push(1);
@@ -4104,6 +4108,204 @@ fn minecart_dismount_is_safe_in_both_modes_and_restart_preserves_position_invent
     assert_eq!(saved["slots"][36]["count"], 1);
     drop(rejoined);
     server.wait_idle();
+}
+
+#[test]
+fn chest_minecart_opens_container_keeps_contents_and_drops_on_break() {
+    let mut server = NativeServer::start();
+    let (mut client, _, _) = server.join("RustTester");
+
+    let creative_slot = |id: i16| {
+        let mut payload = 36i16.to_be_bytes().to_vec();
+        payload.extend_from_slice(&id.to_be_bytes());
+        payload.push(1);
+        payload.extend_from_slice(&0i16.to_be_bytes());
+        payload.push(0); // no NBT: single TAG_End byte
+        frame(0x10, &payload)
+    };
+    let place = |x: i32, y: u8, id: i16| {
+        let mut payload = x.to_be_bytes().to_vec();
+        payload.push(y);
+        payload.extend_from_slice(&0i32.to_be_bytes());
+        payload.push(1); // top face
+        payload.extend_from_slice(&id.to_be_bytes());
+        payload.push(1);
+        payload.extend_from_slice(&0i16.to_be_bytes());
+        payload.push(0); // no NBT: single TAG_End byte
+        payload.extend_from_slice(&[8, 8, 8]);
+        frame(0x08, &payload)
+    };
+    let is_cart_spawn = |body: &[u8]| {
+        let mut remaining = body;
+        read_varint(&mut remaining).is_ok() && remaining.first() == Some(&10)
+    };
+    let is_item_spawn = |body: &[u8]| {
+        let mut remaining = body;
+        read_varint(&mut remaining).is_ok() && remaining.first() == Some(&2)
+    };
+
+    // Rail, then the chest minecart item 342 on top of it.
+    client.write_all(&creative_slot(66)).unwrap();
+    until_packet(&mut client, 0x2f, |body| {
+        body.len() == 9 && body[3..5] == 66i16.to_be_bytes()
+    });
+    client.write_all(&place(2, 63, 66)).unwrap();
+    until_packet(&mut client, 0x23, |body| {
+        body.len() == 11 && body[0..4] == 2i32.to_be_bytes() && body[9] == 66
+    });
+    client.write_all(&creative_slot(342)).unwrap();
+    until_packet(&mut client, 0x2f, |body| {
+        body.len() == 9 && body[3..5] == 342i16.to_be_bytes()
+    });
+    client.write_all(&place(2, 64, 342)).unwrap();
+    let spawned = until_packet(&mut client, 0x0e, is_cart_spawn);
+    let mut spawn_body = spawned.as_slice();
+    let cart_id = i32::try_from(read_varint(&mut spawn_body).unwrap()).unwrap();
+    assert_eq!(spawn_body[0], 10); // Spawn Object: minecart
+    assert_eq!(
+        spawn_body[spawn_body.len() - 1],
+        1,
+        "the spawn data int must announce the chest subtype"
+    );
+
+    // Protocol 5 object spawn carries no DataWatcher, so the server must
+    // follow with Entity Metadata 0x1C setting CartType byte 17 to 1; the
+    // client renders the chest from it.
+    until_packet(&mut client, 0x1c, |body| {
+        body.len() == 7 && body[0..4] == cart_id.to_be_bytes() && body[4..] == [17, 1, 0x7f]
+    });
+
+    // Right-click opens a 27-slot Chest window (0x2D, kind 0) instead of
+    // attaching a rider: no 0x1B may precede the window.
+    let mut interact = cart_id.to_be_bytes().to_vec();
+    interact.push(0);
+    client.write_all(&frame(0x02, &interact)).unwrap();
+    let mut window_id = 0u8;
+    for _ in 0..MAX_PACKETS {
+        let (id, body) = receive(&mut client);
+        if id == 0 && body.len() == 4 {
+            client.write_all(&frame(0, &body)).unwrap();
+        }
+        assert!(id != 0x1b, "a chest minecart must never accept a rider");
+        if id == 0x2d && body.len() >= 2 && body[1] == 0 {
+            window_id = body[0];
+            break;
+        }
+    }
+    assert_ne!(window_id, 0, "server never opened the cart window");
+    until_packet(&mut client, 0x30, |body| body[0] == window_id);
+
+    // Shift-click the hotbar diamond into the container. In a 27-slot
+    // chest window the hotbar begins at window slot 27 + 27 = 54.
+    client.write_all(&creative_slot(264)).unwrap();
+    until_packet(&mut client, 0x2f, |body| {
+        body.len() == 9 && body[3..5] == 264i16.to_be_bytes()
+    });
+    let mut payload = vec![window_id];
+    payload.extend_from_slice(&54i16.to_be_bytes());
+    payload.push(0); // left button
+    payload.extend_from_slice(&1i16.to_be_bytes()); // action
+    payload.push(1); // mode 1: shift
+    payload.extend_from_slice(&(-1i16).to_be_bytes()); // empty claim
+    client.write_all(&frame(0x0e, &payload)).unwrap();
+    until_packet(&mut client, 0x32, |body| {
+        body[0] == window_id && body[3] == 1
+    });
+    until_packet(&mut client, 0x30, |body| body[0] == window_id);
+
+    // The container is durable: the sidecar carries the chest flag and the
+    // diamond in slot 0 (save-before-publish).
+    let cart_path = server.directory.join("flat.minecarts.json");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(saved) = fs::read_to_string(&cart_path) {
+            let value: Value = serde_json::from_str(&saved).unwrap();
+            if value["carts"][0]["contents"][0]["id"].as_i64() == Some(264) {
+                assert_eq!(value["carts"][0]["chest"], true);
+                assert_eq!(value["carts"][0]["contents"][0]["count"], 1);
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "cart contents never persisted");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Survival, then attack the cart: destroy plus cart item + contents.
+    server
+        .process
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"/gamemode survival RustTester\n")
+        .unwrap();
+    until_packet(&mut client, 0x2b, |body| body == [3, 0, 0, 0, 0]);
+    server.survival = true;
+    let mut attack = cart_id.to_be_bytes().to_vec();
+    attack.push(1); // Interact: attack
+    client.write_all(&frame(0x02, &attack)).unwrap();
+    until_packet(&mut client, 0x13, |body| {
+        body.len() == 5 && body[0] == 1 && body[1..] == cart_id.to_be_bytes()
+    });
+    let mut dropped = 0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while dropped < 2 {
+        let (id, body) = receive(&mut client);
+        if id == 0 && body.len() == 4 {
+            client.write_all(&frame(0, &body)).unwrap();
+        }
+        if id == 0x0e && is_item_spawn(&body) {
+            dropped += 1;
+        }
+        assert!(Instant::now() < deadline, "break never spawned the drops");
+    }
+
+    server
+        .process
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"/stop\n")
+        .unwrap();
+    until_packet(&mut client, 0x40, |_| true);
+    let deadline = Instant::now() + Duration::from_secs(25);
+    loop {
+        if let Some(status) = server.process.try_wait().unwrap() {
+            assert!(status.success(), "server failed graceful shutdown");
+            break;
+        }
+        assert!(Instant::now() < deadline, "server did not stop");
+        thread::sleep(Duration::from_millis(50));
+    }
+    drop(client);
+
+    // The cart is gone, and both stacks survive exactly once: either still
+    // on the ground (drops.json) or collected into the player inventory.
+    let saved: Value = serde_json::from_slice(&fs::read(&cart_path).unwrap()).unwrap();
+    assert_eq!(saved["carts"].as_array().unwrap().len(), 0);
+    let mut yielded: Vec<i64> = Vec::new();
+    let drops_path = server.directory.join("flat.drops.json");
+    if let Ok(bytes) = fs::read(&drops_path) {
+        let ground: Value = serde_json::from_slice(&bytes).unwrap();
+        if let Some(entries) = ground["entries"].as_object() {
+            yielded.extend(entries.values().filter_map(|e| e["stack"]["id"].as_i64()));
+        }
+    }
+    let inventory_path = server.directory.join("players/rusttester.inventory.json");
+    let inventory: Value = serde_json::from_slice(&fs::read(&inventory_path).unwrap()).unwrap();
+    yielded.extend(
+        inventory["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|slot| slot["id"].as_i64()),
+    );
+    yielded.retain(|id| *id == 342 || *id == 264);
+    yielded.sort_unstable();
+    assert_eq!(
+        yielded,
+        vec![264, 342],
+        "break must yield cart + contents once"
+    );
 }
 
 #[test]

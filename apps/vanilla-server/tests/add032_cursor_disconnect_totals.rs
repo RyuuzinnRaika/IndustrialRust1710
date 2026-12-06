@@ -342,7 +342,8 @@ fn add032_cursor_totals_survive_disconnect_and_reconnect() {
 
     // Place a chest on the ground next to the spawn point.
     creative_set(&mut client, 36, 54, 1);
-    use_block(&mut client, gx, 63, gz, Some((54, 1)));
+    let cx = gx + 2;
+    use_block(&mut client, cx, 63, gz, Some((54, 1)));
     client
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x23 && payload.len() >= 11 && payload[4] == 64 && payload[9] == 54
@@ -353,7 +354,7 @@ fn add032_cursor_totals_survive_disconnect_and_reconnect() {
     creative_set(&mut client, 37, 4, 10);
 
     // Open the chest (window 1, 27 chest slots + 36 player slots).
-    use_block(&mut client, gx, 64, gz, None);
+    use_block(&mut client, cx, 64, gz, None);
     client
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x2d && payload.first() == Some(&1)
@@ -446,7 +447,7 @@ fn add032_cursor_totals_survive_disconnect_and_reconnect() {
     assert_eq!(after["cursor"]["id"].as_i64(), Some(4));
     assert_eq!(after["cursor"]["count"].as_i64(), Some(10));
     assert_eq!(count_in_slots(&after["slots"], 4), 0);
-    use_block(&mut client2, gx, 64, gz, None);
+    use_block(&mut client2, cx, 64, gz, None);
     client2
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x2d && payload.first() == Some(&1)
@@ -488,7 +489,7 @@ fn add032_cursor_totals_survive_disconnect_and_reconnect() {
     // grand total — 10 cobblestone in the player section, chest side
     // empty, nothing on the cursor.
     let (mut client3, _) = join(port, "Keeper032");
-    use_block(&mut client3, gx, 64, gz, None);
+    use_block(&mut client3, cx, 64, gz, None);
     client3
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x2d && payload.first() == Some(&1)

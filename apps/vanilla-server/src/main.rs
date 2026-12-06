@@ -3711,11 +3711,13 @@ fn play(
                             .is_riding(entity_id);
                     // A chest minecart opens its 27-slot container instead of
                     // accepting a rider (Java 1.7.10 EntityMinecartChest).
-                    if let Some(slots) = minecarts
+                    // The guard must drop before the body re-locks, so the
+                    // pre-check is bound to a value first.
+                    let cart_container = minecarts
                         .lock()
                         .map_err(|_| bad("minecarts mutex poisoned"))?
-                        .slots(target_id)
-                    {
+                        .slots(target_id);
+                    if let Some(slots) = cart_container {
                         let reachable = minecarts
                             .lock()
                             .map_err(|_| bad("minecarts mutex poisoned"))?

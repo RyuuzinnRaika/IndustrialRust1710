@@ -392,9 +392,12 @@ fn add016_cursor_items_survive_disconnect_with_chest_open() {
     let gx = spawn.0.floor() as i32;
     let gz = spawn.2.floor() as i32;
 
-    // Place a chest on the ground next to the spawn point.
+    // Place a chest on the ground two cells away from the spawn column.
+    // Placing it in the player's own cell would be a vanilla self-overlap
+    // rejection (#1351), so the test keeps the cell beside the placer.
+    let cx = gx + 2;
     creative_set(&mut client, 36, 54, 1);
-    use_block(&mut client, gx, 63, gz, Some((54, 1)));
+    use_block(&mut client, cx, 63, gz, Some((54, 1)));
     client
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x23 && payload.len() >= 11 && payload[4] == 64 && payload[9] == 54
@@ -405,7 +408,7 @@ fn add016_cursor_items_survive_disconnect_with_chest_open() {
     creative_set(&mut client, 37, 4, 10);
 
     // Open the chest (window 1, 27 chest slots + 36 player slots).
-    use_block(&mut client, gx, 64, gz, None);
+    use_block(&mut client, cx, 64, gz, None);
     client
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x2d && payload.first() == Some(&1)
@@ -499,7 +502,7 @@ fn add016_cursor_items_survive_disconnect_with_chest_open() {
     assert_eq!(after["cursor"]["count"].as_i64(), Some(10));
     assert_eq!(count_in_slots(&after["slots"], 4), 0);
     // The chest really is empty for the reconnected player too.
-    use_block(&mut client2, gx, 64, gz, None);
+    use_block(&mut client2, cx, 64, gz, None);
     let items = client2
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x30 && payload.first() == Some(&1)

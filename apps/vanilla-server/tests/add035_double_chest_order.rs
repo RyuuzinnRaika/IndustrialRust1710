@@ -442,15 +442,17 @@ fn add035_double_chest_order_survives_reconnect() {
     let gx = spawn.0.floor() as i32;
     let gz = spawn.2.floor() as i32;
 
-    // Reversed build order: EAST half first, then WEST half.
+    // Reversed build order: EAST half first, then WEST half. The pair sits
+    // two cells off the spawn column: #1351 rejects a solid block inside
+    // the placer's own cell (vanilla self-overlap).
     creative_set(&mut client, 36, 54, 2);
-    use_block(&mut client, gx + 1, 63, gz, Some((54, 1)));
+    use_block(&mut client, gx + 3, 63, gz, Some((54, 1)));
     client
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x23 && payload.len() >= 11 && payload[9] == 54
         })
         .expect("east chest half must be placed");
-    use_block(&mut client, gx, 63, gz, Some((54, 1)));
+    use_block(&mut client, gx + 2, 63, gz, Some((54, 1)));
     client
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x23 && payload.len() >= 11 && payload[9] == 54
@@ -459,7 +461,7 @@ fn add035_double_chest_order_survives_reconnect() {
 
     // Open via the WEST half: the merged window must have 54 chest
     // slots (90 with the player section).
-    use_block(&mut client, gx, 64, gz, None);
+    use_block(&mut client, gx + 2, 64, gz, None);
     client
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x2d && payload.first() == Some(&1)
@@ -492,7 +494,7 @@ fn add035_double_chest_order_survives_reconnect() {
 
     // Reconnect and open via the EAST half: same order, same counts.
     let (mut client2, _) = join(port, "Keeper035");
-    use_block(&mut client2, gx + 1, 64, gz, None);
+    use_block(&mut client2, gx + 3, 64, gz, None);
     client2
         .until(Duration::from_secs(5), |id, payload| {
             id == 0x2d && payload.first() == Some(&1)
@@ -516,8 +518,8 @@ fn add035_double_chest_order_survives_reconnect() {
     server.stop();
     let store: Value =
         serde_json::from_slice(&std::fs::read(dir.join("flat.chests.json")).unwrap()).unwrap();
-    let west = &store["entries"][&format!("{gx},64,{gz}")];
-    let east = &store["entries"][&format!("{},64,{gz}", gx + 1)];
+    let west = &store["entries"][&format!("{},64,{gz}", gx + 2)];
+    let east = &store["entries"][&format!("{},64,{gz}", gx + 3)];
     assert_eq!(west[0]["id"].as_i64(), Some(4));
     assert_eq!(west[0]["count"].as_i64(), Some(10));
     assert_eq!(east[0]["id"].as_i64(), Some(1));
