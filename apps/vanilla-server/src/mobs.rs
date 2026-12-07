@@ -332,6 +332,13 @@ struct Mob {
     sheared: bool,
     next_egg_tick: u64,
     profession: u8,
+    /// Merchant trades completed per list entry and the accumulated villager
+    /// XP (#1131). 1.7.10 assigns the profession at spawn, so the trade
+    /// history belongs to this entity and survives restarts in the snapshot.
+    #[serde(default)]
+    trade_uses: [u8; crate::villager_trades::MAX_OFFERS],
+    #[serde(default)]
+    trade_xp: u32,
     size: u8,
     anger_until: u64,
     // Transient local light decision. Recomputed from the actual world each
@@ -1717,6 +1724,8 @@ impl Mobs {
             sheared: false,
             next_egg_tick: self.last_tick + 6000 + u64::from(id.unsigned_abs() % 6000),
             profession: (hash(self.last_tick ^ id as u64) % 5) as u8,
+            trade_uses: [0; crate::villager_trades::MAX_OFFERS],
+            trade_xp: 0,
             size,
             anger_until: 0,
             bright_spider: false,
@@ -1954,31 +1963,50 @@ impl Mobs {
         }
         Some(self.insert(creature, position, false))
     }
-    /// A bounded, server-authoritative emerald trade (GUI protocol pending).
-    /// Item transfer must be committed atomically by the calling session.
-    pub fn village_offer(
+    /// A value-bound merchant snapshot for opening the 1.7.10 trade window:
+    /// (profession, per-entry uses, accumulated villager XP). Binding to a
+    /// value keeps the session free to re-lock the registry afterwards.
+    pub fn merchant_snapshot(
         &self,
         id: i32,
         player: PlayerPosition,
-        held: Option<Stack>,
-    ) -> Option<Stack> {
+    ) -> Option<(u8, [u8; crate::villager_trades::MAX_OFFERS], u32)> {
         let villager = self.entities.get(&id)?;
-        if villager.kind != Kind::Villager || !villager.nearby(player, 3.0) || held?.id != 388 {
+        if villager.kind != Kind::Villager || !villager.nearby(player, 3.0) {
             return None;
         }
-        let product = match villager.profession {
-            0 => (297, 6), // farmer: bread
-            1 => (340, 1), // librarian: book
-            2 => (331, 3), // priest: redstone
-            3 => (265, 2), // blacksmith: iron ingot
-            _ => (320, 4), // butcher: cooked pork
+        Some((villager.profession, villager.trade_uses, villager.trade_xp))
+    }
+    /// Terms for a selected trade entry, or None when the counterparty is no
+    /// longer tradeable: dead, out of reach, or not yet unlocked. Purely a
+    /// check; the caller commits the inventory exchange first and only then
+    /// records the use via `merchant_record`, so a rejected trade never
+    /// debits (#1091).
+    pub fn merchant_terms(
+        &self,
+        id: i32,
+        player: PlayerPosition,
+        button: usize,
+    ) -> Option<crate::villager_trades::TradeOffer> {
+        let (profession, uses, _) = self.merchant_snapshot(id, player)?;
+        if button >= crate::villager_trades::unlocked_count(&uses) {
+            return None;
+        }
+        Some(crate::villager_trades::table(profession)[button])
+    }
+    /// Record a completed trade: the entry's uses saturate and the villager
+    /// accumulates XP exactly once per committed exchange (#1131).
+    pub fn merchant_record(&mut self, id: i32, button: usize) {
+        let Some(villager) = self.entities.get_mut(&id) else {
+            return;
         };
-        Some(Stack {
-            id: product.0,
-            count: product.1,
-            damage: 0,
-            nbt: None,
-        })
+        if villager.kind != Kind::Villager {
+            return;
+        }
+        let entry = button.min(crate::villager_trades::MAX_OFFERS - 1);
+        let xp = crate::villager_trades::table(villager.profession)[entry].xp;
+        villager.trade_uses[entry] = villager.trade_uses[entry].saturating_add(1);
+        villager.trade_xp = villager.trade_xp.saturating_add(u32::from(xp));
     }
     /// Split a defeated large slime/magma cube; every child receives an
     /// independent authoritative ID and an ordinary Protocol 5 spawn packet.
@@ -9817,7 +9845,7 @@ mod tests {
     }
 
     #[test]
-    fn villager_emits_authoritative_profession_offer() {
+    fn merchant_snapshot_terms_and_record_follow_the_profession_table() {
         let mut mobs = Mobs::default();
         let at = PlayerPosition {
             x: 0.5,
@@ -9826,28 +9854,59 @@ mod tests {
         };
         mobs.insert(Kind::Villager, at, false);
         mobs.entities.get_mut(&0).unwrap().profession = 0;
-        let emerald = Some(Stack {
-            id: 388,
-            count: 1,
-            damage: 0,
-            nbt: None,
-        });
-        assert_eq!(mobs.village_offer(0, at, emerald).unwrap().id, 297);
+        let (profession, uses, xp) = mobs.merchant_snapshot(0, at).unwrap();
+        assert_eq!((profession, uses, xp), (0, [0; 4], 0));
+        // Only the unlocked prefix is tradeable.
+        let first = mobs.merchant_terms(0, at, 0).unwrap();
+        assert_eq!(first.sell, (297, 3)); // farmer: emeralds -> bread
+        assert!(mobs.merchant_terms(0, at, 1).is_none());
+        // Distance and identity gates reject without mutating anything.
         assert!(mobs
-            .village_offer(
-                0,
-                at,
-                Some(Stack {
-                    id: 1,
-                    count: 1,
-                    damage: 0,
-                    nbt: None,
-                })
-            )
+            .merchant_snapshot(0, PlayerPosition { x: 50.0, ..at })
             .is_none());
-        assert!(mobs
-            .village_offer(0, PlayerPosition { x: 50.0, ..at }, emerald)
-            .is_none());
+        mobs.insert(Kind::Zombie, at, false);
+        let zombie = mobs.next_id - 1;
+        assert!(mobs.merchant_snapshot(zombie, at).is_none());
+        // Two completed uses unlock entry one; XP accumulates once each.
+        mobs.merchant_record(0, 0);
+        mobs.merchant_record(0, 0);
+        let (_, uses, xp) = mobs.merchant_snapshot(0, at).unwrap();
+        assert_eq!((uses, xp), ([2, 0, 0, 0], 2));
+        assert!(mobs.merchant_terms(0, at, 1).is_some());
+        // Recording for a dead or non-villager id is inert.
+        mobs.merchant_record(zombie, 0);
+        mobs.merchant_record(9_999, 0);
+    }
+
+    #[test]
+    fn merchant_trade_history_persists_across_restart() {
+        let world = World::natural(98777);
+        let path = std::env::temp_dir().join(format!(
+            "industrialrust-mobs-{}-merchants.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut mobs = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let at = PlayerPosition {
+            x: 4.5,
+            y: 65.0,
+            z: 4.5,
+        };
+        mobs.insert(Kind::Villager, at, false);
+        let id = mobs.next_id - 1;
+        mobs.entities.get_mut(&id).unwrap().profession = 3;
+        mobs.merchant_record(id, 0);
+        mobs.merchant_record(id, 0);
+        mobs.save(&world).unwrap();
+        let loaded = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let (profession, uses, xp) = loaded.merchant_snapshot(id, at).unwrap();
+        assert_eq!(profession, 3);
+        assert_eq!(uses, [2, 0, 0, 0]);
+        // Blacksmith entry zero grants 1 XP per use.
+        assert_eq!(xp, 2);
+        // Entry one is unlocked after the restart, exactly as recorded.
+        assert!(loaded.merchant_terms(id, at, 1).is_some());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

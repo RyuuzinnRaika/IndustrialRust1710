@@ -14,7 +14,6 @@ pub(crate) enum WindowKind {
     Dispenser = 3,
     EnchantingTable = 4,
     BrewingStand = 5,
-    #[allow(dead_code)] // Reserved until server-owned merchant GUI is wired.
     Villager = 6,
     #[allow(dead_code)] // Reserved until server-owned beacon GUI is wired.
     Beacon = 7,

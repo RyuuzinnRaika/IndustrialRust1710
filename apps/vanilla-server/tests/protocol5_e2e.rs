@@ -4111,6 +4111,177 @@ fn minecart_dismount_is_safe_in_both_modes_and_restart_preserves_position_invent
 }
 
 #[test]
+fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death() {
+    let mut server = NativeServer::start();
+    let (mut client, _, _) = server.join("RustTester");
+    let console = |server: &mut NativeServer, command: &str| {
+        let stdin = server.process.stdin.as_mut().unwrap();
+        stdin.write_all(command.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    // No 0x6A merchant packet may arrive for the next window of time: both
+    // trade-list and trade-ack are the only senders, so their absence is a
+    // complete negative check for a rejected trade.
+    let expect_no_trade_packet = |client: &mut TcpStream| {
+        client
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .ok();
+        let deadline = Instant::now() + Duration::from_millis(900);
+        while Instant::now() < deadline {
+            match read_frame(&mut *client) {
+                Ok(packet) => {
+                    let mut raw = packet.as_slice();
+                    let pid = read_varint(&mut raw).expect("packet id");
+                    let body = raw.to_vec();
+                    if pid == 0 && body.len() == 4 {
+                        client.write_all(&frame(0, &body)).unwrap();
+                    }
+                    assert!(pid != 0x6a, "rejected merchant trade acked");
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(error) => panic!("unexpected error: {error}"),
+            }
+        }
+        client.set_read_timeout(None).ok();
+    };
+
+    // NoAI: the merchant must not wander out of trading and attack reach
+    // while the scripted session opens windows and teleports.
+    console(&mut server, "/summon Villager 2.5 65 0.5 {NoAI:1}\n");
+    // Spawn Mob (0x0F): varint entity ID, then the u8 type; 120 = Villager.
+    let spawn = until_packet(&mut client, 0x0f, |p| {
+        let mut raw = p;
+        match read_varint(&mut raw) {
+            Ok(_) => raw.first() == Some(&120),
+            Err(_) => false,
+        }
+    });
+    let villager = {
+        let mut raw = spawn.as_slice();
+        read_varint(&mut raw).unwrap() as i32
+    };
+
+    // Right-click opens the numeric Villager window (type 6, three slots)
+    // and the trade list arrives as 0x6A type 2 with one unlocked entry.
+    let mut interact = villager.to_be_bytes().to_vec();
+    interact.push(0);
+    client.write_all(&frame(2, &interact)).unwrap();
+    let opened = until_packet(&mut client, 0x2d, |p| p.len() >= 13 && p[1] == 6);
+    let window = opened[0];
+    assert_eq!(
+        &opened[2..12],
+        &[8, b'V', b'i', b'l', b'l', b'a', b'g', b'e', b'r', 3]
+    );
+    let list = until_packet(&mut client, 0x6a, |p| p.len() == 26 && p[0] == window);
+    assert_eq!(&list[1..9], &[0, 0, 0, 0, 0, 2, 0, 1]);
+
+    // Currency and sword: creative inventory actions on hotbar slots.
+    let mut grant = (36i16).to_be_bytes().to_vec();
+    grant.extend_from_slice(&388i16.to_be_bytes());
+    grant.push(64);
+    grant.extend_from_slice(&0i16.to_be_bytes());
+    grant.push(0);
+    client.write_all(&frame(0x10, &grant)).unwrap();
+    until_packet(&mut client, 0x2f, |p| p.starts_with(&[0, 0, 36]));
+    let mut grant_sword = (37i16).to_be_bytes().to_vec();
+    grant_sword.extend_from_slice(&276i16.to_be_bytes());
+    grant_sword.push(1);
+    grant_sword.extend_from_slice(&0i16.to_be_bytes());
+    grant_sword.push(0);
+    client.write_all(&frame(0x10, &grant_sword)).unwrap();
+    until_packet(&mut client, 0x2f, |p| p.starts_with(&[0, 0, 37]));
+
+    // Entry zero: two emeralds for three bread, committed exactly once.
+    let mut select = vec![window];
+    select.extend_from_slice(&0i32.to_be_bytes());
+    client.write_all(&frame(136, &select)).unwrap();
+    until_packet(&mut client, 0x1f, |p| p.len() == 8); // XP update
+    let ack = until_packet(&mut client, 0x6a, |p| p.len() == 7 && p[0] == window);
+    assert_eq!(&ack[1..7], &[0, 0, 0, 0, 0, 0]); // cursor=button 0, type 0
+    until_packet(&mut client, 0x30, |p| {
+        p[0] == window && p.windows(6).any(|entry| entry == [1, 41, 3, 0, 0, 0])
+    });
+    until_packet(&mut client, 0x30, |p| {
+        p[0] == 0
+            && p.windows(6).any(|entry| entry == [1, 132, 62, 0, 0, 0])
+            && p.windows(6).any(|entry| entry == [1, 41, 3, 0, 0, 0])
+    });
+
+    // A second identical trade merges into one bread stack (2+2 emeralds,
+    // 3+3 bread) and satisfies the unlock threshold of two uses.
+    client.write_all(&frame(136, &select)).unwrap();
+    until_packet(&mut client, 0x6a, |p| p.len() == 7 && p[0] == window);
+    until_packet(&mut client, 0x30, |p| {
+        p[0] == 0
+            && p.windows(6).any(|entry| entry == [1, 132, 60, 0, 0, 0])
+            && p.windows(6).any(|entry| entry == [1, 41, 6, 0, 0, 0])
+    });
+
+    // The history survives in the entity snapshot (#1131).
+    let store = server.directory.join("flat.mobs.json");
+    await_file(&store);
+    let snapshot: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+    let entry = &snapshot["state"]["entities"][&villager.to_string()];
+    assert_eq!(entry["trade_uses"][0], 2);
+    assert_eq!(entry["trade_xp"], 2);
+
+    // Reopen after close: entry one is unlocked and the recorded uses of
+    // entry zero are visible on the wire.
+    client.write_all(&frame(13, &[window])).unwrap();
+    until_packet(&mut client, 0x30, |p| p[0] == 0);
+    client.write_all(&frame(2, &interact)).unwrap();
+    let reopened = until_packet(&mut client, 0x2d, |p| p.len() >= 13 && p[1] == 6);
+    let window2 = reopened[0];
+    let list2 = until_packet(&mut client, 0x6a, |p| {
+        p[0] == window2 && p.len() == 9 + 2 * 17
+    });
+    assert_eq!(&list2[7..9], &[0, 2]);
+    assert_eq!(list2[21], 1); // price-traded flag on the used entry
+    assert_eq!(&list2[22..26], &[0, 0, 0, 2]); // persisted use count
+
+    // #1091 race part one: a merchant out of reach must reject the trade.
+    console(&mut server, "/tp RustTester 40.5 65 0.5\n");
+    let moved = until_packet(&mut client, 0x08, |p| {
+        (read_position(p)[0] - 40.5).abs() < 0.01
+    });
+    let at = read_position(&moved);
+    send_position(&mut client, at[0], at[1], at[2]);
+    let mut select2 = vec![window2];
+    select2.extend_from_slice(&1i32.to_be_bytes());
+    client.write_all(&frame(136, &select2)).unwrap();
+    expect_no_trade_packet(&mut client);
+
+    // #1091 race part two: kill the merchant, then retry. A dead villager
+    // can neither debit the player nor ack anything.
+    console(&mut server, "/tp RustTester 0.5 64 0.5\n");
+    let moved = until_packet(&mut client, 0x08, |p| {
+        (read_position(p)[0] - 0.5).abs() < 0.01
+    });
+    let at = read_position(&moved);
+    send_position(&mut client, at[0], at[1], at[2]);
+    client.write_all(&frame(9, &1i16.to_be_bytes())).unwrap(); // hold sword
+    let mut attack = villager.to_be_bytes().to_vec();
+    attack.push(1);
+    for _ in 0..4 {
+        client.write_all(&frame(2, &attack)).unwrap();
+        thread::sleep(Duration::from_millis(600));
+    }
+    until_packet(&mut client, 0x13, |p| {
+        p.len() == 5 && p[1..5] == villager.to_be_bytes()
+    });
+    client.write_all(&frame(136, &select2)).unwrap();
+    expect_no_trade_packet(&mut client);
+
+    drop(client);
+    server.wait_idle();
+}
+
+#[test]
 fn chest_minecart_opens_container_keeps_contents_and_drops_on_break() {
     let mut server = NativeServer::start();
     let (mut client, _, _) = server.join("RustTester");

@@ -205,6 +205,35 @@ impl Inventory {
         }
         false
     }
+    /// Consume `count` items of one ID, hotbar first, but only when the
+    /// whole amount is present: a merchant trade either debits fully or
+    /// leaves every slot untouched.
+    pub fn consume_id_count(&mut self, id: i16, count: u8) -> bool {
+        let available: u16 = (36..45)
+            .chain(9..36)
+            .filter_map(|index| self.slots[index])
+            .filter(|stack| stack.id == id)
+            .map(|stack| u16::from(stack.count))
+            .sum();
+        if available < u16::from(count) {
+            return false;
+        }
+        let mut remaining = count;
+        for index in (36..45).chain(9..36) {
+            if remaining == 0 {
+                break;
+            }
+            if let Some(mut stack) = self.slots[index] {
+                if stack.id == id {
+                    let take = remaining.min(stack.count);
+                    stack.count -= take;
+                    remaining -= take;
+                    self.slots[index] = (stack.count > 0).then_some(stack);
+                }
+            }
+        }
+        true
+    }
     pub fn location(player_path: &Path) -> PathBuf {
         player_path.with_extension("inventory.json")
     }
@@ -2159,6 +2188,53 @@ impl Inventory {
 
 #[cfg(test)]
 mod tests {
+    /// A merchant trade debit is all-or-nothing: an insufficient balance
+    /// must leave every slot untouched, while a sufficient one is removed
+    /// exactly, hotbar first, across multiple stacks.
+    #[test]
+    fn consume_id_count_is_all_or_nothing_hotbar_first() {
+        let emerald = Stack {
+            id: 388,
+            count: 10,
+            damage: 0,
+            nbt: None,
+        };
+        let mut inventory = Inventory::default();
+        inventory.slots[36] = Some(emerald);
+        inventory.slots[9] = Some(Stack {
+            count: 7,
+            ..emerald
+        });
+        inventory.slots[10] = Some(Stack {
+            id: 264,
+            count: 5,
+            ..emerald
+        });
+
+        // 20 emeralds exist, but not 21: nothing may change.
+        let unchanged = inventory.clone();
+        assert!(!inventory.consume_id_count(388, 21));
+        assert_eq!(inventory, unchanged);
+
+        // 15 spans the hotbar stack and the main inventory stack only.
+        assert!(inventory.consume_id_count(388, 15));
+        assert_eq!(inventory.slots[36], None);
+        assert_eq!(
+            inventory.slots[9],
+            Some(Stack {
+                count: 2,
+                ..emerald
+            })
+        );
+        assert_eq!(inventory.slots[10].unwrap().id, 264);
+        assert_eq!(inventory.slots[10].unwrap().count, 5);
+
+        // Zero-cost requests are trivially satisfiable and inert.
+        let before = inventory.clone();
+        assert!(inventory.consume_id_count(388, 0));
+        assert_eq!(inventory, before);
+    }
+
     /// REG-132 / #768: a Protocol 5 double-click must neither overflow
     /// a stack nor accept a forged slot outside the active player window.
     #[test]
