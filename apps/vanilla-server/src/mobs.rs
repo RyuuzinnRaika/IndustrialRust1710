@@ -22,6 +22,15 @@ const VANILLA_PASSIVE_CAP: usize = 10;
 const MAX_NATURAL_PER_CATEGORY: usize = 512;
 const MAX_LOADED_MOBS: usize = 1024;
 const ARROW_CAP: usize = 128;
+// Natural village Iron Golem approximation (see Mobs::spawn_village_golems):
+// one deterministic attempt per 600 simulated ticks (30 s) with a
+// 1-in-700-equivalent roll per (seed, village, attempt window).
+const VILLAGE_GOLEM_ATTEMPT_INTERVAL: u64 = 600;
+const VILLAGE_GOLEM_CHANCE_DENOMINATOR: u64 = 700;
+/// Horizontal radius around the village centre inside which a live Iron
+/// Golem blocks a new attempt. The generated footprint spans |dx| <= 31,
+/// |dz| <= 26, so a golem standing anywhere on the village still counts.
+const VILLAGE_GOLEM_SCAN_RADIUS: f64 = 32.0;
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 enum Kind {
     Zombie,
@@ -3470,6 +3479,109 @@ impl Mobs {
             );
         }
     }
+    /// Natural Iron Golem village spawning: a documented deterministic
+    /// approximation of Java 1.7.10 village golem creation, not an exact
+    /// port of the vanilla village-registry timing.
+    ///
+    /// Vanilla 1.7.10 gates golem creation on its live village registry: a
+    /// Village aggregates doors and villagers, enforces population minimums
+    /// and a per-village cooldown, and rolls roughly 1/700 before creating
+    /// at most one golem per village. This server generates fixed village
+    /// footprints (`worldgen::village_center`) but keeps no villager
+    /// population or door registry, so the approximation is: every 600
+    /// simulated ticks, for each in-world player standing inside a village
+    /// footprint column (which by construction places them within ~32 blocks
+    /// of that footprint's centre), on non-peaceful difficulty and with no
+    /// live Iron Golem inside the scan radius, take one deterministic
+    /// 1-in-700 roll keyed on (seed, village centre, attempt window). A
+    /// success inserts exactly one golem at the village ground near the
+    /// centre through the ordinary `insert` path (0x0F spawn broadcast).
+    ///
+    /// Known deviations: no villager/door requirement; the proximity scan
+    /// replaces vanilla's registry slot, so a golem pushed or led beyond the
+    /// scan radius can eventually be replaced; and attempts key on the
+    /// 600-tick window instead of a persisted registry clock (the proximity
+    /// scan keeps restarts duplicate-free). Java golems sit outside the
+    /// hostile/passive natural mob caps (see `Kind::counts_toward_natural_cap`),
+    /// so this pass draws no budget from them; the `MAX_LOADED_MOBS` and
+    /// entity-ID guards still apply.
+    fn spawn_village_golems(
+        &mut self,
+        now: u64,
+        world: &World,
+        players: &[PlayerPosition],
+        events: &mut Vec<Event>,
+    ) {
+        if !self.enabled
+            || self.natural_spawning_paused
+            || self.difficulty == Some(0)
+            || players.is_empty()
+            || self.entities.len() >= MAX_LOADED_MOBS
+            || self.next_id >= 1_000_000
+            || !now.is_multiple_of(VILLAGE_GOLEM_ATTEMPT_INTERVAL)
+        {
+            return;
+        }
+        // Generated villages exist only in the IRW4 Overworld; the Nether
+        // and End never contain a footprint worth defending.
+        let Some((seed, crate::dimensions::Dimension::Overworld)) = world.extended_identity()
+        else {
+            return;
+        };
+        let window = now / VILLAGE_GOLEM_ATTEMPT_INTERVAL;
+        for player in players {
+            if self.entities.len() >= MAX_LOADED_MOBS || self.next_id >= 1_000_000 {
+                break;
+            }
+            // Corrupt coordinates beyond the world border never anchor an
+            // attempt, matching the natural pack-spawn guard.
+            let (Some(x), Some(z)) = (
+                natural_spawn_offset_block(player.x, 0),
+                natural_spawn_offset_block(player.z, 0),
+            ) else {
+                continue;
+            };
+            // village_center takes block coordinates and returns Some only
+            // for a column inside the generated footprint (|dx| <= 31,
+            // |dz| <= 26): that containment *is* the bounded-radius gate.
+            let Some((cx, base, cz)) = crate::worldgen::village_center(seed, x, z) else {
+                continue;
+            };
+            let centre_x = f64::from(cx) + 0.5;
+            let centre_z = f64::from(cz) + 0.5;
+            if self.entities.values().any(|mob| {
+                mob.kind == Kind::IronGolem
+                    && (mob.position.x - centre_x).abs() <= VILLAGE_GOLEM_SCAN_RADIUS
+                    && (mob.position.z - centre_z).abs() <= VILLAGE_GOLEM_SCAN_RADIUS
+            }) {
+                continue;
+            }
+            let roll = village_golem_roll(seed, cx, cz, window);
+            if !roll.is_multiple_of(VILLAGE_GOLEM_CHANCE_DENOMINATOR) {
+                continue;
+            }
+            let Some(position) = village_golem_position(cx, base, cz, roll) else {
+                continue;
+            };
+            let (bx, by, bz) = (
+                position.x.floor() as i32,
+                position.y.floor() as i32,
+                position.z.floor() as i32,
+            );
+            // Require solid ground and three clear blocks for the 2.7-block
+            // body; a buried or roofed candidate simply forfeits this window.
+            if !position.is_valid()
+                || world.get(bx, by - 1, bz) >> 4 == 0
+                || world.get(bx, by, bz) != 0
+                || world.get(bx, by + 1, bz) != 0
+                || world.get(bx, by + 2, bz) != 0
+                || physics::collides(world, &position)
+            {
+                continue;
+            }
+            events.push(self.insert(Kind::IronGolem, position, false));
+        }
+    }
     /// The world GameRule controls only natural spawning, never existing mob AI.
     pub fn set_natural_spawning(&mut self, allowed: bool) {
         self.natural_spawning_paused = !allowed;
@@ -3567,6 +3679,7 @@ impl Mobs {
             // still prevent duplicate activation on subsequent ticks.
             self.spawn_from_spawners(simulated_tick, world, players, &mut events);
             self.spawn_natural(simulated_tick, world, &mut lighting, players, &mut events);
+            self.spawn_village_golems(simulated_tick, world, players, &mut events);
             let mut shots = Vec::new();
             let mut dead = Vec::new();
             let villagers: Vec<_> = self
@@ -4800,6 +4913,35 @@ fn natural_spawn_passive_roll(seed: u64) -> bool {
 /// seed and spawn attempt always reproduce the same jockey decision.
 fn spider_jockey_roll(roll: u64) -> bool {
     hash(roll ^ 0x1b87_3593_3532_93fd).is_multiple_of(100)
+}
+
+/// Deterministic golem attempt roll for one generated village in one
+/// 600-tick window. A pass is `roll % 700 == 0` (1/700-equivalent, mirroring
+/// vanilla's per-attempt village golem chance without its registry clock).
+fn village_golem_roll(seed: u64, cx: i32, cz: i32, window: u64) -> u64 {
+    hash(
+        seed ^ 0x1a3b_5c7d_9e0f_2468
+            ^ (cx as i64 as u64).wrapping_mul(0x9e37_79b1_85eb_ca87)
+            ^ (cz as i64 as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+            ^ window.wrapping_mul(0x1656_67b1_9e37_79f9),
+    )
+}
+
+/// Deterministic Iron Golem candidate beside the village centre for a roll
+/// that already passed `village_golem_roll`. Vanilla searches a random
+/// 16x3x16 box around the centre; the exact centre is the well, so this
+/// stays on the cleared east-west road band (|dz| <= 1, |dx| <= 29) and
+/// outside the well footprint (|dx| <= 2). Returns None only when the
+/// offset would leave the i32 block range.
+fn village_golem_position(cx: i32, base: i32, cz: i32, roll: u64) -> Option<PlayerPosition> {
+    let distance = 4 + (roll % 25) as i32;
+    let dx = if roll & 32 == 0 { distance } else { -distance };
+    let dz = ((roll >> 5) % 3) as i32 - 1;
+    Some(PlayerPosition {
+        x: f64::from(cx.checked_add(dx)?) + 0.5,
+        y: f64::from(base) + 1.0,
+        z: f64::from(cz.checked_add(dz)?) + 0.5,
+    })
 }
 
 /// Unique 17x17 eligible chunk union. Java 1.7.10 counts the entire
@@ -11788,6 +11930,262 @@ mod tests {
             .projectile_targets()
             .iter()
             .all(|target| target.0 != id));
+    }
+
+    /// First generated-village footprint centre for the seed, found through
+    /// the pure `worldgen::village_center` lookup (same style as the
+    /// worldgen village tests).
+    fn golem_village_for(seed: u64) -> (i32, i32, i32) {
+        for gx in -8..=8i32 {
+            for gz in -8..=8i32 {
+                let cx = gx * 192 + 48;
+                let cz = gz * 192 + 48;
+                if let Some(centre) = crate::worldgen::village_center(seed, cx, cz) {
+                    return centre;
+                }
+            }
+        }
+        panic!("seed {seed} must generate a village within cells -8..8");
+    }
+
+    /// The first `count` attempt windows whose deterministic 1/700 village
+    /// golem roll passes, so tests exercise a guaranteed "forced" success
+    /// without any production test hook.
+    fn passing_golem_windows(seed: u64, cx: i32, cz: i32, count: usize) -> Vec<u64> {
+        (1..200_000u64)
+            .filter(|window| {
+                village_golem_roll(seed, cx, cz, *window)
+                    .is_multiple_of(VILLAGE_GOLEM_CHANCE_DENOMINATOR)
+            })
+            .take(count)
+            .collect()
+    }
+
+    #[test]
+    fn peaceful_blocks_natural_village_golem_spawning() {
+        let seed = 42;
+        let world = World::expanded(seed, crate::dimensions::Dimension::Overworld);
+        let (cx, base, cz) = golem_village_for(seed);
+        let window = passing_golem_windows(seed, cx, cz, 1)[0];
+        let player = PlayerPosition {
+            x: f64::from(cx) + 0.5,
+            y: f64::from(base) + 1.0,
+            z: f64::from(cz) + 0.5,
+        };
+        let mut mobs = Mobs::new_with_difficulty(&world, true, 0);
+        let mut events = Vec::new();
+        mobs.spawn_village_golems(
+            window * VILLAGE_GOLEM_ATTEMPT_INTERVAL,
+            &world,
+            &[player],
+            &mut events,
+        );
+        assert!(events.is_empty());
+        assert!(mobs.entities.is_empty());
+    }
+
+    #[test]
+    fn players_far_from_any_village_spawn_no_golem() {
+        let seed = 42;
+        let world = World::expanded(seed, crate::dimensions::Dimension::Overworld);
+        let (cx, base, cz) = golem_village_for(seed);
+        let window = passing_golem_windows(seed, cx, cz, 1)[0];
+        // One block past the footprint edge resolves to no village at all,
+        // and a column far outside every 192-block cell never anchors one.
+        assert_eq!(crate::worldgen::village_center(seed, cx + 32, cz), None);
+        assert_eq!(crate::worldgen::village_center(seed, cx + 600, cz), None);
+        for offset_x in [32.5, 600.5] {
+            let far = PlayerPosition {
+                x: f64::from(cx) + offset_x,
+                y: f64::from(base) + 1.0,
+                z: f64::from(cz) + 0.5,
+            };
+            let mut mobs = Mobs::new_with_difficulty(&world, true, 2);
+            let mut events = Vec::new();
+            mobs.spawn_village_golems(
+                window * VILLAGE_GOLEM_ATTEMPT_INTERVAL,
+                &world,
+                &[far],
+                &mut events,
+            );
+            assert!(events.is_empty(), "no village under x offset {offset_x}");
+            assert!(mobs.entities.is_empty());
+        }
+    }
+
+    #[test]
+    fn passing_roll_spawns_exactly_one_golem_at_the_village_road() {
+        let seed = 42;
+        let world = World::expanded(seed, crate::dimensions::Dimension::Overworld);
+        let (cx, base, cz) = golem_village_for(seed);
+        let windows = passing_golem_windows(seed, cx, cz, 1);
+        let window = windows[0];
+        let expected =
+            village_golem_position(cx, base, cz, village_golem_roll(seed, cx, cz, window))
+                .expect("the candidate stays inside i32 block range");
+        // The candidate must sit on the generated village road: outside the
+        // well, inside the cleared east-west band, on solid ground.
+        let bx = expected.x.floor() as i32;
+        let bz = expected.z.floor() as i32;
+        assert!((bx - cx).abs() >= 4 && (bx - cx).abs() <= 29);
+        assert!((bz - cz).abs() <= 1);
+        assert_ne!(world.get(bx, base, bz) >> 4, 0, "solid village road");
+        assert_eq!(world.get(bx, base + 1, bz), 0, "feet level is clear");
+        let player = PlayerPosition {
+            x: f64::from(cx) + 0.5,
+            y: f64::from(base) + 1.0,
+            z: f64::from(cz) + 0.5,
+        };
+        let mut mobs = Mobs::new_with_difficulty(&world, true, 2);
+        let mut events = Vec::new();
+        mobs.spawn_village_golems(
+            window * VILLAGE_GOLEM_ATTEMPT_INTERVAL,
+            &world,
+            &[player],
+            &mut events,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].id, 0x0f,
+            "spawned through the 0x0F broadcast path"
+        );
+        let golems: Vec<_> = mobs
+            .entities
+            .values()
+            .filter(|mob| mob.kind == Kind::IronGolem)
+            .collect();
+        assert_eq!(golems.len(), 1);
+        assert_eq!(golems[0].position, expected);
+        assert_eq!(golems[0].health, Kind::IronGolem.health());
+    }
+
+    #[test]
+    fn a_live_golem_inside_the_footprint_blocks_the_next_attempt() {
+        let seed = 42;
+        let world = World::expanded(seed, crate::dimensions::Dimension::Overworld);
+        let (cx, base, cz) = golem_village_for(seed);
+        let windows = passing_golem_windows(seed, cx, cz, 2);
+        assert_eq!(windows.len(), 2);
+        let player = PlayerPosition {
+            x: f64::from(cx) + 0.5,
+            y: f64::from(base) + 1.0,
+            z: f64::from(cz) + 0.5,
+        };
+        let mut mobs = Mobs::new_with_difficulty(&world, true, 2);
+        let mut first = Vec::new();
+        mobs.spawn_village_golems(
+            windows[0] * VILLAGE_GOLEM_ATTEMPT_INTERVAL,
+            &world,
+            &[player],
+            &mut first,
+        );
+        assert_eq!(first.len(), 1);
+        // The second window also rolls a pass, but the living golem inside
+        // the scan radius enforces one golem per village footprint.
+        let mut second = Vec::new();
+        mobs.spawn_village_golems(
+            windows[1] * VILLAGE_GOLEM_ATTEMPT_INTERVAL,
+            &world,
+            &[player],
+            &mut second,
+        );
+        assert!(second.is_empty());
+        assert_eq!(
+            mobs.entities
+                .values()
+                .filter(|mob| mob.kind == Kind::IronGolem)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn village_golem_attempts_respect_cadence_difficulty_switches_and_caps() {
+        let seed = 42;
+        let world = World::expanded(seed, crate::dimensions::Dimension::Overworld);
+        let (cx, base, cz) = golem_village_for(seed);
+        let window = passing_golem_windows(seed, cx, cz, 1)[0];
+        let now = window * VILLAGE_GOLEM_ATTEMPT_INTERVAL;
+        let player = PlayerPosition {
+            x: f64::from(cx) + 0.5,
+            y: f64::from(base) + 1.0,
+            z: f64::from(cz) + 0.5,
+        };
+        // Off the 600-tick cadence: no attempt at all.
+        let mut mobs = Mobs::new_with_difficulty(&world, true, 2);
+        let mut events = Vec::new();
+        mobs.spawn_village_golems(now - 1, &world, &[player], &mut events);
+        assert!(events.is_empty());
+        // Mobs disabled entirely, and the doMobSpawning GameRule, both block.
+        for (enabled, natural) in [(false, true), (true, false)] {
+            let mut mobs = Mobs::new_with_difficulty(&world, enabled, 2);
+            mobs.set_natural_spawning(natural);
+            let mut events = Vec::new();
+            mobs.spawn_village_golems(now, &world, &[player], &mut events);
+            assert!(events.is_empty(), "enabled={enabled} natural={natural}");
+        }
+        // Non-peaceful difficulties 1..=3 all accept the passing roll.
+        for difficulty in 1..=3 {
+            let mut mobs = Mobs::new_with_difficulty(&world, true, difficulty);
+            let mut events = Vec::new();
+            mobs.spawn_village_golems(now, &world, &[player], &mut events);
+            assert_eq!(events.len(), 1, "difficulty {difficulty} spawns the golem");
+        }
+        // The global loaded-Mob cap blocks the attempt.
+        let mut capped = Mobs::new_with_difficulty(&world, true, 2);
+        while capped.entities.len() < MAX_LOADED_MOBS {
+            capped.insert(Kind::Cow, player, false);
+        }
+        let mut events = Vec::new();
+        capped.spawn_village_golems(now, &world, &[player], &mut events);
+        assert!(events.is_empty());
+        assert!(capped
+            .entities
+            .values()
+            .all(|mob| mob.kind != Kind::IronGolem));
+        // Villages are an Overworld structure: the Nether never attempts.
+        let nether = World::expanded(seed, crate::dimensions::Dimension::Nether);
+        let mut mobs = Mobs::new_with_difficulty(&nether, true, 2);
+        let mut events = Vec::new();
+        mobs.spawn_village_golems(now, &nether, &[player], &mut events);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn village_golem_spawns_once_through_the_tick_cadence() {
+        let seed = 42;
+        let world = World::expanded(seed, crate::dimensions::Dimension::Overworld);
+        let (cx, base, cz) = golem_village_for(seed);
+        let window = passing_golem_windows(seed, cx, cz, 1)[0];
+        let now = window * VILLAGE_GOLEM_ATTEMPT_INTERVAL;
+        let player = PlayerPosition {
+            x: f64::from(cx) + 0.5,
+            y: f64::from(base) + 1.0,
+            z: f64::from(cz) + 0.5,
+        };
+        let mut mobs = Mobs::new_with_difficulty(&world, true, 2);
+        mobs.last_tick = now - 1;
+        mobs.tick(now, &world, &[player]);
+        let golems: Vec<_> = mobs
+            .entities
+            .values()
+            .filter(|mob| mob.kind == Kind::IronGolem)
+            .map(|mob| mob.position)
+            .collect();
+        assert_eq!(golems.len(), 1, "the 600-tick boundary spawns via tick");
+        assert_eq!(
+            golems[0],
+            village_golem_position(cx, base, cz, village_golem_roll(seed, cx, cz, window)).unwrap()
+        );
+        // Ordinary ticks keep the single golem; nothing re-rolls mid-window.
+        mobs.tick(now + 1, &world, &[player]);
+        assert_eq!(
+            mobs.entities
+                .values()
+                .filter(|mob| mob.kind == Kind::IronGolem)
+                .count(),
+            1
+        );
     }
 }
 
