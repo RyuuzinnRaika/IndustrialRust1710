@@ -240,6 +240,7 @@ fn rule(block: u16) -> Option<BlockRule> {
         123 | 124 => (0.3, Some(ToolKind::Pickaxe), 0, false, item(123, 0)),
         128 | 156 => (0.8, Some(ToolKind::Pickaxe), 0, true, item(id as i16, 0)),
         133 => (5.0, Some(ToolKind::Pickaxe), 2, true, item(133, 0)),
+        138 => (3.0, Some(ToolKind::Pickaxe), 0, true, item(138, 0)), // beacon
         139 => (2.0, Some(ToolKind::Pickaxe), 0, true, item(139, damage)),
         146 => (2.5, Some(ToolKind::Axe), 0, false, item(146, 0)), // trapped chest
         147 | 148 => (0.5, Some(ToolKind::Pickaxe), 0, false, item(id as i16, 0)),
@@ -1534,8 +1535,8 @@ mod tests {
             "normal dirt must still require a Finish"
         );
         for id in [
-            19_u16, 22, 23, 29, 33, 47, 95, 101, 112, 121, 123, 133, 139, 146, 147, 152, 154, 156,
-            157, 160, 171, 174,
+            19_u16, 22, 23, 29, 33, 47, 95, 101, 112, 121, 123, 133, 138, 139, 146, 147, 152, 154,
+            156, 157, 160, 171, 174,
         ] {
             assert!(
                 mine_rule(id << 4, None).is_some(),

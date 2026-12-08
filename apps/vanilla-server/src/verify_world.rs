@@ -1,11 +1,11 @@
 //! J93: read-only integrity check; does not create a session lock or replay redo journals.
 //! This validates the formats used by the runtime, not arbitrary modded worlds.
 use crate::{
-    achievements::Achievements, admin_state, books, brewing::Brewers, chests::Chests, clock::Clock,
-    decorations::Decorations, dispensers::Devices, experience::Experience, furnaces::Furnaces,
-    game_rules::GameRules, ground_items::GroundItems, hanging::Hangings, hoppers::Hoppers,
-    inventory::Inventory, legacy_world_inspect, maps::Maps, minecarts::Minecarts, mobs::Mobs,
-    player::PlayerPosition, scoreboard::Scoreboard, world::World,
+    achievements::Achievements, admin_state, beacon::Beacons, books, brewing::Brewers,
+    chests::Chests, clock::Clock, decorations::Decorations, dispensers::Devices,
+    experience::Experience, furnaces::Furnaces, game_rules::GameRules, ground_items::GroundItems,
+    hanging::Hangings, hoppers::Hoppers, inventory::Inventory, legacy_world_inspect, maps::Maps,
+    minecarts::Minecarts, mobs::Mobs, player::PlayerPosition, scoreboard::Scoreboard, world::World,
 };
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -215,6 +215,11 @@ fn inspect_irw(world_file: &Path) -> io::Result<Summary> {
     check!(brewers.clone(), {
         let tiles = Brewers::load(&brewers)?;
         verify_tile_anchors(&world, &tiles, &[117])
+    });
+    let beacons = Beacons::location(world_file);
+    check!(beacons.clone(), {
+        let tiles = Beacons::load(&beacons)?;
+        verify_tile_anchors(&world, &tiles, &[138])
     });
     // Check every sidecar loaded by the live server rather than reporting a
     // healthy world while a different persisted subsystem cannot start.

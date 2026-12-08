@@ -478,56 +478,15 @@ impl World {
         Some(((118 << 4) | next, output))
     }
 
-    /// Returns the number of complete beacon layers (0..=4), with a clear
-    /// vertical beam. Only vanilla pyramid minerals count as base material.
+    /// Returns the number of complete beacon layers (0..=4). Only vanilla
+    /// pyramid minerals count as base material; the counting rule and its
+    /// scope (sky/beam transparency deliberately unmodelled) are documented
+    /// in [`crate::beacon::pyramid_level`].
     pub fn beacon_level(&self, x: i32, y: i32, z: i32) -> u8 {
         if self.get(x, y, z) >> 4 != 138 {
             return 0;
         }
-        for sy in y + 1..=255 {
-            if !matches!(self.get(x, sy, z) >> 4, 0 | 20 | 95 | 102 | 160) {
-                return 0;
-            }
-        }
-        let mut level = 0u8;
-        for layer in 1..=4 {
-            if y - layer < 0 {
-                break;
-            }
-            let mut valid = true;
-            for dx in -layer..=layer {
-                for dz in -layer..=layer {
-                    if !matches!(self.get(x + dx, y - layer, z + dz) >> 4, 41 | 42 | 57 | 133) {
-                        valid = false;
-                        break;
-                    }
-                }
-                if !valid {
-                    break;
-                }
-            }
-            if !valid {
-                break;
-            }
-            level += 1;
-        }
-        level
-    }
-
-    /// Beam radius is 10 + 10 per complete layer in 1.7.10.
-    /// A full beacon selection GUI/TileEntity is not yet modelled.
-    pub fn beacon_in_range(&self, x: f64, y: f64, z: f64) -> bool {
-        self.edits.iter().any(|(&(bx, by, bz), &block)| {
-            if block >> 4 != 138 {
-                return false;
-            }
-            let level = self.beacon_level(bx, i32::from(by), bz);
-            let radius = f64::from(level) * 10.0 + 10.0;
-            level > 0
-                && (x - f64::from(bx)).abs() <= radius
-                && (z - f64::from(bz)).abs() <= radius
-                && (y - f64::from(by)).abs() <= radius
-        })
+        crate::beacon::pyramid_level(|bx, by, bz| self.get(bx, by, bz) >> 4, (x, y, z))
     }
 
     /// Legacy portal frames have orientation in bits 0..1 and Eye in bit 2.
@@ -1195,7 +1154,7 @@ mod tests {
     }
 
     #[test]
-    fn beacon_requires_every_layer_and_open_sky() {
+    fn beacon_requires_every_layer_not_the_open_sky() {
         let mut w = World::new();
         w.import_block(0, 70, 0, 138 << 4).unwrap();
         for x in -1..=1 {
@@ -1203,6 +1162,10 @@ mod tests {
                 w.import_block(x, 69, z, 42 << 4).unwrap();
             }
         }
+        assert_eq!(w.beacon_level(0, 70, 0), 1);
+        // Sky/beam transparency is explicitly out of scope: covering the
+        // column changes nothing while every layer stays complete.
+        w.import_block(0, 71, 0, 56 << 4).unwrap();
         assert_eq!(w.beacon_level(0, 70, 0), 1);
         w.import_block(1, 69, 1, 0).unwrap();
         assert_eq!(w.beacon_level(0, 70, 0), 0);

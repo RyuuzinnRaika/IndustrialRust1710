@@ -8,6 +8,7 @@ mod anvil_export;
 mod anvil_import;
 mod backup_rotation;
 mod backup_world;
+mod beacon;
 mod books;
 mod brewing;
 mod chests;
@@ -89,6 +90,7 @@ mod worldgen;
 
 use achievements::Achievements;
 use admin::Administration;
+use beacon::{Beacon, Beacons, Position as BeaconPosition};
 use brewing::{Brewer, Brewers, Position as BrewerPosition};
 use chests::{Chests, Position as ChestPosition};
 use clock::Clock;
@@ -1626,7 +1628,7 @@ fn commit_death_experience(
 fn blocked_while_dead(id: i32) -> bool {
     matches!(
         id,
-        2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 23
+        2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 23 | 133
     )
 }
 
@@ -1763,6 +1765,8 @@ struct PlayerSession<'a> {
     device_path: &'a Path,
     brewers: &'a Mutex<Brewers>,
     brewer_path: &'a Path,
+    beacons: &'a Mutex<Beacons>,
+    beacon_path: &'a Path,
     decorations: &'a Mutex<Decorations>,
     decoration_path: &'a Path,
     maps: &'a Mutex<Maps>,
@@ -1929,6 +1933,8 @@ fn play(
         device_path,
         brewers,
         brewer_path,
+        beacons,
+        beacon_path,
         decorations,
         decoration_path,
         maps,
@@ -2051,12 +2057,15 @@ fn play(
     let mut active_device: Option<DevicePosition> = None;
     let mut last_device_view = [None; dispensers::DEVICE_SLOTS];
     let mut active_brewer: Option<BrewerPosition> = None;
+    let mut active_beacon: Option<BeaconPosition> = None;
     let mut active_anvil: Option<(i32, i32, i32)> = None;
     let mut active_enchant: Option<(i32, i32, i32)> = None;
     let mut enchant_shelves: u8 = 0;
     let mut enchant_offers: [u8; 3] = [0; 3];
     let mut enchant_seed: u64 = rand::random();
     let mut last_brewer_view = Brewer::default();
+    let mut last_beacon_view = Beacon::default();
+    let mut last_beacon_level: u8 = 0;
     let mut last_furnace_view = Furnace::default();
     let mut observed_chest_revision: u64 = 0;
     let mut observed_hopper_revision: u64 = 0;
@@ -2193,6 +2202,7 @@ fn play(
                 active_hopper = None;
                 active_device = None;
                 active_brewer = None;
+                active_beacon = None;
                 active_anvil = None;
                 active_enchant = None;
                 // Game State 3 is Protocol 5's gamemode notification.
@@ -2556,6 +2566,35 @@ fn play(
                     )?;
                 }
                 send(s, 0x31, &current.property(active_window))?;
+            }
+        }
+        if let Some(pos) = active_beacon {
+            // Compute the pyramid level from a value snapshot; the world lock
+            // is released before the beacon store lock (world -> storage).
+            let level = {
+                let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
+                terrain.beacon_level(pos.0, pos.1, pos.2)
+            };
+            let current = beacons
+                .lock()
+                .map_err(|_| bad("beacon lock poisoned"))?
+                .get(pos);
+            if current != last_beacon_view || level != last_beacon_level {
+                let payment_changed = current.payment != last_beacon_view.payment;
+                last_beacon_view = current;
+                last_beacon_level = level;
+                if payment_changed {
+                    send(
+                        s,
+                        0x30,
+                        &inventory.chest_window_items(active_window, &[current.payment]),
+                    )?;
+                }
+                send(
+                    s,
+                    0x84,
+                    &beacon::selection_packet(current.primary, current.secondary, level),
+                )?;
             }
         }
         if let Some(pos) = active_device {
@@ -3133,26 +3172,67 @@ fn play(
                 }
             }
         }
-        // Active beacons sample their pyramid on the existing 20TPS clock.
-        if survival && vitals.health > 0.0 && now_tick.saturating_sub(last_beacon_tick) >= 80 {
+        // Beacon activation on the existing 20TPS clock: a beacon with an
+        // intact pyramid (level >= 1) and a stored payment activates once,
+        // consuming that payment and applying the stored primary effect to
+        // this session's player when they stand inside `9 + 2 × level`
+        // blocks. The amplifier table and the sky/beam out-of-scope rule are
+        // documented in [`beacon`]. One payment buys one bounded burst; the
+        // duration is re-applied fresh on every activation.
+        if survival
+            && vitals.health > 0.0
+            && now_tick.saturating_sub(last_beacon_tick) >= beacon::ACTIVATION_TICKS
+        {
             last_beacon_tick = now_tick;
-            let affected = world
+            let candidates = beacons
                 .lock()
-                .map_err(|_| bad("world mutex poisoned"))?
-                .beacon_in_range(player.x, player.y, player.z);
-            if affected
-                && !active_effects.iter().any(|effect| {
-                    effect.kind == 1 && effect.amplifier > 0 && effect.expires_at > now_tick
-                })
-            {
-                active_effects.retain(|effect| effect.kind != 1);
-                active_effects.push(ActiveEffect {
-                    kind: 1,
-                    amplifier: 0,
-                    expires_at: now_tick + 180,
-                    next_periodic: now_tick + 180,
-                });
-                send(s, 0x1d, &potion_effect_packet(entity_id, 1, 0, 180))?;
+                .map_err(|_| bad("beacon lock poisoned"))?
+                .with_payment();
+            let mut activations = Vec::new();
+            if !candidates.is_empty() {
+                let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
+                for (pos, stored) in candidates {
+                    let level = terrain.beacon_level(pos.0, pos.1, pos.2);
+                    if beacon::activation_effect(stored.primary, level).is_some()
+                        && beacon::in_range(pos, level, (player.x, player.y, player.z))
+                    {
+                        activations.push((pos, stored, level));
+                    }
+                }
+            }
+            for (pos, stored, level) in activations {
+                let mut storage = beacons.lock().map_err(|_| bad("beacon lock poisoned"))?;
+                let mut spent = stored;
+                spent.payment = None;
+                let staged = storage.staged_update(pos, spent)?;
+                journal::commit(
+                    &world_path.with_extension("pending-txn.json"),
+                    &[(beacon_path, staged.encoded()?)],
+                )?;
+                *storage = staged;
+                drop(storage);
+                // activation_effect above guarantees this selection resolves.
+                if let Some((kind, amplifier)) = beacon::activation_effect(stored.primary, level) {
+                    active_effects.retain(|effect| effect.kind != kind);
+                    active_effects.push(ActiveEffect {
+                        kind,
+                        amplifier,
+                        expires_at: now_tick
+                            .saturating_add(u64::from(beacon::EFFECT_DURATION_TICKS)),
+                        next_periodic: now_tick
+                            .saturating_add(periodic_effect_interval(kind, amplifier)),
+                    });
+                    send(
+                        s,
+                        0x1d,
+                        &potion_effect_packet(
+                            entity_id,
+                            kind,
+                            amplifier,
+                            beacon::EFFECT_DURATION_TICKS,
+                        ),
+                    )?;
+                }
             }
         }
         // A food right-click starts a 32 tick use animation. The server owns
@@ -3748,6 +3828,7 @@ fn play(
                             active_hopper = None;
                             active_device = None;
                             active_brewer = None;
+                            active_beacon = None;
                             active_anvil = None;
                             active_enchant = None;
                             let opened = window_open::encode(
@@ -3860,6 +3941,7 @@ fn play(
                         active_hopper = None;
                         active_device = None;
                         active_brewer = None;
+                        active_beacon = None;
                         active_anvil = None;
                         active_enchant = None;
                         let opened = window_open::encode(
@@ -4632,6 +4714,7 @@ fn play(
                                     active_hopper = None;
                                     active_device = None;
                                     active_brewer = None;
+                                    active_beacon = None;
                                     active_anvil = None;
                                     active_enchant = None;
                                     *session_dimension = arrival.dimension;
@@ -5088,7 +5171,7 @@ fn play(
                                                     .occupied(target));
                                         if matches!(
                                             block,
-                                            54 | 146 | 61 | 62 | 154 | 23 | 158 | 117
+                                            54 | 146 | 61 | 62 | 154 | 23 | 158 | 117 | 138
                                         ) {
                                             // Mine a populated container without destroying
                                             // any inventory first. Keep the live World, tile
@@ -5140,6 +5223,15 @@ fn play(
                                             } else {
                                                 None
                                             };
+                                            let mut beacon_guard = if block == 138 {
+                                                Some(
+                                                    beacons
+                                                        .lock()
+                                                        .map_err(|_| bad("beacon lock poisoned"))?,
+                                                )
+                                            } else {
+                                                None
+                                            };
                                             let mut drops = Vec::new();
                                             if let Some(drop) = result.drop {
                                                 drops.push(Stack {
@@ -5174,6 +5266,12 @@ fn play(
                                                     storage.get(target).slots.into_iter().flatten(),
                                                 );
                                             }
+                                            if let Some(payment) = beacon_guard
+                                                .as_ref()
+                                                .and_then(|storage| storage.get(target).payment)
+                                            {
+                                                drops.push(payment);
+                                            }
                                             let mut ground = ground_items
                                                 .lock()
                                                 .map_err(|_| bad("ground items lock poisoned"))?;
@@ -5194,6 +5292,7 @@ fn play(
                                                     let mut next_hoppers = None;
                                                     let mut next_devices = None;
                                                     let mut next_brewers = None;
+                                                    let mut next_beacons = None;
                                                     let (storage_path, storage_bytes) =
                                                         if let Some(storage) = chest_guard.as_ref()
                                                         {
@@ -5242,6 +5341,16 @@ fn play(
                                                             let bytes = staged.encoded()?;
                                                             next_brewers = Some(staged);
                                                             (brewer_path, bytes)
+                                                        } else if let Some(storage) =
+                                                            beacon_guard.as_ref()
+                                                        {
+                                                            let staged = storage.staged_update(
+                                                                target,
+                                                                Beacon::default(),
+                                                            )?;
+                                                            let bytes = staged.encoded()?;
+                                                            next_beacons = Some(staged);
+                                                            (beacon_path, bytes)
                                                         } else {
                                                             unreachable!("container branch has one tile storage")
                                                         };
@@ -5290,6 +5399,11 @@ fn play(
                                                     }
                                                     if let (Some(storage), Some(staged)) =
                                                         (brewer_guard.as_mut(), next_brewers)
+                                                    {
+                                                        **storage = staged;
+                                                    }
+                                                    if let (Some(storage), Some(staged)) =
+                                                        (beacon_guard.as_mut(), next_beacons)
                                                     {
                                                         **storage = staged;
                                                     }
@@ -5630,7 +5744,34 @@ fn play(
                                     .lock()
                                     .map_err(|_| bad("decorations lock poisoned"))?
                                     .occupied((x, y, z)));
-                        if matches!(block, 25 | 63 | 68 | 84 | 140) {
+                        if block == 138 {
+                            // Beacon block and its sidecar tile are one durable
+                            // change. A stored payment is player property and
+                            // refuses the creative break until withdrawn (the
+                            // established brewer/container rule); a selection
+                            // record alone is journal-removed with the block so
+                            // no orphan entry can survive the delete.
+                            let mut beacon_storage =
+                                beacons.lock().map_err(|_| bad("beacon lock poisoned"))?;
+                            if beacon_storage.get((x, y, z)).payment.is_some() {
+                                false
+                            } else if let Some(staged_world) = w.stage_mining_removal(x, y, z)? {
+                                let staged_beacons =
+                                    beacon_storage.staged_update((x, y, z), Beacon::default())?;
+                                journal::commit(
+                                    &world_path.with_extension("pending-txn.json"),
+                                    &[
+                                        (world_path, staged_world.encoded()?),
+                                        (beacon_path, staged_beacons.encoded()?),
+                                    ],
+                                )?;
+                                *w = staged_world;
+                                *beacon_storage = staged_beacons;
+                                true
+                            } else {
+                                false
+                            }
+                        } else if matches!(block, 25 | 63 | 68 | 84 | 140) {
                             // Creative deletes decorative contents without drops,
                             // but the world and its sidecar must still change
                             // together to prevent orphaned tile data on restart.
@@ -6466,6 +6607,7 @@ fn play(
                     active_hopper = None;
                     active_device = None;
                     active_brewer = None;
+                    active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
                     let guard = furnaces.lock().map_err(|_| bad("furnace lock poisoned"))?;
@@ -6511,6 +6653,7 @@ fn play(
                     active_hopper = None;
                     active_device = None;
                     active_brewer = None;
+                    active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
                     let opened =
@@ -6550,6 +6693,7 @@ fn play(
                     active_hopper = None;
                     active_device = None;
                     active_brewer = None;
+                    active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
                     let generated_loot = world
@@ -6596,6 +6740,7 @@ fn play(
                         next_window + 1
                     };
                     active_brewer = Some(pos);
+                    active_beacon = None;
                     active_chest = None;
                     active_cart = None;
                     active_ender_chest = None;
@@ -6621,6 +6766,66 @@ fn play(
                         &inventory.chest_window_items(active_window, &last_brewer_view.slots),
                     )?;
                     send(s, 0x31, &last_brewer_view.property(active_window))?;
+                    send(s, 0x2f, &inventory.cursor_packet())?;
+                    continue;
+                }
+                if (0..=5).contains(&face)
+                    && world::in_bounds(x, y, z)
+                    && near(location, x, y, z)
+                    && world
+                        .lock()
+                        .map_err(|_| bad("world mutex poisoned"))?
+                        .get(x, y, z)
+                        >> 4
+                        == 138
+                {
+                    // Server-owned Beacon GUI: one payment slot. The stored
+                    // selection and current pyramid level are announced with
+                    // the legacy S2C 0x84 triple right after the window items.
+                    let pos = (x, y, z);
+                    active_window = next_window;
+                    next_window = if next_window >= 100 {
+                        1
+                    } else {
+                        next_window + 1
+                    };
+                    active_beacon = Some(pos);
+                    active_chest = None;
+                    active_cart = None;
+                    active_ender_chest = None;
+                    active_chest_partner = None;
+                    active_furnace = None;
+                    active_hopper = None;
+                    active_device = None;
+                    active_brewer = None;
+                    active_anvil = None;
+                    active_enchant = None;
+                    let level = {
+                        let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
+                        terrain.beacon_level(x, y, z)
+                    };
+                    last_beacon_level = level;
+                    last_beacon_view = beacons
+                        .lock()
+                        .map_err(|_| bad("beacon lock poisoned"))?
+                        .get(pos);
+                    let opened =
+                        window_open::encode(active_window, WindowKind::Beacon, "Beacon", 1)?;
+                    send(s, 0x2d, &opened)?;
+                    send(
+                        s,
+                        0x30,
+                        &inventory.chest_window_items(active_window, &[last_beacon_view.payment]),
+                    )?;
+                    send(
+                        s,
+                        0x84,
+                        &beacon::selection_packet(
+                            last_beacon_view.primary,
+                            last_beacon_view.secondary,
+                            level,
+                        ),
+                    )?;
                     send(s, 0x2f, &inventory.cursor_packet())?;
                     continue;
                 }
@@ -6664,6 +6869,7 @@ fn play(
                     active_furnace = None;
                     active_hopper = None;
                     active_brewer = None;
+                    active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
                     let items = inventory.chest_window_items(active_window, &last_device_view);
@@ -6706,6 +6912,7 @@ fn play(
                     active_hopper = Some(pos);
                     active_device = None;
                     active_brewer = None;
+                    active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
                     active_chest = None;
@@ -6761,6 +6968,7 @@ fn play(
                     active_hopper = None;
                     active_device = None;
                     active_brewer = None;
+                    active_beacon = None;
                     active_anvil = None;
                     active_enchant = Some((x, y, z));
                     enchant_shelves = shelves;
@@ -6811,6 +7019,7 @@ fn play(
                     active_hopper = None;
                     active_device = None;
                     active_brewer = None;
+                    active_beacon = None;
                     active_anvil = Some((x, y, z));
                     inventory.clear_anvil_name();
                     active_enchant = None;
@@ -6843,6 +7052,7 @@ fn play(
                     active_hopper = None;
                     active_device = None;
                     active_brewer = None;
+                    active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
                     next_window = if next_window >= 100 {
@@ -7880,6 +8090,60 @@ fn play(
                     response_items =
                         inventory.chest_window_items(active_window, &storage.slots(pos));
                     drop(storage);
+                } else if let Some(pos) = active_beacon {
+                    let still_open = {
+                        let w = world.lock().map_err(|_| bad("world mutex poisoned"))?;
+                        w.get(pos.0, pos.1, pos.2) >> 4 == 138
+                            && near(location, pos.0, pos.1, pos.2)
+                    };
+                    let mut storage = beacons.lock().map_err(|_| bad("beacon lock poisoned"))?;
+                    let original = storage.get(pos);
+                    // Reuse the shared one-slot container engine; the beacon
+                    // slot validator inside it only accepts single payment
+                    // items, and Beacon::valid() re-checks the final tile so
+                    // a rejected click changes neither file.
+                    let mut payment = [original.payment];
+                    let mut candidate = inventory.clone();
+                    let change = if still_open && requested_window {
+                        candidate.chest_click_window(
+                            active_window,
+                            &mut payment,
+                            slot,
+                            button,
+                            mode,
+                        )
+                    } else {
+                        None
+                    };
+                    let mut next = original;
+                    next.payment = payment[0];
+                    if change.is_some() && next.valid() {
+                        accepted = true;
+                        let inv_changed = candidate != *inventory;
+                        let beacon_changed = next != original;
+                        if inv_changed && beacon_changed {
+                            let staged = storage.staged_update(pos, next)?;
+                            journal::commit(
+                                &world_path.with_extension("pending-txn.json"),
+                                &[
+                                    (inventory_path, candidate.encoded()?),
+                                    (beacon_path, staged.encoded()?),
+                                ],
+                            )?;
+                            *inventory = candidate;
+                            *storage = staged;
+                        } else if beacon_changed {
+                            let staged = storage.staged_update(pos, next)?;
+                            storage.commit_staged(beacon_path, staged)?;
+                        } else if inv_changed {
+                            candidate.save(inventory_path)?;
+                            *inventory = candidate;
+                        }
+                        last_beacon_view = storage.get(pos);
+                    }
+                    response_items =
+                        inventory.chest_window_items(active_window, &[storage.get(pos).payment]);
+                    drop(storage);
                 } else {
                     let mut candidate = inventory.clone();
                     accepted |= requested_window
@@ -7923,6 +8187,60 @@ fn play(
                 input.u8()?; // accepted
                 input.finish()?;
             }
+            133 => {
+                // Protocol 5 legacy beacon selection: window u8, primary i32,
+                // secondary i32. Only this session's own open Beacon window
+                // may store. The family is speed/haste/regen/strength; the
+                // resistance alternative (9) requires a complete level-4
+                // pyramid (see beacon::selection_allowed). Every answer is
+                // the authoritative S2C 0x84 triple, so a rejected selection
+                // resynchronizes the client instead of desyncing it.
+                let window = input.u8()?;
+                let primary = input.i32()?;
+                let secondary = input.i32()?;
+                input.finish()?;
+                let Some(pos) = active_beacon.filter(|_| window == active_window) else {
+                    continue;
+                };
+                let level = {
+                    let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
+                    if terrain.get(pos.0, pos.1, pos.2) >> 4 != 138
+                        || !near(location, pos.0, pos.1, pos.2)
+                    {
+                        continue;
+                    }
+                    terrain.beacon_level(pos.0, pos.1, pos.2)
+                };
+                if !beacon::selection_allowed(primary, secondary, level) {
+                    let stored = beacons
+                        .lock()
+                        .map_err(|_| bad("beacon lock poisoned"))?
+                        .get(pos);
+                    send(
+                        s,
+                        0x84,
+                        &beacon::selection_packet(stored.primary, stored.secondary, level),
+                    )?;
+                    continue;
+                }
+                let mut storage = beacons.lock().map_err(|_| bad("beacon lock poisoned"))?;
+                let mut next = storage.get(pos);
+                next.primary = primary;
+                next.secondary = secondary;
+                let staged = storage.staged_update(pos, next)?;
+                journal::commit(
+                    &world_path.with_extension("pending-txn.json"),
+                    &[(beacon_path, staged.encoded()?)],
+                )?;
+                *storage = staged;
+                drop(storage);
+                last_beacon_view = next;
+                send(
+                    s,
+                    0x84,
+                    &beacon::selection_packet(primary, secondary, level),
+                )?;
+            }
             13 => {
                 let closed = input.u8()?;
                 input.finish()?;
@@ -7956,6 +8274,7 @@ fn play(
                     active_hopper = None;
                     active_device = None;
                     active_brewer = None;
+                    active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
                     send(s, 0x30, &inventory.window_items())?;
@@ -8202,6 +8521,7 @@ fn play(
                     active_hopper = None;
                     active_device = None;
                     active_brewer = None;
+                    active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
                     pending_sign = None;
@@ -8440,6 +8760,8 @@ struct ServerContext {
     device_path: Arc<PathBuf>,
     brewers: Arc<Mutex<Brewers>>,
     brewer_path: Arc<PathBuf>,
+    beacons: Arc<Mutex<Beacons>>,
+    beacon_path: Arc<PathBuf>,
     decorations: Arc<Mutex<Decorations>>,
     decoration_path: Arc<PathBuf>,
     maps: Arc<Mutex<Maps>>,
@@ -8509,6 +8831,8 @@ fn handle(
         device_path,
         brewers,
         brewer_path,
+        beacons,
+        beacon_path,
         decorations,
         decoration_path,
         maps,
@@ -8893,6 +9217,8 @@ fn handle(
                 device_path: &device_path,
                 brewers: &brewers,
                 brewer_path: &brewer_path,
+                beacons: &beacons,
+                beacon_path: &beacon_path,
                 decorations: &decorations,
                 decoration_path: &decoration_path,
                 maps: &maps,
@@ -10826,6 +11152,8 @@ fn main() -> io::Result<()> {
     let devices = Arc::new(Mutex::new(Devices::load(&device_path)?));
     let brewer_path = Arc::new(Brewers::location(&world_path));
     let brewers = Arc::new(Mutex::new(Brewers::load(&brewer_path)?));
+    let beacon_path = Arc::new(Beacons::location(&world_path));
+    let beacons = Arc::new(Mutex::new(Beacons::load(&beacon_path)?));
     let listener = TcpListener::bind(bind)?;
     let actual_bind = listener.local_addr()?;
     println!(
@@ -12051,6 +12379,8 @@ fn main() -> io::Result<()> {
         let device_file = Arc::clone(&device_path);
         let brewer_storage = Arc::clone(&brewers);
         let brewer_file = Arc::clone(&brewer_path);
+        let beacon_storage = Arc::clone(&beacons);
+        let beacon_file = Arc::clone(&beacon_path);
         let rules = Arc::clone(&world_rules);
         let board = Arc::clone(&shared_scoreboard);
         let board_path = Arc::clone(&scoreboard_path);
@@ -12091,6 +12421,8 @@ fn main() -> io::Result<()> {
                     device_path: device_file,
                     brewers: brewer_storage,
                     brewer_path: brewer_file,
+                    beacons: beacon_storage,
+                    beacon_path: beacon_file,
                     decorations: decoration_state,
                     decoration_path: decoration_file,
                     maps: map_state,

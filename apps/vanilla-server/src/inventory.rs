@@ -1280,10 +1280,7 @@ impl Inventory {
                 let mut changed_storage = false;
                 for position in slots {
                     let existing = self.chest_stack(chest, position);
-                    if size == 4
-                        && position < size
-                        && !crate::brewing::slot_accepts(position, cursor)
-                    {
+                    if position < size && !Self::container_slot_accepts(size, position, cursor) {
                         continue;
                     }
                     if existing.is_some_and(|other| {
@@ -1388,7 +1385,20 @@ impl Inventory {
         })
     }
 
-    /// Single/double chests, hopper and brewing containers with 36 player slots.
+    /// Shared-container slot rule. Brewing stands (4 slots) validate their
+    /// legacy potion/ingredient layout; the one-slot Beacon payment window
+    /// accepts only single beacon payment items; every other container accepts
+    /// any structurally valid stack.
+    fn container_slot_accepts(size: i16, slot: i16, item: Stack) -> bool {
+        match size {
+            4 => crate::brewing::slot_accepts(slot, item),
+            1 => crate::beacon::payment_accepts(item),
+            _ => true,
+        }
+    }
+
+    /// Single/double chests, hopper, brewing containers and the one-slot
+    /// Beacon payment container with 36 player slots.
     /// All mutations are staged by the caller and journaled together with the
     /// player inventory if both files are changed.
     pub fn chest_click_window(
@@ -1400,7 +1410,7 @@ impl Inventory {
         mode: i8,
     ) -> Option<ChestDirection> {
         let n = chest.len() as i16;
-        if !matches!(n, 4 | 5 | 27 | 54) {
+        if !matches!(n, 1 | 4 | 5 | 27 | 54) {
             return None;
         }
         if mode == 5 {
@@ -1481,9 +1491,8 @@ impl Inventory {
                     (target, hand, 1) => (hand, target),
                     _ => unreachable!("button validated"),
                 };
-                if n == 4
-                    && storage
-                    && new_slot.is_some_and(|item| !crate::brewing::slot_accepts(slot, item))
+                if storage
+                    && new_slot.is_some_and(|item| !Self::container_slot_accepts(n, slot, item))
                 {
                     return None;
                 }
@@ -1497,7 +1506,7 @@ impl Inventory {
                 };
                 let targets = if storage { n..n + 36 } else { 0..n };
                 for target in targets.clone() {
-                    if n == 4 && target < n && !crate::brewing::slot_accepts(target, moving) {
+                    if target < n && !Self::container_slot_accepts(n, target, moving) {
                         continue;
                     }
                     if let Some(mut existing) = self.chest_stack(chest, target) {
@@ -1518,7 +1527,7 @@ impl Inventory {
                 }
                 if moving.count > 0 {
                     for target in targets {
-                        if n == 4 && target < n && !crate::brewing::slot_accepts(target, moving) {
+                        if target < n && !Self::container_slot_accepts(n, target, moving) {
                             continue;
                         }
                         if self.chest_stack(chest, target).is_none() {
@@ -1547,11 +1556,9 @@ impl Inventory {
                 let a = self.chest_stack(chest, slot);
                 let b = self.chest_stack(chest, target);
                 // Brewing stands share this primitive but accept only their
-                // own legacy potion/ingredient/fuel slot-compatible items.
-                if n == 4
-                    && storage
-                    && b.is_some_and(|item| !crate::brewing::slot_accepts(slot, item))
-                {
+                // own legacy potion/ingredient/fuel slot-compatible items;
+                // the Beacon payment slot keeps its own single-item rule.
+                if storage && b.is_some_and(|item| !Self::container_slot_accepts(n, slot, item)) {
                     return None;
                 }
                 self.set_chest_stack(chest, slot, b);

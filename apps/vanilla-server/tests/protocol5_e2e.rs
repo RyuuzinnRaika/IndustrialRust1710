@@ -5236,3 +5236,288 @@ fn survival_cobweb_fall_resets_fall_damage_like_legacy() {
     drop(client);
     server.wait_idle();
 }
+
+#[test]
+fn native_beacon_protocol5_gui_payment_selection_and_reconnect() {
+    // Creative covers the server-owned Beacon GUI: window type 7 with one
+    // payment slot, the 0x84 selection triple, the level-4-only resistance
+    // gate, durable payment/selection sidecar writes and a second session
+    // reopening the very same tile. Activation itself is survival-only and
+    // is covered by the dedicated survival test below.
+    let server = NativeServer::start();
+    let (mut alice, _, _) = server.join("RustTester");
+
+    let creative = |slot: i16, id: i16, count: u8| {
+        let mut p = slot.to_be_bytes().to_vec();
+        p.extend_from_slice(&id.to_be_bytes());
+        p.push(count);
+        p.extend_from_slice(&0i16.to_be_bytes());
+        p.push(0); // no NBT: single TAG_End byte
+        frame(0x10, &p)
+    };
+    let give = |client: &mut TcpStream, slot: i16, id: i16, count: u8| {
+        client.write_all(&creative(slot, id, count)).unwrap();
+        // Set Slot body: window u8 (0 = player inventory), slot i16, item.
+        until_packet(client, 0x2f, move |b| {
+            b.len() == 9
+                && b[0] == 0
+                && b[1..3] == slot.to_be_bytes()
+                && b[3..5] == id.to_be_bytes()
+        });
+    };
+    // Place against the top face of (x, against_y, z); the block lands one
+    // level above the face.
+    let place_at = |client: &mut TcpStream, x: i32, against_y: u8, z: i32, id: i16| {
+        let mut p = x.to_be_bytes().to_vec();
+        p.push(against_y);
+        p.extend_from_slice(&z.to_be_bytes());
+        p.push(1);
+        p.extend_from_slice(&id.to_be_bytes());
+        p.push(1);
+        p.extend_from_slice(&0i16.to_be_bytes());
+        p.push(0); // no NBT: single TAG_End byte
+        p.extend_from_slice(&[8, 8, 8]);
+        client.write_all(&frame(8, &p)).unwrap();
+        until_packet(client, 0x23, |b| {
+            block_change_is(b, against_y + 1, id as u32)
+        });
+    };
+
+    give(&mut alice, 36, 42, 9);
+    give(&mut alice, 37, 138, 1);
+    // One complete 3x3 iron layer two cells off the spawn column, beacon on
+    // top: the documented bounded pyramid rule yields exactly level 1.
+    for x in 1..=3 {
+        for z in -1..=1 {
+            place_at(&mut alice, x, 63, z, 42);
+        }
+    }
+    // Placement is checked against the held slot: switch to the beacon.
+    alice.write_all(&frame(9, &1i16.to_be_bytes())).unwrap();
+    place_at(&mut alice, 2, 64, 0, 138);
+
+    let mut open = 2i32.to_be_bytes().to_vec();
+    open.push(65);
+    open.extend_from_slice(&0i32.to_be_bytes());
+    open.push(1);
+    open.extend_from_slice(&(-1i16).to_be_bytes());
+    open.extend_from_slice(&[8, 8, 8]);
+    alice.write_all(&frame(8, &open)).unwrap();
+    let opened = until_packet(&mut alice, 0x2d, |p| p.first() == Some(&1));
+    assert_open_window_protocol5(&opened, 1, 7, "Beacon", 1);
+    let items = until_packet(&mut alice, 0x30, |p| p.starts_with(&[1, 0, 37]));
+    assert_eq!(&items[3..5], &(-1i16).to_be_bytes(), "payment starts empty");
+    until_packet(&mut alice, 0x84, |p| {
+        p == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    });
+    until_packet(&mut alice, 0x2f, |p| p.starts_with(&[255, 255, 255]));
+
+    let click = |client: &mut TcpStream, window: u8, slot: i16, action: i16, mode: i8| {
+        let mut p = vec![window];
+        p.extend_from_slice(&slot.to_be_bytes());
+        p.push(0); // left click
+        p.extend_from_slice(&action.to_be_bytes());
+        p.push(mode as u8);
+        p.extend_from_slice(&(-1i16).to_be_bytes()); // untrusted claim
+        client.write_all(&frame(0x0e, &p)).unwrap();
+        until_packet(client, 0x32, |b| {
+            b == [window, action.to_be_bytes()[0], action.to_be_bytes()[1], 1]
+        });
+        let items = until_packet(client, 0x30, |b| b.first() == Some(&window));
+        until_packet(client, 0x2f, |b| b.starts_with(&[255, 255, 255]));
+        items
+    };
+    // Diamond in hotbar inventory slot 38 maps to one-slot window slot 30.
+    give(&mut alice, 38, 264, 1);
+    click(&mut alice, 1, 30, 1, 0);
+    let paid = click(&mut alice, 1, 0, 2, 0);
+    assert_eq!(
+        &paid[3..9],
+        &[1, 8, 1, 0, 0, 0],
+        "payment slot holds the diamond"
+    );
+
+    let stored = server.directory.join("flat.beacons.json");
+    await_file(&stored);
+    let snapshot: Value = serde_json::from_slice(&fs::read(&stored).unwrap()).unwrap();
+    assert_eq!(snapshot["entries"]["2,65,0"]["payment"]["id"], 264);
+
+    // C->S 133 stores the selection and is answered by the authoritative
+    // S->C 132 triple.
+    let mut select = vec![1u8];
+    select.extend_from_slice(&1i32.to_be_bytes());
+    select.extend_from_slice(&3i32.to_be_bytes());
+    alice.write_all(&frame(0x85, &select)).unwrap();
+    until_packet(&mut alice, 0x84, |p| {
+        p == [0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 1]
+    });
+
+    // Resistance (9) on a level-1 pyramid is refused and the stored pair is
+    // echoed back unchanged.
+    let mut gated = vec![1u8];
+    gated.extend_from_slice(&9i32.to_be_bytes());
+    gated.extend_from_slice(&0i32.to_be_bytes());
+    alice.write_all(&frame(0x85, &gated)).unwrap();
+    until_packet(&mut alice, 0x84, |p| {
+        p == [0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 1]
+    });
+    let kept: Value = serde_json::from_slice(&fs::read(&stored).unwrap()).unwrap();
+    assert_eq!(kept["entries"]["2,65,0"]["primary"], 1);
+    assert_eq!(kept["entries"]["2,65,0"]["secondary"], 3);
+
+    // A second session reopens the same beacon: payment and selection are
+    // world state, not session state.
+    let (mut bob, _, _) = server.join("TwinAlpha");
+    bob.write_all(&frame(8, &open)).unwrap();
+    let second = until_packet(&mut bob, 0x2d, |p| p.first() == Some(&1));
+    assert_open_window_protocol5(&second, 1, 7, "Beacon", 1);
+    let second_items = until_packet(&mut bob, 0x30, |p| p.starts_with(&[1, 0, 37]));
+    assert_eq!(&second_items[3..9], &[1, 8, 1, 0, 0, 0]);
+    until_packet(&mut bob, 0x84, |p| {
+        p == [0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 1]
+    });
+
+    bob.write_all(&frame(13, &[1])).unwrap();
+    alice.write_all(&frame(13, &[1])).unwrap();
+    drop(bob);
+    drop(alice);
+    server.wait_idle();
+}
+
+#[test]
+fn survival_beacon_activates_once_consuming_payment_and_break_clears_sidecar() {
+    // Survival proves the whole loop: pay, select, wait for the 20TPS beacon
+    // tick to consume the payment exactly once and grant Speed I (level-1
+    // pyramid), then mine the beacon away and prove its sidecar entry is
+    // journal-deleted with the block so no orphan record survives.
+    let server = NativeServer::start_with_stacks(
+        true,
+        &[(
+            "RustTester",
+            vec![
+                (36usize, 42i16, 9u8), // iron blocks for one pyramid layer
+                (37, 138, 1),          // the beacon itself
+                (38, 264, 1),          // one diamond payment
+                (39, 285, 1),          // gold pickaxe for the 3.0s break
+            ],
+        )],
+        false,
+    );
+    let (mut client, _, _) = server.join("RustTester");
+
+    let place_at = |client: &mut TcpStream, x: i32, against_y: u8, z: i32, id: i16| {
+        let mut p = x.to_be_bytes().to_vec();
+        p.push(against_y);
+        p.extend_from_slice(&z.to_be_bytes());
+        p.push(1);
+        p.extend_from_slice(&id.to_be_bytes());
+        p.push(1);
+        p.extend_from_slice(&0i16.to_be_bytes());
+        p.push(0); // no NBT: single TAG_End byte
+        p.extend_from_slice(&[8, 8, 8]);
+        client.write_all(&frame(8, &p)).unwrap();
+        until_packet(client, 0x23, |b| {
+            block_change_is(b, against_y + 1, id as u32)
+        });
+    };
+    for x in 1..=3 {
+        for z in -1..=1 {
+            place_at(&mut client, x, 63, z, 42);
+        }
+    }
+    // Switch to hotbar slot 37 (the beacon) before its placement.
+    client.write_all(&frame(9, &1i16.to_be_bytes())).unwrap();
+    place_at(&mut client, 2, 64, 0, 138);
+
+    let mut open = 2i32.to_be_bytes().to_vec();
+    open.push(65);
+    open.extend_from_slice(&0i32.to_be_bytes());
+    open.push(1);
+    open.extend_from_slice(&(-1i16).to_be_bytes());
+    open.extend_from_slice(&[8, 8, 8]);
+    client.write_all(&frame(8, &open)).unwrap();
+    let opened = until_packet(&mut client, 0x2d, |p| p.first() == Some(&1));
+    assert_open_window_protocol5(&opened, 1, 7, "Beacon", 1);
+
+    let click = |client: &mut TcpStream, window: u8, slot: i16, action: i16, mode: i8| {
+        let mut p = vec![window];
+        p.extend_from_slice(&slot.to_be_bytes());
+        p.push(0); // left click
+        p.extend_from_slice(&action.to_be_bytes());
+        p.push(mode as u8);
+        p.extend_from_slice(&(-1i16).to_be_bytes()); // untrusted claim
+        client.write_all(&frame(0x0e, &p)).unwrap();
+        until_packet(client, 0x32, |b| {
+            b == [window, action.to_be_bytes()[0], action.to_be_bytes()[1], 1]
+        });
+        until_packet(client, 0x30, |b| b.first() == Some(&window));
+        until_packet(client, 0x2f, |b| b.starts_with(&[255, 255, 255]));
+    };
+    // Diamond in inventory slot 38 maps to one-slot window slot 30.
+    click(&mut client, 1, 30, 1, 0);
+    click(&mut client, 1, 0, 2, 0);
+
+    let mut select = vec![1u8];
+    select.extend_from_slice(&1i32.to_be_bytes()); // Speed
+    select.extend_from_slice(&0i32.to_be_bytes());
+    client.write_all(&frame(0x85, &select)).unwrap();
+    until_packet(&mut client, 0x84, |p| {
+        p == [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]
+    });
+
+    // The session beacon tick grants Speed with amplifier level-1 = 0.
+    until_packet(&mut client, 0x1d, |b| {
+        b.len() == 8 && b[4] == 1 && b[5] == 0
+    });
+
+    // The payment is consumed exactly once: the sidecar keeps the selection
+    // but drops the item.
+    let stored = server.directory.join("flat.beacons.json");
+    await_file(&stored);
+    let spent_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let spent: Value = serde_json::from_slice(&fs::read(&stored).unwrap()).unwrap();
+        let entry = &spent["entries"]["2,65,0"];
+        if entry["payment"].is_null() && entry["primary"] == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < spent_deadline,
+            "activation must consume the stored payment: {spent}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // Mining the beacon (gold pickaxe on the documented 3.0 hardness rule)
+    // journal-deletes the tile together with the world edit.
+    client.write_all(&frame(9, &3i16.to_be_bytes())).unwrap();
+    let mut dig = vec![0u8];
+    dig.extend_from_slice(&2i32.to_be_bytes());
+    dig.push(65);
+    dig.extend_from_slice(&0i32.to_be_bytes());
+    dig.push(1);
+    let mut finish = dig.clone();
+    finish[0] = 2;
+    client.write_all(&frame(7, &dig)).unwrap();
+    thread::sleep(Duration::from_millis(1300));
+    client.write_all(&frame(7, &finish)).unwrap();
+    until_packet(&mut client, 0x23, |b| {
+        b.len() == 11 && b[4] == 65 && b[9] == 0
+    });
+    let cleared_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let saved: Value = serde_json::from_slice(&fs::read(&stored).unwrap()).unwrap();
+        if saved["entries"].as_object().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < cleared_deadline,
+            "breaking the beacon must delete its sidecar entry: {saved}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    client.write_all(&frame(13, &[1])).unwrap();
+    drop(client);
+    server.wait_idle();
+}
