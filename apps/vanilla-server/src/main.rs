@@ -11417,17 +11417,47 @@ fn main() -> io::Result<()> {
                             Ok(value) => value,
                             Err(_) => return,
                         };
-                        gravity_world.block_tick_with_ground_and_decorations(
-                            &furnace_world_path,
-                            64,
-                            &mut ground,
-                            &leaf_drops_file,
-                            &mut stored,
-                            &tick_decoration_file,
-                        )
+                        gravity_world
+                            .block_tick_with_ground_and_decorations(
+                                &furnace_world_path,
+                                64,
+                                &mut ground,
+                                &leaf_drops_file,
+                                &mut stored,
+                                &tick_decoration_file,
+                            )
+                            .map(|(changed, spawned_drops)| {
+                                let sounds = gravity_world
+                                    .audible_note_edges(64)
+                                    .into_iter()
+                                    .map(|(pos, backing)| {
+                                        (pos, decorations::instrument(backing), stored.note(pos))
+                                    })
+                                    .collect::<Vec<_>>();
+                                (changed, spawned_drops, sounds)
+                            })
                     };
                     match block_result {
-                        Ok((changed, spawned_drops)) => {
+                        Ok((changed, spawned_drops, sounds)) => {
+                            for ((x, y, z), instrument, pitch) in sounds {
+                                let position = PlayerPosition {
+                                    x: f64::from(x),
+                                    y: f64::from(y),
+                                    z: f64::from(z),
+                                };
+                                furnace_hub.broadcast_in_dimension_view(
+                                    gravity_world.dimension(),
+                                    position,
+                                    Event {
+                                        id: 0x24,
+                                        body: decorations::note_action(
+                                            (x, y, z),
+                                            instrument,
+                                            pitch,
+                                        ),
+                                    },
+                                );
+                            }
                             for item in spawned_drops {
                                 for packet in item.spawn() {
                                     furnace_hub.broadcast(packet);

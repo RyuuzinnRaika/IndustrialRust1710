@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 mod devices;
 mod ecology;
 mod lighting;
+mod note_edges;
 mod special;
 #[cfg(test)]
 mod terrain_packet_regressions;
@@ -62,6 +63,10 @@ pub struct World {
     // cold column a player has ever loaded; does not create a new scheduler.
     pending_weather_order: VecDeque<Position>,
     pending_devices: BTreeSet<Position>,
+    // Scan placed notes independently: they must not consume the existing
+    // device budget. None means their power has not yet been sampled.
+    note_power: BTreeMap<Position, Option<bool>>,
+    note_scan_cursor: Option<Position>,
     pending_repeaters: BTreeMap<Position, (u64, bool)>,
     // Java 1.7.10 torches invert their supporting block after a two-game-tick
     // delay. A timestamped target prevents instantaneous oscillation.
@@ -1183,6 +1188,12 @@ impl World {
     /// Wake fluids and powered dust around an edited block, without scanning
     /// every generated chunk. Source types are 1.7.10 8=water and 10=lava.
     fn wake_block_updates(&mut self, x: i32, y: i32, z: i32) {
+        let pos = (x, y as u8, z);
+        if self.get(x, y, z) >> 4 == 25 {
+            self.note_power.entry(pos).or_insert(None);
+        } else {
+            self.note_power.remove(&pos);
+        }
         for (nx, ny, nz) in [
             (x, y, z),
             (x + 1, y, z),
@@ -3017,6 +3028,9 @@ impl World {
             }
             if world.edits.insert((x, y, z), block).is_some() {
                 return Err(invalid("duplicate world block"));
+            }
+            if block >> 4 == 25 {
+                world.note_power.insert((x, y, z), None);
             }
             if matches!(block >> 4, 12 | 13 | 145) {
                 world.pending_gravity.insert((x, y, z));
