@@ -3173,12 +3173,12 @@ fn play(
             }
         }
         // Beacon activation on the existing 20TPS clock: a beacon with an
-        // intact pyramid (level >= 1) and a stored payment activates once,
-        // consuming that payment and applying the stored primary effect to
-        // this session's player when they stand inside `9 + 2 × level`
-        // blocks. The amplifier table and the sky/beam out-of-scope rule are
-        // documented in [`beacon`]. One payment buys one bounded burst; the
-        // duration is re-applied fresh on every activation.
+        // intact pyramid and a clear beam (level >= 1) plus a stored payment
+        // activates once, consuming that payment and applying the stored
+        // primary effect to this session's player when they stand inside
+        // `10 + 10 × level` blocks. The amplifier table is documented in
+        // [`beacon`]. One payment buys one bounded burst; the duration is
+        // re-applied fresh on every activation.
         if survival
             && vitals.health > 0.0
             && now_tick.saturating_sub(last_beacon_tick) >= beacon::ACTIVATION_TICKS

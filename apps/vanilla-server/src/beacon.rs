@@ -10,8 +10,9 @@
 //! Scope boundaries (deliberately documented, not accidental):
 //!   * Pyramid level counts only valid mineral blocks (iron 42, gold 41,
 //!     diamond 57, emerald 133) in the four standard layers under the beacon
-//!     column. Sky access / beam transparency is **out of scope**: any block
-//!     above the beacon never changes the computed level here.
+//!     column. The 1.7.10 beam-transparency rule (the column above the
+//!     beacon must stay air/glass/pane) is enforced by
+//!     [`crate::world::World::beacon_level`] on top of this pure counter.
 //!   * The secondary effect is stored, validated and echoed exactly like the
 //!     primary one, but only the primary effect is applied to players; vanilla
 //!     simultaneous secondary application is not simulated by this core.
@@ -94,9 +95,9 @@ pub fn activation_effect(primary: i32, level: u8) -> Option<(u8, u8)> {
     amplifier_for(primary, level)
 }
 
-/// Activation radius is `9 + 2 × level` blocks.
+/// Vanilla 1.7.10 beacon radius: 10 blocks plus 10 per complete layer.
 pub fn radius_for(level: u8) -> i32 {
-    9 + 2 * i32::from(level)
+    10 + 10 * i32::from(level)
 }
 
 /// True when a player position lies inside the beacon's axis-aligned cube of
@@ -114,8 +115,9 @@ pub fn in_range(beacon: Position, level: u8, player: (f64, f64, f64)) -> bool {
 /// `(2L+1)²` square at `y = beacon.y - L`, centered on the beacon column, and
 /// every cell must be a valid mineral block (iron 42, gold 41, diamond 57,
 /// emerald 133). At most four layers are inspected, so the rule samples at
-/// most 9 + 25 + 49 + 81 = 164 cells regardless of world size. Sky and
-/// beam transparency are out of scope and are never sampled here.
+/// most 9 + 25 + 49 + 81 = 164 cells regardless of world size. This counter
+/// never samples the beam column; the 1.7.10 beam-transparency rule is
+/// applied by [`crate::world::World::beacon_level`] before calling it.
 /// `block_at` receives and returns plain block ids (not shifted states).
 pub fn pyramid_level(block_at: impl Fn(i32, i32, i32) -> u16, pos: Position) -> u8 {
     let (x, y, z) = pos;
@@ -470,14 +472,14 @@ mod tests {
     }
 
     #[test]
-    fn activation_radius_is_nine_plus_two_per_level() {
-        assert_eq!(radius_for(1), 11);
-        assert_eq!(radius_for(4), 17);
+    fn activation_radius_is_ten_plus_ten_per_level() {
+        assert_eq!(radius_for(1), 20);
+        assert_eq!(radius_for(4), 50);
         let beacon = (0, 70, 0);
-        assert!(in_range(beacon, 1, (11.0, 70.0, 0.0)));
-        assert!(!in_range(beacon, 1, (11.5, 70.0, 0.0)));
-        assert!(in_range(beacon, 4, (0.0, 70.0, -17.0)));
-        assert!(!in_range(beacon, 1, (0.0, 82.0, 0.0)));
+        assert!(in_range(beacon, 1, (20.0, 70.0, 0.0)));
+        assert!(!in_range(beacon, 1, (20.5, 70.0, 0.0)));
+        assert!(in_range(beacon, 4, (0.0, 70.0, -50.0)));
+        assert!(!in_range(beacon, 1, (0.0, 91.0, 0.0)));
     }
 
     #[test]

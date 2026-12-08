@@ -479,12 +479,19 @@ impl World {
     }
 
     /// Returns the number of complete beacon layers (0..=4). Only vanilla
-    /// pyramid minerals count as base material; the counting rule and its
-    /// scope (sky/beam transparency deliberately unmodelled) are documented
-    /// in [`crate::beacon::pyramid_level`].
+    /// pyramid minerals count as base material (see
+    /// [`crate::beacon::pyramid_level`]) and, like 1.7.10, the beam column
+    /// above the beacon must be transparent: air, glass, stained glass,
+    /// glass panes and stained glass panes only. Any opaque block above
+    /// drops the power to zero without touching the stored selection.
     pub fn beacon_level(&self, x: i32, y: i32, z: i32) -> u8 {
         if self.get(x, y, z) >> 4 != 138 {
             return 0;
+        }
+        for sy in y + 1..=255 {
+            if !matches!(self.get(x, sy, z) >> 4, 0 | 20 | 95 | 102 | 160) {
+                return 0;
+            }
         }
         crate::beacon::pyramid_level(|bx, by, bz| self.get(bx, by, bz) >> 4, (x, y, z))
     }
@@ -1154,7 +1161,7 @@ mod tests {
     }
 
     #[test]
-    fn beacon_requires_every_layer_not_the_open_sky() {
+    fn beacon_requires_every_layer_and_open_sky() {
         let mut w = World::new();
         w.import_block(0, 70, 0, 138 << 4).unwrap();
         for x in -1..=1 {
@@ -1163,10 +1170,18 @@ mod tests {
             }
         }
         assert_eq!(w.beacon_level(0, 70, 0), 1);
-        // Sky/beam transparency is explicitly out of scope: covering the
-        // column changes nothing while every layer stays complete.
+        // 1.7.10 beam transparency: glass and panes pass the column, any
+        // opaque block above drops the power to zero.
+        w.import_block(0, 71, 0, 20 << 4).unwrap();
+        assert_eq!(w.beacon_level(0, 70, 0), 1, "glass keeps the beam");
         w.import_block(0, 71, 0, 56 << 4).unwrap();
-        assert_eq!(w.beacon_level(0, 70, 0), 1);
+        assert_eq!(w.beacon_level(0, 70, 0), 0, "diamond block blocks the beam");
+        w.import_block(0, 71, 0, 0).unwrap();
+        assert_eq!(
+            w.beacon_level(0, 70, 0),
+            1,
+            "clearing the column restores it"
+        );
         w.import_block(1, 69, 1, 0).unwrap();
         assert_eq!(w.beacon_level(0, 70, 0), 0);
     }
