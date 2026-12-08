@@ -394,8 +394,8 @@ struct Mob {
     /// as ridden) so the jockey's spider keeps its own hunt AI and the
     /// player-mount suppression at `rider` stays untouched. Runtime-only
     /// like `rider`: each entity persists individually to
-    /// `<world>.mobs.json`, so a restart un-jockeys the pair and the baby
-    /// zombie walks on its own.
+    /// `<world>.mobs.json`, so a restart un-jockeys the pair and the
+    /// skeleton walks on its own.
     #[serde(skip)]
     mount: Option<i32>,
     #[serde(skip)]
@@ -1776,23 +1776,25 @@ impl Mobs {
         event
     }
     /// Java 1.7.10 natural spider jockey: the adult spider spawns first,
-    /// then a baby zombie at the same spot, then the Attach Entities (0x1B)
-    /// packet binds the zombie to the spider (the codebase-wide mount
-    /// mechanism, mirrored by `dismount`'s vehicle-id -1 detach). The link
-    /// lives only in memory: `Mob::mount` is `#[serde(skip)]`, the snapshot
-    /// stores both entities individually, and a restart lets the baby
-    /// zombie walk normally. The caller validates spider body clearance
-    /// and the caps, because this inserts two entities at once.
+    /// then an adult skeleton at the same spot, then the Attach Entities
+    /// (0x1B) packet binds the skeleton to the spider (the codebase-wide
+    /// mount mechanism, mirrored by `dismount`'s vehicle-id -1 detach).
+    /// Unlike modern versions' baby zombie jockeys, 1.7.10 spiders carry a
+    /// skeleton — which keeps its bow AI and shoots from the spider's back.
+    /// The link lives only in memory: `Mob::mount` is `#[serde(skip)]`, the
+    /// snapshot stores both entities individually, and a restart lets the
+    /// skeleton walk on its own. The caller validates both bodies'
+    /// clearance and the caps, because this inserts two entities at once.
     fn spawn_spider_jockey(&mut self, at: PlayerPosition) -> Vec<Event> {
         let mut events = vec![self.insert_sized(Kind::Spider, at, false, 1)];
         let spider = self.next_id - 1;
-        let zombie_event = self.insert_sized(Kind::Zombie, at, true, 1);
-        let zombie = self.next_id - 1;
-        if let Some(rider) = self.entities.get_mut(&zombie) {
+        let skeleton_event = self.insert_sized(Kind::Skeleton, at, false, 1);
+        let skeleton = self.next_id - 1;
+        if let Some(rider) = self.entities.get_mut(&skeleton) {
             rider.mount = Some(spider);
         }
-        events.push(zombie_event);
-        events.push(crate::vehicles::attachment(zombie, spider));
+        events.push(skeleton_event);
+        events.push(crate::vehicles::attachment(skeleton, spider));
         events
     }
     /// Persist a bounded 1.7.10 Mob summon *before* publishing the spawn
@@ -2726,7 +2728,7 @@ impl Mobs {
         Some(crate::vehicles::attachment(rider, -1))
     }
     /// A jockey's vehicle died: every passenger detaches at the vehicle's
-    /// last position, so the baby zombie drops onto the spider's block and
+    /// last position, so the skeleton drops onto the spider's block and
     /// walks (and keeps attacking) on its own. The reverse needs nothing
     /// here -- the runtime link lives on the passenger, dies with it, and
     /// 1.7.10 clients release a rider once its vehicle entity is destroyed.
@@ -3365,16 +3367,25 @@ impl Mobs {
                 let baby = kind == Kind::Zombie && (roll >> 21).is_multiple_of(20);
                 if kind == Kind::Zombie && (roll >> 26).is_multiple_of(20) {
                     events.push(self.insert_zombie_villager(candidate, baby, 0));
-                } else if kind == Kind::Zombie
+                } else if kind == Kind::Spider
                     && spider_jockey_roll(roll)
-                    // The jockey arrives as two entities. If the caps only
-                    // leave room for one, or the wider spider body does not
-                    // fit this pocket, the zombie spawns alone instead.
+                    // Java 1.7.10: the spider spawn pass gets one
+                    // independent 1% chance to add a skeleton rider. If the
+                    // caps only leave room for one entity, or the bodies do
+                    // not fit this pocket, the spider spawns alone instead.
+                    // Cave spiders never take a rider in this version.
                     && self.entities.len() + 2 <= MAX_LOADED_MOBS
                     && self.next_id + 1 < 1_000_000
                     && current_category + 2 <= hostile_cap
                     && natural_spawn_body_ok(world, Kind::Spider, candidate, 1)
                     && natural_spawn_entity_clearance(&self.entities, Kind::Spider, candidate, 1)
+                    && natural_spawn_body_ok(world, Kind::Skeleton, candidate, 1)
+                    && natural_spawn_entity_clearance(
+                        &self.entities,
+                        Kind::Skeleton,
+                        candidate,
+                        1,
+                    )
                 {
                     events.extend(self.spawn_spider_jockey(candidate));
                 } else {
@@ -4023,16 +4034,6 @@ impl Mobs {
                 if mob.kind == Kind::IronGolem {
                     continue; // Guardian targeting is handled separately below.
                 }
-                if mob.mount.is_some() {
-                    // Spider jockey passenger: the client pins it to the
-                    // vehicle, so the server never integrates its own
-                    // movement or waypoint (a hit just absorbs the impulse
-                    // above). Target selection and the facing packets stay
-                    // active, and zombie melee (player hurt +
-                    // `zombies_attack_villagers` below) resolves from the
-                    // passenger's stored position like every other Mob.
-                    continue;
-                }
                 if matches!(mob.kind, Kind::Enderman | Kind::ZombiePigman) && now >= mob.anger_until
                 {
                     continue; // Neutral until attacked; anger expires after 60 seconds.
@@ -4111,6 +4112,18 @@ impl Mobs {
                         let pitch = -(target.y + 1.0 - mob.position.y).atan2(d).to_degrees() as f32;
                         shots.push((mob.id, mob.position, yaw, pitch, kind));
                     }
+                }
+                if mob.mount.is_some() {
+                    // Spider jockey passenger: the client pins it to the
+                    // vehicle, so the server never integrates its own
+                    // movement, retreat step or waypoint (a hit just absorbs
+                    // the impulse above). Target selection, facing packets
+                    // and the skeleton's bow above all stay active — the
+                    // 1.7.10 jockey skeleton keeps shooting from the spider's
+                    // back — and melee paths (`hurt_player_detailed`,
+                    // `zombies_attack_villagers`) resolve from the
+                    // passenger's stored position like every other Mob.
+                    continue;
                 }
                 if matches!(mob.kind, Kind::Ghast | Kind::Blaze) {
                     if let Some(next) = flying_step(world, mob.kind, mob.position, target, now) {
@@ -4907,10 +4920,11 @@ fn natural_spawn_passive_roll(seed: u64) -> bool {
     seed & 2 == 0
 }
 
-/// Java 1.7.10 gives every natural zombie one independent 1% chance to
-/// arrive as a spider jockey. Reuses the shared deterministic hash (same
-/// pattern as the rare door-breaking capability roll), so a given world
-/// seed and spawn attempt always reproduce the same jockey decision.
+/// Java 1.7.10 gives every natural spider one independent 1% chance to
+/// arrive as a spider jockey with a skeleton rider. Reuses the shared
+/// deterministic hash (same pattern as the rare door-breaking capability
+/// roll), so a given world seed and spawn attempt always reproduce the
+/// same jockey decision.
 fn spider_jockey_roll(roll: u64) -> bool {
     hash(roll ^ 0x1b87_3593_3532_93fd).is_multiple_of(100)
 }
@@ -6534,10 +6548,10 @@ mod tests {
     }
 
     /// The forced jockey path must emit exactly the vanilla packet order:
-    /// adult spider spawn, then baby zombie spawn at the same block, then
-    /// the Attach Entities (0x1B) payload binding zombie -> spider.
+    /// adult spider spawn, then adult skeleton spawn at the same block,
+    /// then the Attach Entities (0x1B) payload binding skeleton -> spider.
     #[test]
-    fn forced_spider_jockey_spawns_spider_zombie_then_attach() {
+    fn forced_spider_jockey_spawns_spider_skeleton_then_attach() {
         let mut mobs = Mobs {
             next_id: BASE_ID,
             ..Mobs::default()
@@ -6550,7 +6564,7 @@ mod tests {
         let events = mobs.spawn_spider_jockey(at);
         assert_eq!(events.len(), 3);
         let spider = BASE_ID;
-        let zombie = BASE_ID + 1;
+        let skeleton = BASE_ID + 1;
         let varint = |value: i32| {
             let mut encoded = Vec::new();
             write_varint(value as u32, &mut encoded);
@@ -6563,22 +6577,23 @@ mod tests {
         assert_eq!(events[1].id, 0x0f);
         assert!(events[1]
             .body
-            .starts_with(&[varint(zombie).as_slice(), &[Kind::Zombie.protocol()]].concat()));
-        // Baby zombies encode the child flag as DataWatcher byte 12 = 1.
-        assert!(events[1].body.windows(2).any(|pair| pair == [12, 1]));
-        // Attach Entities: passenger zombie, vehicle spider, leash flag 0.
+            .starts_with(&[varint(skeleton).as_slice(), &[Kind::Skeleton.protocol()]].concat()));
+        // 1.7.10 jockeys carry an ADULT skeleton: no child DataWatcher flag.
+        assert!(!events[1].body.windows(2).any(|pair| pair == [12, 1]));
+        // Attach Entities: passenger skeleton, vehicle spider, leash flag 0.
         assert_eq!(events[2].id, 0x1b);
         assert_eq!(
             events[2].body,
             [
-                zombie.to_be_bytes().as_slice(),
+                skeleton.to_be_bytes().as_slice(),
                 spider.to_be_bytes().as_ref(),
                 &[0],
             ]
             .concat()
         );
-        let rider = mobs.entities.get(&zombie).unwrap();
-        assert!(rider.baby);
+        let rider = mobs.entities.get(&skeleton).unwrap();
+        assert_eq!(rider.kind, Kind::Skeleton);
+        assert!(!rider.baby);
         assert_eq!(rider.mount, Some(spider));
         assert_eq!(rider.position, at);
         let steed = mobs.entities.get(&spider).unwrap();
@@ -6595,10 +6610,10 @@ mod tests {
     }
 
     /// Killing the spider detaches the jockey at the spider's last block:
-    /// an explicit -1 attach plus a teleport so clients release the baby
-    /// zombie exactly where the mount fell, walking (and attacking) on.
+    /// an explicit -1 attach plus a teleport so clients release the
+    /// skeleton exactly where the mount fell, walking (and shooting) on.
     #[test]
-    fn jockey_spider_death_leaves_the_baby_zombie_walking() {
+    fn jockey_spider_death_leaves_the_skeleton_walking() {
         let mut mobs = Mobs {
             next_id: BASE_ID,
             ..Mobs::default()
@@ -6610,19 +6625,22 @@ mod tests {
         };
         mobs.spawn_spider_jockey(at);
         let spider = BASE_ID;
-        let zombie = BASE_ID + 1;
+        let skeleton = BASE_ID + 1;
         mobs.entities.get_mut(&spider).unwrap().health = 1;
         let death = mobs.player_attack(spider, at, None, 10).unwrap();
         assert!(death.drop.is_some(), "the spider died");
         assert!(!mobs.entities.contains_key(&spider));
         let rider = mobs
             .entities
-            .get(&zombie)
+            .get(&skeleton)
             .expect("the jockey survives its mount");
         assert_eq!(rider.mount, None);
-        assert_eq!(rider.position, at, "the zombie lands on the spider's block");
+        assert_eq!(
+            rider.position, at,
+            "the skeleton lands on the spider's block"
+        );
         let detach = [
-            zombie.to_be_bytes().as_slice(),
+            skeleton.to_be_bytes().as_slice(),
             (-1i32).to_be_bytes().as_ref(),
             &[0],
         ]
@@ -6632,14 +6650,13 @@ mod tests {
                 .events
                 .iter()
                 .any(|event| event.id == 0x1b && event.body == detach),
-            "clients must receive the -1 attach for the freed zombie"
+            "clients must receive the -1 attach for the freed skeleton"
         );
         assert!(
-            death
-                .events
-                .iter()
-                .any(|event| { event.id == 0x18 && event.body.starts_with(&zombie.to_be_bytes()) }),
-            "the freed zombie is teleported to the mount's last position"
+            death.events.iter().any(|event| {
+                event.id == 0x18 && event.body.starts_with(&skeleton.to_be_bytes())
+            }),
+            "the freed skeleton is teleported to the mount's last position"
         );
         assert!(
             mobs.tether_snapshots().is_empty(),
@@ -6647,11 +6664,11 @@ mod tests {
         );
     }
 
-    /// Killing the baby zombie leaves the spider exactly as it stood: the
+    /// Killing the skeleton rider leaves the spider exactly as it stood: the
     /// runtime link lived on the removed passenger, so nothing dangles and
     /// no attach is ever replayed for the dead jockey.
     #[test]
-    fn jockey_zombie_death_leaves_the_spider() {
+    fn jockey_skeleton_death_leaves_the_spider() {
         let mut mobs = Mobs {
             next_id: BASE_ID,
             ..Mobs::default()
@@ -6663,11 +6680,11 @@ mod tests {
         };
         mobs.spawn_spider_jockey(at);
         let spider = BASE_ID;
-        let zombie = BASE_ID + 1;
-        mobs.entities.get_mut(&zombie).unwrap().health = 1;
-        let death = mobs.player_attack(zombie, at, None, 10).unwrap();
-        assert!(death.drop.is_some(), "the baby zombie died");
-        assert!(!mobs.entities.contains_key(&zombie));
+        let skeleton = BASE_ID + 1;
+        mobs.entities.get_mut(&skeleton).unwrap().health = 1;
+        let death = mobs.player_attack(skeleton, at, None, 10).unwrap();
+        assert!(death.drop.is_some(), "the skeleton died");
+        assert!(!mobs.entities.contains_key(&skeleton));
         let steed = mobs
             .entities
             .get(&spider)
@@ -6680,11 +6697,12 @@ mod tests {
         );
     }
 
-    /// The passenger never integrates its own motion: while the spider
-    /// actively hunts, the mounted baby zombie's server position stays
-    /// frozen, and a hit absorbed while riding cannot slide it off.
+    /// The passenger never integrates its own motion — not the approach,
+    /// not the skeleton's close-range retreat — while the spider actively
+    /// hunts, and the mounted skeleton still shoots arrows from the back
+    /// (Java 1.7.10). A hit absorbed while riding cannot slide it off.
     #[test]
-    fn mounted_jockey_zombie_never_moves_under_its_spider() {
+    fn mounted_jockey_skeleton_still_shoots_but_never_moves() {
         let world = World::new();
         let from = PlayerPosition {
             x: 0.5,
@@ -6692,15 +6710,16 @@ mod tests {
             z: 0.5,
         };
         let player = PlayerPosition { x: 8.5, ..from };
-        // Control: this exact setup really does move an unmounted zombie,
-        // so the frozen-jockey assertions below cannot pass vacuously.
+        // Control: this exact setup really does move an unmounted skeleton
+        // (it closes distance from 8.5 blocks), so the frozen-jockey
+        // assertions below cannot pass vacuously.
         let mut alone = Mobs::default();
-        alone.insert(Kind::Zombie, from, true);
+        alone.insert(Kind::Skeleton, from, false);
         alone.last_tick = 11_998;
         alone.tick(12_002, &world, &[player]);
         assert!(
             alone.entities[&0].position.x > from.x,
-            "the control zombie must prove this setup moves zombies"
+            "the control skeleton must prove this setup moves skeletons"
         );
         let mut mobs = Mobs {
             next_id: BASE_ID,
@@ -6708,28 +6727,35 @@ mod tests {
         };
         mobs.spawn_spider_jockey(from);
         let spider = BASE_ID;
-        let zombie = BASE_ID + 1;
+        let skeleton = BASE_ID + 1;
         mobs.last_tick = 11_998;
-        mobs.tick(12_002, &world, &[player]);
+        let events = mobs.tick(12_002, &world, &[player]);
         mobs.tick(12_004, &world, &[player]);
         assert_eq!(
-            mobs.entities[&zombie].position, from,
+            mobs.entities[&skeleton].position, from,
             "a mounted passenger never integrates its own movement"
         );
         assert!(
             mobs.entities[&spider].position.x > from.x,
             "the spider keeps hunting with its passenger aboard"
         );
+        // The 1.7.10 jockey skeleton keeps its bow: an arrow Spawn Object
+        // (Protocol 5 0x0E, with a 10-byte trailer) must appear among this
+        // tick's events.
+        assert!(
+            events.iter().any(|event| event.id == 0x0e),
+            "the mounted skeleton must shoot arrows"
+        );
         // A hit absorbed while riding must not slide the passenger off.
-        mobs.entities.get_mut(&zombie).unwrap().knockback = [1.0, 0.0, 0.0];
+        mobs.entities.get_mut(&skeleton).unwrap().knockback = [1.0, 0.0, 0.0];
         mobs.tick(12_006, &world, &[player]);
-        assert_eq!(mobs.entities[&zombie].position, from);
-        assert_eq!(mobs.entities[&zombie].knockback, [0.0; 3]);
+        assert_eq!(mobs.entities[&skeleton].position, from);
+        assert_eq!(mobs.entities[&skeleton].knockback, [0.0; 3]);
     }
 
     /// Entities persist individually and the mount link is runtime-only
     /// (documented un-jockey semantics): after a snapshot save/reload the
-    /// spider and baby zombie both exist, but neither carries a link.
+    /// spider and skeleton both exist, but neither carries a link.
     #[test]
     fn jockey_link_does_not_survive_a_restart() {
         let world = World::natural(4_711);
@@ -6749,7 +6775,7 @@ mod tests {
         assert_eq!(
             mobs.entities
                 .values()
-                .filter(|mob| mob.kind == Kind::Zombie && mob.mount == Some(BASE_ID))
+                .filter(|mob| mob.kind == Kind::Skeleton && mob.mount == Some(BASE_ID))
                 .count(),
             1
         );
@@ -6760,7 +6786,7 @@ mod tests {
             reloaded
                 .entities
                 .values()
-                .filter(|mob| mob.kind == Kind::Zombie && mob.baby)
+                .filter(|mob| mob.kind == Kind::Skeleton && !mob.baby)
                 .count(),
             1
         );
