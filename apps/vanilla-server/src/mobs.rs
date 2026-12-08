@@ -302,14 +302,131 @@ mod name64 {
         Ok(out)
     }
 }
+/// Java 1.7.10 EntityHorse variant types. The vanilla wire stores them in
+/// DataWatcher int 19 at bits 8..=31 (`type << 8`, style bits stay zero).
+/// Natural spawns and plain `/summon Horse` always produce `HORSE_VARIANT_HORSE`.
+pub const HORSE_VARIANT_HORSE: u8 = 0;
+/// 1.7.10 `EntityHorse.getType() == 1`: chest-capable, accepts a saddle.
+pub const HORSE_VARIANT_DONKEY: u8 = 1;
+/// 1.7.10 `EntityHorse.getType() == 2`: chest-capable and sterile.
+pub const HORSE_VARIANT_MULE: u8 = 2;
+/// The chest region size of `ContainerHorseWindow` (window slots 2..=16).
+pub const HORSE_CHEST_SLOTS: usize = 15;
+
+/// The server-owned horse storage behind the Protocol 5 window type 11
+/// (`ContainerHorseInventory`): saddle slot, armour slot and the 15-slot
+/// chest region that only a chested donkey or mule exposes. Everything is
+/// persisted inside `<world>.mobs.json` with the Mob, so restarts, the
+/// journal-recovery flow and multi-session sharing reuse the exact snapshot
+/// machinery that taming and saddling already proved.
+///
+/// The saddle item follows this codebase's existing saddle economy (the
+/// interact-saddle path and death drops both use item 329, see `Mobs::saddle`
+/// and `Mob::extra_death_drops`); vanilla's 353 remains a tracked item-id
+/// discrepancy outside this feature's scope.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HorsePack {
+    /// Window slot 0: exactly one saddle (item 329) or nothing.
+    pub saddle: Option<Stack>,
+    /// Window slot 1: exactly one horse armour (items 417..=420) or nothing.
+    /// Only the plain-horse variant may wear armour in 1.7.10.
+    pub armor: Option<Stack>,
+    /// Window slots 2..=16: only present while `has_chest`.
+    pub chest: [Option<Stack>; HORSE_CHEST_SLOTS],
+    /// The 1.7.10 `hasChest` state: set once by right-clicking a chest (item
+    /// 54) onto a tamed donkey or mule, and dropped as an item on death.
+    pub has_chest: bool,
+}
+
+impl HorsePack {
+    /// Saddle item id as used throughout this codebase (see the struct doc).
+    pub const SADDLE_ITEM: i16 = 329;
+    /// 1.7.10 `Item.chest` id that equips the donkey/mule chest.
+    pub const CHEST_ITEM: i16 = 54;
+
+    /// Java 1.7.10 `EntityHorse.getArmorItemMeta` backing items: leather,
+    /// iron, gold and diamond horse armour.
+    pub fn accepts_armor(id: i16) -> bool {
+        matches!(id, 417..=420)
+    }
+
+    /// The vanilla storage length: `hasChest ? 15 + 2 : 2`. The Protocol 5
+    /// window item count and the click engine both key off this value.
+    pub fn storage_len(&self) -> usize {
+        if self.has_chest {
+            2 + HORSE_CHEST_SLOTS
+        } else {
+            2
+        }
+    }
+
+    /// The storage slots in window order: saddle, armour, then the chest
+    /// region only while chested — matching `EntityHorse.getSizeInventory`.
+    pub fn window_slots(&self) -> Vec<Option<Stack>> {
+        let mut slots = Vec::with_capacity(self.storage_len());
+        slots.push(self.saddle);
+        slots.push(self.armor);
+        if self.has_chest {
+            slots.extend_from_slice(&self.chest);
+        }
+        slots
+    }
+
+    /// Re-validate a click-engine result against the 1.7.10 container rules.
+    /// The client never dictates the layout: the length must match the
+    /// stored `has_chest`, the saddle slot accepts one saddle item only, the
+    /// armour slot one armour item and only on the plain-horse variant, and
+    /// the chest region exists for donkeys and mules only. A false return
+    /// means the caller must discard the whole click.
+    pub fn validate(variant: u8, has_chest: bool, slots: &[Option<Stack>]) -> bool {
+        let expected = if has_chest { 2 + HORSE_CHEST_SLOTS } else { 2 };
+        if slots.len() != expected {
+            return false;
+        }
+        let saddle_ok = match slots.first().copied().flatten() {
+            None => true,
+            Some(item) => item.count == 1 && item.id == Self::SADDLE_ITEM,
+        };
+        if !saddle_ok {
+            return false;
+        }
+        let armor_ok = match slots.get(1).copied().flatten() {
+            None => true,
+            Some(item) => {
+                item.count == 1 && variant == HORSE_VARIANT_HORSE && Self::accepts_armor(item.id)
+            }
+        };
+        if !armor_ok {
+            return false;
+        }
+        if has_chest {
+            if !matches!(variant, HORSE_VARIANT_DONKEY | HORSE_VARIANT_MULE) {
+                return false;
+            }
+            if slots[2..]
+                .iter()
+                .any(|slot| slot.is_some_and(|item| item.count == 0))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// The curated `/summon` NBT subset handed over by `commands`; each field
 /// maps to exactly one 1.7.10 entity concept (DataWatcher name pair, the
-/// NoAI AI tag). Full SNBT, items and boss data remain out of scope.
+/// NoAI AI tag, the EntityHorse Tamed/Variant pair). Full SNBT, items and
+/// boss data remain out of scope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SummonOptions {
     pub custom_name: Option<String>,
     pub name_visible: bool,
     pub no_ai: bool,
+    /// 1.7.10 `/summon ... {Tamed:1}`; accepted for horses only.
+    pub tamed: bool,
+    /// 1.7.10 `/summon ... {Variant:n}` horse type (0..=2); horses only.
+    pub variant: u8,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 struct Mob {
@@ -364,6 +481,15 @@ struct Mob {
     door_break_started: u64,
     #[serde(default)]
     saddled: bool,
+    /// Horse inventory (saddle/armour/chest) for `Kind::Horse`; ignored by
+    /// every other kind and by pigs (the pig saddle stays the flag above).
+    /// Defaults keep every pre-feature `<world>.mobs.json` loadable.
+    #[serde(default)]
+    pack: HorsePack,
+    /// EntityHorse variant type (0 horse, 1 donkey, 2 mule); wire value is
+    /// `type << 8` at DataWatcher int 19.
+    #[serde(default)]
+    variant: u8,
     #[serde(default)]
     tamed: bool,
     #[serde(default)]
@@ -466,8 +592,9 @@ impl Mob {
         }
         if self.kind == Kind::Horse {
             body.push((2 << 5) | 16); // horse flags int
-            let flags: i32 = (if self.tamed { 2 } else { 0 }) | (if self.saddled { 4 } else { 0 });
-            body.extend_from_slice(&flags.to_be_bytes());
+            body.extend_from_slice(&self.horse_flags().to_be_bytes());
+            body.push((2 << 5) | 19); // variant int: type << 8, style bits 0
+            body.extend_from_slice(&(i32::from(self.variant) << 8).to_be_bytes());
         }
         if self.kind == Kind::Wolf {
             // Java 1.7.10 EntityDataWatcher: byte 16 (0x02 tamed, 0x10 sitting),
@@ -496,12 +623,20 @@ impl Mob {
         body.push(0x7f);
         Event { id: 0x0f, body }
     }
+    /// Java 1.7.10 EntityHorse DataWatcher int 16: bit 1 tamed, bit 2
+    /// saddled, bit 6 bedecked (armour equipped) and bit 7 chested. Both the
+    /// spawn packet and every equipment update reuse this one encoding.
+    fn horse_flags(self) -> i32 {
+        (i32::from(self.tamed) * 2)
+            | (i32::from(self.saddled) * 4)
+            | (i32::from(self.pack.armor.is_some()) * 0x40)
+            | (i32::from(self.pack.has_chest) * 0x80)
+    }
     fn mount_metadata(self) -> Event {
         let mut body = self.id.to_be_bytes().to_vec();
         if self.kind == Kind::Horse {
             body.push((2 << 5) | 16);
-            let flags: i32 = (if self.tamed { 2 } else { 0 }) | (if self.saddled { 4 } else { 0 });
-            body.extend_from_slice(&flags.to_be_bytes());
+            body.extend_from_slice(&self.horse_flags().to_be_bytes());
         } else {
             body.push(16);
             body.push(u8::from(self.saddled));
@@ -763,7 +898,36 @@ impl Mob {
         }
         // Saddles are persistent equipment, not random creature loot. Drop
         // exactly one on death for both rideable species, never at despawn.
-        if self.saddled && matches!(self.kind, Kind::Pig | Kind::Horse) {
+        // Java 1.7.10 EntityHorse.dropEquipment additionally returns the
+        // armour, the chest item and every stored chest stack on death.
+        if self.kind == Kind::Horse {
+            let mut stacks = Vec::new();
+            if self.saddled {
+                stacks.push(Stack {
+                    id: HorsePack::SADDLE_ITEM,
+                    count: 1,
+                    damage: 0,
+                    nbt: None,
+                });
+            }
+            if let Some(armor) = self.pack.armor {
+                stacks.push(armor);
+            }
+            if self.pack.has_chest {
+                stacks.push(Stack {
+                    id: HorsePack::CHEST_ITEM,
+                    count: 1,
+                    damage: 0,
+                    nbt: None,
+                });
+                stacks.extend(self.pack.chest.iter().copied().flatten());
+            }
+            return stacks
+                .into_iter()
+                .map(|stack| self.drop_stack(stack))
+                .collect();
+        }
+        if self.saddled && self.kind == Kind::Pig {
             return vec![self.drop_stack(Stack {
                 id: 329,
                 count: 1,
@@ -1755,6 +1919,8 @@ impl Mobs {
             door_break_target: None,
             door_break_started: 0,
             saddled: false,
+            pack: HorsePack::default(),
+            variant: HORSE_VARIANT_HORSE,
             tamed: false,
             tame_progress: 0,
             owner: [0; 36],
@@ -1799,7 +1965,8 @@ impl Mobs {
     }
     /// Persist a bounded 1.7.10 Mob summon *before* publishing the spawn
     /// packet. Reuse the same entity IDs, AI and save format as natural spawns.
-    /// The curated NBT subset (CustomName, CustomNameVisible, NoAI) arrives
+    /// The curated NBT subset (CustomName, CustomNameVisible, NoAI, Tamed,
+    /// Variant) arrives
     /// already validated by `commands::summon_arguments`; full SNBT,
     /// equipment and bosses require their own implementations.
     pub fn summon_command(
@@ -1858,7 +2025,12 @@ impl Mobs {
         }
         let previous_id = self.next_id;
         let mut packet = self.insert(kind, at, false);
-        if nbt.no_ai || nbt.name_visible || nbt.custom_name.is_some() {
+        if nbt.no_ai
+            || nbt.name_visible
+            || nbt.custom_name.is_some()
+            || nbt.tamed
+            || nbt.variant != 0
+        {
             // Apply the tag before the save below and rebuild the spawn
             // packet, so the first tracker and the durable snapshot agree.
             let mob = self.entities.get_mut(&previous_id).expect("inserted Mob");
@@ -1866,6 +2038,13 @@ impl Mobs {
             mob.name_visible = nbt.name_visible;
             if let Some(name) = &nbt.custom_name {
                 mob.custom_name.set(name);
+            }
+            // 1.7.10 EntityHorse NBT: Tamed and Variant are horse concepts;
+            // `commands` refuses the keys for other species upstream is not
+            // possible (shared subset), so a non-horse summon ignores them.
+            if kind == Kind::Horse {
+                mob.tamed = nbt.tamed;
+                mob.variant = nbt.variant;
             }
             packet = mob.spawn();
         }
@@ -2582,6 +2761,7 @@ impl Mobs {
                 && (mob.kind == Kind::Pig || mob.tamed)
                 && !mob.baby
                 && !mob.saddled
+                && !mob.pack.has_chest
                 && mob.nearby(player, 3.0)
         })
     }
@@ -2591,6 +2771,100 @@ impl Mobs {
         }
         let mob = self.entities.get_mut(&id)?;
         mob.saddled = true;
+        if mob.kind == Kind::Horse {
+            // The GUI window slot 0 is the durable truth for a horse saddle;
+            // keep the flag (mount checks, wire bit 2) in lockstep with it.
+            mob.pack.saddle = Some(Stack {
+                id: HorsePack::SADDLE_ITEM,
+                count: 1,
+                damage: 0,
+                nbt: None,
+            });
+        }
+        Some(mob.mount_metadata())
+    }
+    /// Java 1.7.10 EntityHorse: right-clicking a chest (item 54) onto a tamed
+    /// donkey or mule attaches the 15-slot chest permanently. Saddle and
+    /// chest are mutually exclusive, and plain horses reject the chest.
+    /// The caller debits the held item (see the saddle path's discipline).
+    pub fn can_chest(&self, id: i32, held: i16, player: PlayerPosition) -> bool {
+        held == HorsePack::CHEST_ITEM
+            && self.entities.get(&id).is_some_and(|mob| {
+                mob.kind == Kind::Horse
+                    && mob.tamed
+                    && matches!(mob.variant, HORSE_VARIANT_DONKEY | HORSE_VARIANT_MULE)
+                    && !mob.pack.has_chest
+                    && !mob.saddled
+                    && !mob.baby
+                    && mob.nearby(player, 3.0)
+            })
+    }
+    pub fn equip_chest(&mut self, id: i32, held: i16, player: PlayerPosition) -> Option<Event> {
+        if !self.can_chest(id, held, player) {
+            return None;
+        }
+        let mob = self.entities.get_mut(&id)?;
+        mob.pack.has_chest = true;
+        Some(mob.mount_metadata())
+    }
+    /// C0B Entity Action 4 is the vanilla "open horse inventory" key press
+    /// while riding: only the tamed horse this rider is on owns the window.
+    pub fn horse_vehicle_of(&self, rider: i32) -> Option<i32> {
+        self.entities
+            .iter()
+            .find(|(_, mob)| mob.kind == Kind::Horse && mob.tamed && mob.rider == Some(rider))
+            .map(|(id, _)| *id)
+    }
+    /// The authoritative storage for one horse window: a nearby tamed adult
+    /// horse, its variant and `hasChest`, and the current window-order slots.
+    pub fn horse_window(
+        &self,
+        id: i32,
+        player: PlayerPosition,
+    ) -> Option<(u8, bool, Vec<Option<Stack>>)> {
+        let mob = self.entities.get(&id)?;
+        if mob.kind != Kind::Horse || !mob.tamed || mob.baby || !mob.nearby(player, 6.0) {
+            return None;
+        }
+        Some((mob.variant, mob.pack.has_chest, mob.pack.window_slots()))
+    }
+    /// Applies one validated click result to a horse's stored slots and
+    /// returns the wire update. `HorsePack::validate` re-checks the whole
+    /// window first: a rejected layout mutates nothing and returns `None`.
+    /// The saddle flag follows slot 0 so mounting, wire bit 2 and the death
+    /// drop keep a single source of truth.
+    pub fn horse_store(
+        &mut self,
+        id: i32,
+        slots: &[Option<Stack>],
+        player: PlayerPosition,
+    ) -> Option<Event> {
+        let has_chest = {
+            let mob = self.entities.get(&id)?;
+            if mob.kind != Kind::Horse
+                || !mob.tamed
+                || mob.baby
+                || !mob.nearby(player, 6.0)
+                || !HorsePack::validate(mob.variant, mob.pack.has_chest, slots)
+            {
+                return None;
+            }
+            mob.pack.has_chest
+        };
+        let mut pack = HorsePack {
+            saddle: slots.first().copied().flatten(),
+            armor: slots.get(1).copied().flatten(),
+            chest: [None; HORSE_CHEST_SLOTS],
+            has_chest,
+        };
+        if has_chest {
+            for (target, source) in pack.chest.iter_mut().zip(slots.iter().skip(2)) {
+                *target = *source;
+            }
+        }
+        let mob = self.entities.get_mut(&id)?;
+        mob.pack = pack;
+        mob.saddled = pack.saddle.is_some();
         Some(mob.mount_metadata())
     }
     /// Record the latest authenticated position for an owner UUID so tamed
@@ -2979,6 +3253,8 @@ impl Mobs {
             || first.baby
             || !first.kind.breeding_food(food)
             || (first.kind == Kind::Horse && !first.tamed)
+            // 1.7.10: a mule is sterile; it never enters love mode.
+            || (first.kind == Kind::Horse && first.variant == HORSE_VARIANT_MULE)
             || (first.kind == Kind::Wolf && !first.tamed)
             || (first.breed_tick != 0 && tick.saturating_sub(first.breed_tick) < 6000)
             || tick < first.love_until
@@ -2996,6 +3272,7 @@ impl Mobs {
                 mate.id != id
                     && mate.kind == first.kind
                     && (mate.kind != Kind::Horse || mate.tamed)
+                    && (mate.kind != Kind::Horse || mate.variant != HORSE_VARIANT_MULE)
                     && !mate.baby
                     && mate.love_until > tick
                     && (mate.breed_tick == 0 || tick.saturating_sub(mate.breed_tick) >= 6000)
@@ -3009,7 +3286,27 @@ impl Mobs {
                     parent.breed_tick = tick;
                 }
             }
-            events.push(self.insert(first.kind, first.position, true));
+            // 1.7.10 horse breeding: same-variant parents reproduce their own
+            // type; a horse paired with a donkey always foals a mule. The
+            // spawn event is rebuilt so trackers see the inherited variant.
+            let mate_variant = self
+                .entities
+                .get(&mate_id)
+                .map_or(first.variant, |mate| mate.variant);
+            let child_variant = if first.kind == Kind::Horse && first.variant != mate_variant {
+                HORSE_VARIANT_MULE
+            } else {
+                first.variant
+            };
+            let mut child_event = self.insert(first.kind, first.position, true);
+            if first.kind == Kind::Horse && child_variant != HORSE_VARIANT_HORSE {
+                let child = self.next_id - 1;
+                if let Some(foal) = self.entities.get_mut(&child) {
+                    foal.variant = child_variant;
+                    child_event = foal.spawn();
+                }
+            }
+            events.push(child_event);
         }
         Some(events)
     }
@@ -5605,6 +5902,7 @@ mod tests {
             custom_name: Some("Betsy".to_owned()),
             name_visible: true,
             no_ai: true,
+            ..SummonOptions::default()
         };
         let packet = mobs.summon_command(&world, "Zombie", at, &options).unwrap();
         // Spawn packet carries string index 2 "Betsy" and byte index 3 = 1.
@@ -9623,6 +9921,439 @@ mod tests {
             assert!(mobs.player_attack(id, at, None, 40).is_none());
             assert!(mobs.take_drops().is_empty());
         }
+    }
+
+    #[test]
+    fn horse_pack_validation_follows_the_1710_container_rules() {
+        let saddle = Some(Stack {
+            id: HorsePack::SADDLE_ITEM,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        });
+        let armor = Some(Stack {
+            id: 418,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        });
+        let grass = Some(Stack {
+            id: 2,
+            count: 7,
+            damage: 0,
+            nbt: None,
+        });
+        // Slot lengths follow EntityHorse.getSizeInventory (2 or 17).
+        let mut pack = HorsePack::default();
+        assert_eq!(pack.storage_len(), 2);
+        pack.has_chest = true;
+        assert_eq!(pack.storage_len(), 2 + HORSE_CHEST_SLOTS);
+
+        // Plain horse: saddle + armour, no chest region exists.
+        assert!(HorsePack::validate(
+            HORSE_VARIANT_HORSE,
+            false,
+            &[saddle, armor]
+        ));
+        assert!(!HorsePack::validate(
+            HORSE_VARIANT_HORSE,
+            false,
+            &[saddle, armor, grass]
+        ));
+        // The saddle slot is saddle-only; the armour slot armour-only.
+        assert!(!HorsePack::validate(
+            HORSE_VARIANT_HORSE,
+            false,
+            &[armor, saddle]
+        ));
+        assert!(!HorsePack::validate(
+            HORSE_VARIANT_HORSE,
+            false,
+            &[saddle, grass]
+        ));
+        let doubled = saddle.map(|item| Stack { count: 2, ..item });
+        assert!(!HorsePack::validate(
+            HORSE_VARIANT_HORSE,
+            false,
+            &[doubled, None]
+        ));
+        // Armour is horse-only; the chest region is donkey/mule-only.
+        assert!(!HorsePack::validate(
+            HORSE_VARIANT_DONKEY,
+            false,
+            &[saddle, armor]
+        ));
+        let mut mule_chest = vec![None, None];
+        mule_chest.extend(std::iter::repeat_n(grass, HORSE_CHEST_SLOTS));
+        assert!(HorsePack::validate(HORSE_VARIANT_MULE, true, &mule_chest));
+        let mut plain_chest = vec![saddle, None];
+        plain_chest.extend(std::iter::repeat_n(None, HORSE_CHEST_SLOTS));
+        assert!(!HorsePack::validate(
+            HORSE_VARIANT_HORSE,
+            true,
+            &plain_chest
+        ));
+    }
+
+    #[test]
+    fn gui_saddle_slot_and_mount_flag_never_diverge() {
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 65.0,
+            z: 0.5,
+        };
+        let mut mobs = Mobs {
+            next_id: BASE_ID,
+            ..Mobs::default()
+        };
+        mobs.insert(Kind::Horse, at, false);
+        let horse = mobs.next_id - 1;
+        mobs.entities.get_mut(&horse).unwrap().tamed = true;
+        let saddle = Some(Stack {
+            id: HorsePack::SADDLE_ITEM,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        });
+        let armor = Some(Stack {
+            id: 419,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        });
+
+        // Interact-saddling seeds the GUI slot so both paths agree.
+        let event = mobs.saddle(horse, at).unwrap();
+        assert_eq!(mobs.entities[&horse].pack.saddle, saddle);
+        assert!(event.body.starts_with(&horse.to_be_bytes()));
+
+        // A GUI click that removes the saddle also drops the wire flag.
+        let update = mobs.horse_store(horse, &[None, armor], at).unwrap();
+        let stored = &mobs.entities[&horse];
+        assert!(!stored.saddled);
+        assert_eq!(stored.pack.saddle, None);
+        assert_eq!(stored.pack.armor, armor);
+        // DW16 int carries bedecked 0x40 with tamed and saddled cleared.
+        let flags = i32::from_be_bytes(
+            update.body[update.body.len() - 5..update.body.len() - 1]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(flags, 0x40 | 0x02);
+        // And putting it back restores the flag.
+        mobs.horse_store(horse, &[saddle, armor], at).unwrap();
+        assert!(mobs.entities[&horse].saddled);
+        assert_eq!(mobs.entities[&horse].pack.armor, armor);
+    }
+
+    #[test]
+    fn chest_requires_tamed_chested_variant_and_blocks_saddle() {
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 65.0,
+            z: 0.5,
+        };
+        let mut mobs = Mobs {
+            next_id: BASE_ID,
+            ..Mobs::default()
+        };
+        mobs.insert(Kind::Horse, at, false);
+        let plain = mobs.next_id - 1;
+        mobs.insert(Kind::Horse, PlayerPosition { x: 40.5, ..at }, false);
+        let donkey = mobs.next_id - 1;
+        mobs.entities.get_mut(&donkey).unwrap().variant = HORSE_VARIANT_DONKEY;
+        mobs.entities.get_mut(&plain).unwrap().tamed = true;
+        mobs.entities.get_mut(&donkey).unwrap().tamed = true;
+
+        // Only the chest item on a tamed donkey/mule qualifies.
+        assert!(!mobs.can_chest(plain, HorsePack::CHEST_ITEM, at));
+        assert!(!mobs.can_chest(donkey, 329, PlayerPosition { x: 40.5, ..at }));
+        assert!(!mobs.can_chest(donkey, HorsePack::CHEST_ITEM, at)); // too far
+        assert!(mobs.can_chest(
+            donkey,
+            HorsePack::CHEST_ITEM,
+            PlayerPosition { x: 40.5, ..at }
+        ));
+        let event = mobs
+            .equip_chest(
+                donkey,
+                HorsePack::CHEST_ITEM,
+                PlayerPosition { x: 40.5, ..at },
+            )
+            .unwrap();
+        assert!(mobs.entities[&donkey].pack.has_chest);
+        let flags = i32::from_be_bytes(
+            event.body[event.body.len() - 5..event.body.len() - 1]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(flags, 0x80 | 0x02); // chested + tamed, no saddle
+                                        // 1.7.10 mutual exclusion: a chested animal rejects the saddle.
+        assert!(!mobs.can_saddle(donkey, PlayerPosition { x: 40.5, ..at }));
+        // The chested window exposes exactly 17 storage slots.
+        let (_, chested, slots) = mobs
+            .horse_window(donkey, PlayerPosition { x: 40.5, ..at })
+            .unwrap();
+        assert!(chested);
+        assert_eq!(slots.len(), 2 + HORSE_CHEST_SLOTS);
+    }
+
+    #[test]
+    fn horse_death_returns_saddle_armor_chest_and_contents() {
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 65.0,
+            z: 0.5,
+        };
+        let stack = |id: i16, count: u8| Stack {
+            id,
+            count,
+            damage: 0,
+            nbt: None,
+        };
+
+        // Phase 1: a plain horse wears saddle + armour and returns exactly
+        // both — never a flag/slot double saddle.
+        let mut mobs = Mobs {
+            next_id: BASE_ID,
+            ..Mobs::default()
+        };
+        mobs.insert(Kind::Horse, at, false);
+        let horse = mobs.next_id - 1;
+        mobs.entities.get_mut(&horse).unwrap().tamed = true;
+        mobs.horse_store(
+            horse,
+            &[Some(stack(HorsePack::SADDLE_ITEM, 1)), Some(stack(419, 1))],
+            at,
+        )
+        .unwrap();
+        assert!(mobs.entities[&horse].saddled);
+        mobs.entities.get_mut(&horse).unwrap().health = 1;
+        mobs.player_attack(horse, at, None, 20).unwrap();
+        let mut ids: Vec<i16> = mobs.take_drops().into_iter().map(|(s, _)| s.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids.iter().filter(|id| **id == 329).count(), 1);
+        assert!(ids.contains(&419));
+        assert!(!ids.contains(&54), "no chest item on a plain horse");
+
+        // Phase 2: a chested mule returns the chest item plus every stored
+        // stack (armour is horse-only, so none is equipped).
+        let mut mobs = Mobs {
+            next_id: BASE_ID,
+            ..Mobs::default()
+        };
+        mobs.insert(Kind::Horse, at, false);
+        let mule = mobs.next_id - 1;
+        mobs.entities.get_mut(&mule).unwrap().tamed = true;
+        mobs.entities.get_mut(&mule).unwrap().variant = HORSE_VARIANT_MULE;
+        mobs.entities.get_mut(&mule).unwrap().pack.has_chest = true;
+        let mut slots = vec![None, None, Some(stack(276, 1)), Some(stack(297, 3))];
+        slots.extend(std::iter::repeat_n(None, HORSE_CHEST_SLOTS - 2));
+        mobs.horse_store(mule, &slots, at).unwrap();
+        mobs.entities.get_mut(&mule).unwrap().health = 1;
+        mobs.player_attack(mule, at, None, 20).unwrap();
+        let mut ids: Vec<i16> = mobs.take_drops().into_iter().map(|(s, _)| s.id).collect();
+        ids.sort_unstable();
+        assert!(ids.contains(&54), "chest item: {ids:?}");
+        assert!(ids.contains(&276), "chest content: {ids:?}");
+        assert!(ids.contains(&297), "chest content: {ids:?}");
+        assert!(!ids.contains(&329), "unridden mule has no saddle");
+        assert_eq!(
+            mobs.take_drops().len(),
+            0,
+            "leather roll may add drops but never repeats equipment"
+        );
+    }
+
+    #[test]
+    fn horse_x_donkey_foals_a_mule_and_mules_stay_sterile() {
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 65.0,
+            z: 0.5,
+        };
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::Horse, at, false);
+        let stallion = mobs.next_id - 1;
+        mobs.insert(Kind::Horse, PlayerPosition { x: 2.5, ..at }, false);
+        let jenny = mobs.next_id - 1;
+        for id in [stallion, jenny] {
+            mobs.entities.get_mut(&id).unwrap().tamed = true;
+        }
+        mobs.entities.get_mut(&jenny).unwrap().variant = HORSE_VARIANT_DONKEY;
+        let gold_apple = Some(Stack {
+            id: 322,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        });
+        assert!(mobs.feed(stallion, at, gold_apple, 100).is_some());
+        assert!(mobs.feed(jenny, at, gold_apple, 101).is_some());
+        let foal = mobs
+            .entities
+            .values()
+            .find(|mob| mob.baby)
+            .expect("horse x donkey foals");
+        assert_eq!(foal.variant, HORSE_VARIANT_MULE);
+
+        // Same-variant parents reproduce their own type.
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::Horse, at, false);
+        let a = mobs.next_id - 1;
+        mobs.insert(Kind::Horse, PlayerPosition { x: 2.5, ..at }, false);
+        let b = mobs.next_id - 1;
+        for id in [a, b] {
+            let mob = mobs.entities.get_mut(&id).unwrap();
+            mob.tamed = true;
+            mob.variant = HORSE_VARIANT_DONKEY;
+        }
+        assert!(mobs.feed(a, at, gold_apple, 100).is_some());
+        assert!(mobs.feed(b, at, gold_apple, 101).is_some());
+        assert_eq!(
+            mobs.entities
+                .values()
+                .find(|mob| mob.baby)
+                .expect("donkey x donkey foals a donkey")
+                .variant,
+            HORSE_VARIANT_DONKEY
+        );
+
+        // A mule never enters love mode and never mates, even with a nearby
+        // tamed partner in love.
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::Horse, at, false);
+        let sterile = mobs.next_id - 1;
+        mobs.insert(Kind::Horse, PlayerPosition { x: 2.5, ..at }, false);
+        let partner = mobs.next_id - 1;
+        for id in [sterile, partner] {
+            let mob = mobs.entities.get_mut(&id).unwrap();
+            mob.tamed = true;
+            mob.variant = HORSE_VARIANT_MULE;
+        }
+        assert!(mobs.feed(sterile, at, gold_apple, 100).is_none());
+        assert_eq!(mobs.entities[&sterile].love_until, 0);
+        mobs.entities.get_mut(&partner).unwrap().variant = HORSE_VARIANT_HORSE;
+        assert!(mobs.feed(partner, at, gold_apple, 101).is_some());
+        // The horse is in love but the only candidate mate is a sterile mule.
+        assert_eq!(mobs.entities.len(), 2);
+    }
+
+    #[test]
+    fn summon_tamed_variant_reaches_the_spawn_wires() {
+        let world = World::new();
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "ir1710-horse-summon-{}.mobs.json",
+            std::process::id()
+        ));
+        let mut mobs = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let options = SummonOptions {
+            tamed: true,
+            variant: HORSE_VARIANT_DONKEY,
+            ..SummonOptions::default()
+        };
+        let packet = mobs.summon_command(&world, "Horse", at, &options).unwrap();
+        let body = &packet.body;
+        // DW int 16 flags: tamed (2) set, saddled clear.
+        let flags_at = body
+            .windows(2)
+            .position(|w| w[0] == ((2 << 5) | 16))
+            .unwrap();
+        let flags = i32::from_be_bytes(body[flags_at + 1..flags_at + 5].try_into().unwrap());
+        assert_eq!(flags & 0x02, 0x02);
+        // DW int 19: variant type 1 shifted to bits 8..=31.
+        let variant_at = body
+            .windows(2)
+            .position(|w| w[0] == ((2 << 5) | 19))
+            .unwrap();
+        let variant = i32::from_be_bytes(body[variant_at + 1..variant_at + 5].try_into().unwrap());
+        assert_eq!(variant, 1 << 8);
+        // The durable snapshot keeps both tags across the exact save format.
+        mobs.save(&world).unwrap();
+        drop(mobs);
+        let reopened = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let horse = reopened.entities.values().next().unwrap();
+        assert!(horse.tamed);
+        assert_eq!(horse.variant, HORSE_VARIANT_DONKEY);
+    }
+
+    #[test]
+    fn horse_inventory_survives_the_mobs_snapshot() {
+        let world = World::new();
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "ir1710-horse-snapshot-{}.mobs.json",
+            std::process::id()
+        ));
+        let mut mobs = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        mobs.insert(Kind::Horse, at, false);
+        let horse = mobs.next_id - 1;
+        mobs.entities.get_mut(&horse).unwrap().tamed = true;
+        mobs.entities.get_mut(&horse).unwrap().variant = HORSE_VARIANT_DONKEY;
+        mobs.entities.get_mut(&horse).unwrap().pack.has_chest = true;
+        let diamond = Stack {
+            id: 420,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        };
+        let rails = Stack {
+            id: 66,
+            count: 12,
+            damage: 0,
+            nbt: None,
+        };
+        let mut slots = vec![None, None, Some(diamond), Some(rails)];
+        slots.extend(std::iter::repeat_n(None, HORSE_CHEST_SLOTS - 2));
+        mobs.horse_store(horse, &slots, at).unwrap();
+        mobs.save(&world).unwrap();
+        drop(mobs);
+        let reopened = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let stored = &reopened.entities.values().next().unwrap().pack;
+        assert!(stored.has_chest);
+        assert_eq!(stored.armor, None);
+        assert_eq!(stored.chest[0], Some(diamond));
+        assert_eq!(stored.chest[1], Some(rails));
+        assert_eq!(stored.chest[2], None);
+    }
+
+    #[test]
+    fn only_a_ridden_tamed_horse_owns_an_openable_window() {
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 65.0,
+            z: 0.5,
+        };
+        let mut mobs = Mobs {
+            next_id: BASE_ID,
+            ..Mobs::default()
+        };
+        mobs.insert(Kind::Horse, at, false);
+        let horse = mobs.next_id - 1;
+        let rider = 9001;
+        // Untamed: no vehicle, no window.
+        assert_eq!(mobs.horse_vehicle_of(rider), None);
+        assert!(mobs.horse_window(horse, at).is_none());
+        mobs.entities.get_mut(&horse).unwrap().tamed = true;
+        // Tamed but not ridden: C0B action 4 still has no horse to show.
+        assert_eq!(mobs.horse_vehicle_of(rider), None);
+        mobs.entities.get_mut(&horse).unwrap().rider = Some(rider);
+        assert_eq!(mobs.horse_vehicle_of(rider), Some(horse));
+        // Out of reach (6 blocks) the window is refused.
+        assert!(mobs
+            .horse_window(horse, PlayerPosition { x: 20.5, ..at })
+            .is_none());
+        assert!(mobs.horse_window(horse, at).is_some());
     }
 
     #[test]

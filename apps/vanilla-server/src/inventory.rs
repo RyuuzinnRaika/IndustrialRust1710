@@ -1410,7 +1410,10 @@ impl Inventory {
         mode: i8,
     ) -> Option<ChestDirection> {
         let n = chest.len() as i16;
-        if !matches!(n, 1 | 4 | 5 | 27 | 54) {
+        // 2 and 17 are the Java 1.7.10 EntityHorse storage lengths
+        // (hasChest ? 15 + 2 : 2); the caller re-validates the saddle and
+        // armour slot contents after this engine returns.
+        if !matches!(n, 1 | 2 | 4 | 5 | 17 | 27 | 54) {
             return None;
         }
         if mode == 5 {

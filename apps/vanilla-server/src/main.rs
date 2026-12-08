@@ -2060,6 +2060,10 @@ fn play(
     let mut active_beacon: Option<BeaconPosition> = None;
     let mut active_anvil: Option<(i32, i32, i32)> = None;
     let mut active_enchant: Option<(i32, i32, i32)> = None;
+    // Entity ID of the horse whose Protocol 5 window type 11 is open, plus
+    // the last storage view sent to this session for change-detection.
+    let mut active_horse: Option<i32> = None;
+    let mut last_horse_view: Vec<Option<Stack>> = Vec::new();
     let mut enchant_shelves: u8 = 0;
     let mut enchant_offers: [u8; 3] = [0; 3];
     let mut enchant_seed: u64 = rand::random();
@@ -2205,6 +2209,7 @@ fn play(
                 active_beacon = None;
                 active_anvil = None;
                 active_enchant = None;
+                active_horse = None;
                 // Game State 3 is Protocol 5's gamemode notification.
                 let mut state = vec![3u8];
                 state.extend_from_slice(&(mode as f32).to_be_bytes());
@@ -2595,6 +2600,26 @@ fn play(
                     0x84,
                     &beacon::selection_packet(current.primary, current.secondary, level),
                 )?;
+            }
+        }
+        if let Some(vehicle) = active_horse {
+            // A second session editing the same horse must never let this
+            // viewer keep a stale grid: resend whenever the authoritative
+            // storage differs from the last view this session was given.
+            let current = mobs
+                .lock()
+                .map_err(|_| bad("mob mutex poisoned"))?
+                .horse_window(vehicle, *player)
+                .map(|(_, _, slots)| slots);
+            if let Some(current) = current {
+                if current != last_horse_view {
+                    last_horse_view = current.clone();
+                    send(
+                        s,
+                        0x30,
+                        &inventory.chest_window_items(active_window, &current),
+                    )?;
+                }
             }
         }
         if let Some(pos) = active_device {
@@ -3831,6 +3856,7 @@ fn play(
                             active_beacon = None;
                             active_anvil = None;
                             active_enchant = None;
+                            active_horse = None;
                             let opened = window_open::encode(
                                 active_window,
                                 WindowKind::Chest,
@@ -3944,6 +3970,7 @@ fn play(
                         active_beacon = None;
                         active_anvil = None;
                         active_enchant = None;
+                        active_horse = None;
                         let opened = window_open::encode(
                             active_window,
                             WindowKind::Villager,
@@ -3963,6 +3990,51 @@ fn play(
                             &villager_trades::encode_list(active_window, &uses, profession),
                         )?;
                         continue;
+                    }
+                    // A chested donkey or mule can never be ridden (1.7.10
+                    // keeps saddle and chest mutually exclusive), so its
+                    // empty-hand right-click opens the storage window instead
+                    // — the closest Protocol 5 signal to vanilla's
+                    // sneak-interact. Riders additionally use C0B action 4.
+                    if inventory.held().is_none() {
+                        let view = creatures
+                            .horse_window(target_id, *player)
+                            .filter(|(_, has_chest, _)| *has_chest);
+                        if let Some((_variant, _chested, slots)) = view {
+                            active_window = next_window;
+                            next_window = if next_window >= 100 {
+                                1
+                            } else {
+                                next_window + 1
+                            };
+                            active_horse = Some(target_id);
+                            active_chest = None;
+                            active_chest_partner = None;
+                            active_ender_chest = None;
+                            active_cart = None;
+                            active_furnace = None;
+                            active_hopper = None;
+                            active_device = None;
+                            active_brewer = None;
+                            active_beacon = None;
+                            active_anvil = None;
+                            active_enchant = None;
+                            last_horse_view = slots;
+                            let opened = window_open::encode_horse(
+                                active_window,
+                                "Horse",
+                                last_horse_view.len() as u8,
+                                target_id,
+                            )?;
+                            send(s, 0x2d, &opened)?;
+                            send(
+                                s,
+                                0x30,
+                                &inventory.chest_window_items(active_window, &last_horse_view),
+                            )?;
+                            send(s, 0x2f, &inventory.cursor_packet())?;
+                            continue;
+                        }
                     }
                     // Other animal interactions debit items or wear tools,
                     // and remain unavailable in Creative.
@@ -3992,6 +4064,23 @@ fn play(
                         if candidate.consume_held() {
                             candidate.save(inventory_path)?;
                             if let Some(event) = creatures.saddle(target_id, *player) {
+                                *inventory = candidate;
+                                send(s, 0x2f, &inventory.set_slot(inventory.held_slot())?)?;
+                                hub.broadcast(event);
+                            }
+                        }
+                        continue;
+                    }
+                    // 1.7.10 EntityHorse: a chest onto a tamed donkey or mule
+                    // permanently attaches the 15-slot chest region. The same
+                    // debit-before-mutate discipline as the saddle applies.
+                    if inventory.held().is_some_and(|item| item.id == 54)
+                        && creatures.can_chest(target_id, 54, *player)
+                    {
+                        let mut candidate = inventory.clone();
+                        if candidate.consume_held() {
+                            candidate.save(inventory_path)?;
+                            if let Some(event) = creatures.equip_chest(target_id, 54, *player) {
                                 *inventory = candidate;
                                 send(s, 0x2f, &inventory.set_slot(inventory.held_slot())?)?;
                                 hub.broadcast(event);
@@ -4717,6 +4806,7 @@ fn play(
                                     active_beacon = None;
                                     active_anvil = None;
                                     active_enchant = None;
+                                    active_horse = None;
                                     *session_dimension = arrival.dimension;
                                     world = worlds.world_ref(arrival.dimension);
                                     world_path = worlds.path_ref(arrival.dimension);
@@ -4932,6 +5022,56 @@ fn play(
                 let action = i32::from(input.i8()?);
                 let _jump_boost = input.i32()?;
                 input.finish()?;
+                // A real 1.7.10 client presses its inventory key while riding
+                // a tamed horse and sends this action; the server answers with
+                // Open Window type 11 carrying the horse entity ID. The repo's
+                // sprint mapping for this action stays authoritative whenever
+                // the rider is not on a tamed horse.
+                if action == 4 {
+                    let view = {
+                        let creatures = mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
+                        creatures.horse_vehicle_of(entity_id).and_then(|vehicle| {
+                            creatures
+                                .horse_window(vehicle, *player)
+                                .map(|view| (vehicle, view))
+                        })
+                    };
+                    if let Some((vehicle, (_variant, _chested, slots))) = view {
+                        active_window = next_window;
+                        next_window = if next_window >= 100 {
+                            1
+                        } else {
+                            next_window + 1
+                        };
+                        active_horse = Some(vehicle);
+                        active_chest = None;
+                        active_chest_partner = None;
+                        active_ender_chest = None;
+                        active_cart = None;
+                        active_furnace = None;
+                        active_hopper = None;
+                        active_device = None;
+                        active_brewer = None;
+                        active_beacon = None;
+                        active_anvil = None;
+                        active_enchant = None;
+                        last_horse_view = slots;
+                        let opened = window_open::encode_horse(
+                            active_window,
+                            "Horse",
+                            last_horse_view.len() as u8,
+                            vehicle,
+                        )?;
+                        send(s, 0x2d, &opened)?;
+                        send(
+                            s,
+                            0x30,
+                            &inventory.chest_window_items(active_window, &last_horse_view),
+                        )?;
+                        send(s, 0x2f, &inventory.cursor_packet())?;
+                        continue;
+                    }
+                }
                 if survival {
                     sprinting = sprint_action(sprinting, action, vitals.food);
                     if action == 2 {
@@ -6610,6 +6750,7 @@ fn play(
                     active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
+                    active_horse = None;
                     let guard = furnaces.lock().map_err(|_| bad("furnace lock poisoned"))?;
                     last_furnace_view = guard.get(pos);
                     drop(guard);
@@ -6656,6 +6797,7 @@ fn play(
                     active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
+                    active_horse = None;
                     let opened =
                         window_open::encode(active_window, WindowKind::Chest, "Ender Chest", 27)?;
                     send(s, 0x2d, &opened)?;
@@ -6696,6 +6838,7 @@ fn play(
                     active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
+                    active_horse = None;
                     let generated_loot = world
                         .lock()
                         .map_err(|_| bad("world mutex poisoned"))?
@@ -6750,6 +6893,7 @@ fn play(
                     active_device = None;
                     active_anvil = None;
                     active_enchant = None;
+                    active_horse = None;
                     let guard = brewers.lock().map_err(|_| bad("brewer lock poisoned"))?;
                     last_brewer_view = guard.get(pos);
                     drop(guard);
@@ -6800,6 +6944,7 @@ fn play(
                     active_brewer = None;
                     active_anvil = None;
                     active_enchant = None;
+                    active_horse = None;
                     let level = {
                         let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
                         terrain.beacon_level(x, y, z)
@@ -6872,6 +7017,7 @@ fn play(
                     active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
+                    active_horse = None;
                     let items = inventory.chest_window_items(active_window, &last_device_view);
                     drop(guard);
                     let kind = if block_id == 158 {
@@ -6915,6 +7061,7 @@ fn play(
                     active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
+                    active_horse = None;
                     active_chest = None;
                     active_cart = None;
                     active_ender_chest = None;
@@ -7023,6 +7170,7 @@ fn play(
                     active_anvil = Some((x, y, z));
                     inventory.clear_anvil_name();
                     active_enchant = None;
+                    active_horse = None;
                     let opened =
                         window_open::encode(active_window, WindowKind::Anvil, "Repair & Name", 0)?;
                     send(s, 0x2d, &opened)?;
@@ -7055,6 +7203,7 @@ fn play(
                     active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
+                    active_horse = None;
                     next_window = if next_window >= 100 {
                         1
                     } else {
@@ -8144,6 +8293,78 @@ fn play(
                     response_items =
                         inventory.chest_window_items(active_window, &[storage.get(pos).payment]);
                     drop(storage);
+                } else if let Some(vehicle) = active_horse {
+                    // The shared container engine mutates a copy of the
+                    // authoritative slots; the HorsePack re-validation then
+                    // decides whether the whole click stands. Client-side
+                    // layout is never trusted, and a rejected click only ever
+                    // resynchronizes the viewer with the stored state.
+                    let mut update = None;
+                    {
+                        let mut creatures = mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
+                        if let Some((variant, chested, stored)) =
+                            creatures.horse_window(vehicle, *player)
+                        {
+                            let mut clicked = stored.clone();
+                            let mut candidate = inventory.clone();
+                            let change = if requested_window {
+                                candidate.chest_click_window(
+                                    active_window,
+                                    &mut clicked,
+                                    slot,
+                                    button,
+                                    mode,
+                                )
+                            } else {
+                                None
+                            };
+                            if change.is_some()
+                                && mobs::HorsePack::validate(variant, chested, &clicked)
+                            {
+                                accepted = true;
+                                // Debit-first, like the villager trade: the
+                                // player's inventory is persisted before the
+                                // horse slot accepts the item, so a crash
+                                // between the two writes can never duplicate.
+                                if candidate != *inventory {
+                                    candidate.save(inventory_path)?;
+                                    *inventory = candidate;
+                                }
+                                if clicked != stored {
+                                    update = creatures.horse_store(vehicle, &clicked, *player);
+                                }
+                            }
+                        }
+                    }
+                    // The mob snapshot save needs the world lock; background
+                    // threads own world before mobs, so the mob lock is
+                    // released here and re-acquired in that same order.
+                    if let Some(event) = update {
+                        let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
+                        if let Ok(store) = mobs.lock() {
+                            store.save(&terrain)?;
+                        }
+                        drop(terrain);
+                        hub.broadcast(event);
+                    }
+                    let current = mobs
+                        .lock()
+                        .map_err(|_| bad("mob mutex poisoned"))?
+                        .horse_window(vehicle, *player)
+                        .map(|(_, _, slots)| slots);
+                    match current {
+                        Some(slots) => {
+                            last_horse_view = slots.clone();
+                            response_items = inventory.chest_window_items(active_window, &slots);
+                        }
+                        None => {
+                            // The horse died, was untamed or walked out of
+                            // reach: release the stale window to the plain view.
+                            active_horse = None;
+                            last_horse_view = Vec::new();
+                            response_items = inventory.window_items_for(active_window);
+                        }
+                    }
                 } else {
                     let mut candidate = inventory.clone();
                     accepted |= requested_window
@@ -8277,6 +8498,7 @@ fn play(
                     active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
+                    active_horse = None;
                     send(s, 0x30, &inventory.window_items())?;
                 }
             }
@@ -8524,6 +8746,7 @@ fn play(
                     active_beacon = None;
                     active_anvil = None;
                     active_enchant = None;
+                    active_horse = None;
                     pending_sign = None;
                     mining = None;
 

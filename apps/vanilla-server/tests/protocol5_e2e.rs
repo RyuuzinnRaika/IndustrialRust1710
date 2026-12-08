@@ -805,8 +805,8 @@ fn native_1710_aborted_spawn_generation_never_reaches_next_login() {
 /// batch boundary three times. Every frame must stay self-contained: its own
 /// RFC 1950 zlib stream, declared size exactly matching the frame, and an
 /// independent decode. The raw join stream is captured and every chunk frame
-/// checked — including the boundary frames right after wire indices 8, 16
-/// and 24 — then a second login repeats the validation after the shared
+/// checked 窶・including the boundary frames right after wire indices 8, 16
+/// and 24 窶・then a second login repeats the validation after the shared
 /// encoder pipeline served one session to completion.
 #[test]
 fn native_1710_batch_boundary_chunk_frames_are_independent_zlib_streams() {
@@ -907,7 +907,7 @@ fn native_1710_batch_boundary_chunk_frames_are_independent_zlib_streams() {
 /// categories. A real join with a canary chat line and one rejected login
 /// run through the actual choke points; after a genuine /stop the
 /// flat.packets.jsonl sidecar must show the observed chunk/chat/login ids
-/// and the login reject count — while the raw report text contains neither
+/// and the login reject count 窶・while the raw report text contains neither
 /// the canary name, the chat text, nor the peer address.
 #[test]
 fn native_1710_packet_stats_report_is_anonymous_and_per_type() {
@@ -981,7 +981,7 @@ fn native_1710_packet_stats_report_is_anonymous_and_per_type() {
 /// session threads block on the unread sockets), while two active
 /// sessions keep talking: a chat line must reach the other active
 /// player far inside the notification deadline and commands must keep
-/// being answered — every connection survives the storm.
+/// being answered 窶・every connection survives the storm.
 #[test]
 fn native_1710_chunk_congestion_never_starves_active_sessions() {
     let server = NativeServer::start();
@@ -4282,6 +4282,220 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
 }
 
 #[test]
+fn native_1710_horse_inventory_opens_equips_shares_and_never_dupes() {
+    let mut server =
+        NativeServer::start_with_mode_and_items(true, &[(36, 329), (37, 54), (38, 276)]);
+    let (mut client, player_id, _) = server.join("RustTester");
+    let console = |server: &mut NativeServer, command: &str| {
+        let stdin = server.process.stdin.as_mut().unwrap();
+        stdin.write_all(command.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let summon_horse = |server: &mut NativeServer, client: &mut TcpStream, data_tag: &str| -> i32 {
+        console(server, &format!("/summon Horse 2.5 65 0.5 {data_tag}\n"));
+        let spawn = until_packet(client, 0x0f, |p| {
+            let mut raw = p;
+            match read_varint(&mut raw) {
+                Ok(_) => raw.first() == Some(&100),
+                Err(_) => false,
+            }
+        });
+        let mut raw = spawn.as_slice();
+        read_varint(&mut raw).unwrap() as i32
+    };
+    let interact = |client: &mut TcpStream, target: i32| {
+        let mut payload = target.to_be_bytes().to_vec();
+        payload.push(0); // Interact
+        client.write_all(&frame(2, &payload)).unwrap();
+    };
+    let select_slot = |client: &mut TcpStream, slot: i16| {
+        client.write_all(&frame(9, &slot.to_be_bytes())).unwrap();
+    };
+    let click = |client: &mut TcpStream, window: u8, slot: i16, mode: u8| {
+        let mut payload = vec![window];
+        payload.extend_from_slice(&slot.to_be_bytes());
+        payload.push(0); // left button
+        payload.extend_from_slice(&1i16.to_be_bytes()); // action
+        payload.push(mode);
+        payload.extend_from_slice(&(-1i16).to_be_bytes()); // empty claim
+        client.write_all(&frame(0x0e, &payload)).unwrap();
+    };
+    // Positional read of one 0x30 window item: empty slots are 0xFFFF,
+    // filled ones are id/count/damage plus the one-byte TAG_End here.
+    let slot_at = |body: &[u8], index: usize| -> Option<(i16, u8)> {
+        let count = i16::from_be_bytes([body[1], body[2]]) as usize;
+        let mut offset = 3;
+        for slot in 0..count {
+            if body[offset] == 0xFF && body[offset + 1] == 0xFF {
+                offset += 2;
+            } else {
+                let id = i16::from_be_bytes([body[offset], body[offset + 1]]);
+                let qty = body[offset + 2];
+                if slot == index {
+                    return Some((id, qty));
+                }
+                offset += 6;
+            }
+        }
+        None
+    };
+
+    // --- Part 1: the ridden-horse GUI (C0B action 4) -----------------------
+    // A tamed horse from the curated {Tamed:1} tag: DW16 already carries the
+    // tamed bit and DW19 the (zero) variant before any player touches it.
+    let horse = summon_horse(&mut server, &mut client, "{Tamed:1}");
+
+    // Survival right-click with the seeded saddle equips it: one 0x1C with
+    // the flags int tamed(2) | saddled(4).
+    select_slot(&mut client, 0);
+    interact(&mut client, horse);
+    until_packet(&mut client, 0x1c, |p| {
+        p.len() == 10
+            && p[0..4] == horse.to_be_bytes()
+            && p[4] == ((2 << 5) | 16)
+            && p[5..9] == [0, 0, 0, 6]
+    });
+
+    // Empty hand mounts it: the shared Attach Entities (0x1B) mechanism.
+    select_slot(&mut client, 3);
+    interact(&mut client, horse);
+    until_packet(&mut client, 0x1b, |body| {
+        body.len() == 9
+            && body[0..4] == player_id.to_be_bytes()
+            && body[4..8] == horse.to_be_bytes()
+            && body[8] == 0
+    });
+
+    // The vanilla "inventory while riding" key press opens window type 11
+    // with the horse entity ID as a trailing big-endian Int.
+    let mut ride_inventory = player_id.to_be_bytes().to_vec();
+    ride_inventory.push(4); // C0B action 4
+    ride_inventory.extend_from_slice(&0i32.to_be_bytes());
+    client.write_all(&frame(11, &ride_inventory)).unwrap();
+    let opened = until_packet(&mut client, 0x2d, |p| p.len() == 14 && p[1] == 11);
+    let window = opened[0];
+    assert_eq!(
+        &opened[2..10],
+        &[5, b'H', b'o', b'r', b's', b'e', 2, 1],
+        "type 11 title 'Horse' and the 2-slot unchested storage length"
+    );
+    assert_eq!(&opened[10..14], &horse.to_be_bytes());
+    let items = until_packet(&mut client, 0x30, |p| p[0] == window);
+    assert_eq!(&items[1..3], &(2u16 + 36).to_be_bytes());
+    assert!(items.windows(6).any(|e| e == [1, 73, 1, 0, 0, 0])); // saddle 329
+
+    // Click the saddle out of slot 0: accepted, storage empties, cursor
+    // carries the saddle (0x2F: 0xFF header then the slot encoding), and
+    // the flag drops off the wire state.
+    click(&mut client, window, 0, 0);
+    until_packet(&mut client, 0x32, |body| body[0] == window && body[3] == 1);
+    until_packet(&mut client, 0x2f, |p| {
+        p.len() == 9 && p[0..3] == [255, 255, 255] && p[3..5] == 329i16.to_be_bytes()
+    });
+    until_packet(&mut client, 0x1c, |p| {
+        p.len() == 10 && p[0..4] == horse.to_be_bytes() && p[5..9] == [0, 0, 0, 2]
+    });
+
+    // Click it back: slot 0 fills again and the flag returns.
+    click(&mut client, window, 0, 0);
+    until_packet(&mut client, 0x32, |body| body[0] == window && body[3] == 1);
+    until_packet(&mut client, 0x30, |p| {
+        p[0] == window && p.windows(6).any(|e| e == [1, 73, 1, 0, 0, 0])
+    });
+    until_packet(&mut client, 0x1c, |p| {
+        p.len() == 10 && p[0..4] == horse.to_be_bytes() && p[5..9] == [0, 0, 0, 6]
+    });
+
+    // The stored snapshot is the single truth for both flag and slot.
+    let store = server.directory.join("flat.mobs.json");
+    await_file(&store);
+    let snapshot: Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+    let entry = &snapshot["state"]["entities"][&horse.to_string()];
+    assert_eq!(entry["saddled"], true);
+    assert_eq!(entry["pack"]["saddle"]["id"], 329);
+
+    // --- Part 2: chested donkey GUI shared by two sessions -----------------
+    let donkey = summon_horse(&mut server, &mut client, "{Tamed:1,Variant:1}");
+
+    // The chest item attaches the 15-slot region: flags gain bit 7.
+    select_slot(&mut client, 1);
+    interact(&mut client, donkey);
+    until_packet(&mut client, 0x1c, |p| {
+        p.len() == 10 && p[0..4] == donkey.to_be_bytes() && p[5..9] == [0, 0, 0, 0x82]
+    });
+
+    // A chested donkey can never be ridden, so its empty-hand right-click
+    // opens the 17-slot window for the first viewer.
+    select_slot(&mut client, 3);
+    interact(&mut client, donkey);
+    let opened2 = until_packet(&mut client, 0x2d, |p| p.len() == 14 && p[1] == 11);
+    let window2 = opened2[0];
+    assert_eq!(opened2[8], 17, "chested storage length");
+    assert_eq!(&opened2[10..14], &donkey.to_be_bytes());
+    until_packet(&mut client, 0x30, |p| {
+        p[0] == window2 && p[1..3] == (17u16 + 36).to_be_bytes()
+    });
+
+    // Two clicks (pickup, place) move the seeded sword into chest slot 0 of
+    // the window: storage slot 2 plus hotbar source 17 + 27 + 2.
+    click(&mut client, window2, 46, 0);
+    until_packet(&mut client, 0x32, |body| body[0] == window2 && body[3] == 1);
+    click(&mut client, window2, 2, 0);
+    until_packet(&mut client, 0x32, |body| body[0] == window2 && body[3] == 1);
+    until_packet(&mut client, 0x30, |p| {
+        p[0] == window2 && slot_at(p, 2) == Some((276, 1))
+    });
+
+    // A second session opens the same donkey and immediately sees the sword
+    // (late openers read the shared store, never a cached copy).
+    let (mut peer, _, _) = server.join("TwinBeta");
+    interact(&mut peer, donkey);
+    let opened3 = until_packet(&mut peer, 0x2d, |p| p.len() == 14 && p[1] == 11);
+    let window3 = opened3[0];
+    until_packet(&mut peer, 0x30, |p| {
+        p[0] == window3 && slot_at(p, 2) == Some((276, 1))
+    });
+
+    // The peer shift-clicks the sword out of storage slot 2 into their own
+    // inventory: accepted once, the authoritative storage empties, and the
+    // sword appears in the peer's main inventory (window slot 17).
+    click(&mut peer, window3, 2, 1);
+    until_packet(&mut peer, 0x32, |body| body[0] == window3 && body[3] == 1);
+    until_packet(&mut peer, 0x30, |p| {
+        p[0] == window3 && slot_at(p, 2).is_none() && slot_at(p, 17) == Some((276, 1))
+    });
+
+    // The first viewer is never left on a stale grid: the periodic change
+    // detection pushes the emptied storage without any click from them.
+    until_packet(&mut client, 0x30, |p| {
+        p[0] == window2 && slot_at(p, 2).is_none()
+    });
+
+    // Durability: the donkey snapshot no longer stores the sword, and the
+    // chest region survives as fifteen explicit entries.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(text) = fs::read_to_string(&store) {
+            let value: Value = serde_json::from_str(&text).unwrap();
+            let stored = &value["state"]["entities"][&donkey.to_string()];
+            if stored["pack"]["chest"]
+                .as_array()
+                .is_some_and(|rows| rows[0].is_null())
+                && stored["pack"]["has_chest"] == true
+            {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "donkey chest never persisted");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    drop(client);
+    drop(peer);
+    server.wait_idle();
+}
+
+#[test]
 fn chest_minecart_opens_container_keeps_contents_and_drops_on_break() {
     let mut server = NativeServer::start();
     let (mut client, _, _) = server.join("RustTester");
@@ -5169,7 +5383,7 @@ fn protocol5_replay_zombie_attack_reports_status_health_velocity() {
 #[test]
 fn survival_cobweb_fall_resets_fall_damage_like_legacy() {
     // REG-154 / #744: a cobweb (legacy block 30) has no collision, is
-    // not a floor, and — exactly like 1.7.10 BlockWeb — a fall that ends
+    // not a floor, and 窶・exactly like 1.7.10 BlockWeb 窶・a fall that ends
     // inside a web must never accumulate fall damage. The control fall
     // (26 blocks onto bare ground) is lethal in the death/respawn test
     // above; the identical descent that lands INSIDE the web must leave
@@ -5179,7 +5393,7 @@ fn survival_cobweb_fall_resets_fall_damage_like_legacy() {
     assert_eq!(spawn, [0.5, 64.0, 0.5]);
 
     // Stand clear, then C08-place the seeded cobweb on the grass at
-    // (0,63,0) face 1, which fills (0,64,0) — the spawn column.
+    // (0,63,0) face 1, which fills (0,64,0) 窶・the spawn column.
     send_position(&mut client, 4.5, 64.0, 0.5);
     let mut place = 0i32.to_be_bytes().to_vec();
     place.push(63);

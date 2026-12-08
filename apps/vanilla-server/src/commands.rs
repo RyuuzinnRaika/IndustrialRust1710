@@ -898,7 +898,8 @@ pub fn summon_coordinates(
 /// Parse the /summon dataTag with the full SNBT grammar (compounds,
 /// lists, typed suffixes, quoted or bare strings — see `snbt`), then
 /// apply the command's key schema: CustomName (string 1..=64 bytes),
-/// CustomNameVisible and NoAI (0/1 integer). Unknown keys are refused,
+/// CustomNameVisible, NoAI and Tamed (0/1 integer), and Variant (horse type
+/// 0..=2). Unknown keys are refused,
 /// never ignored, so a typo can never silently drop a safety tag like
 /// NoAI. An absent argument yields defaults.
 fn summon_nbt(compound: Option<&str>) -> io::Result<crate::mobs::SummonOptions> {
@@ -927,6 +928,23 @@ fn summon_nbt(compound: Option<&str>) -> io::Result<crate::mobs::SummonOptions> 
             }
             "CustomNameVisible" => options.name_visible = summon_flag(value)?,
             "NoAI" => options.no_ai = summon_flag(value)?,
+            // 1.7.10 EntityHorse tags. Variant is the horse type index only
+            // (0 horse, 1 donkey, 2 mule); style-marking bits stay out of the
+            // curated subset so the wire value remains `type << 8`.
+            "Tamed" => options.tamed = summon_flag(value)?,
+            "Variant" => {
+                let raw = match value {
+                    crate::snbt::Snbt::Byte(v) => i64::from(v),
+                    crate::snbt::Snbt::Short(v) => i64::from(v),
+                    crate::snbt::Snbt::Int(v) => i64::from(v),
+                    crate::snbt::Snbt::Long(v) => v,
+                    _ => return Err(invalid("Variant needs an integer")),
+                };
+                if !(0..=2).contains(&raw) {
+                    return Err(invalid("Variant must be 0, 1 or 2 (horse, donkey, mule)"));
+                }
+                options.variant = raw as u8;
+            }
             _ => return Err(invalid("unsupported /summon dataTag key")),
         }
     }
