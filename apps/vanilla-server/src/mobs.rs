@@ -1013,6 +1013,13 @@ struct Arrow {
     kind: ProjectileKind,
     age: u16,
     damage: u8,
+    /// A Ghast fireball that a player has deflected (1.7.10
+    /// EntityFireball.attackEntityFrom). Vanilla swaps the shootingEntity
+    /// to the attacker, which also voids the shooter collision exclusion;
+    /// this flag is the repo stand-in so the return trip may hit the Ghast
+    /// itself while attribution stays with the original source.
+    #[serde(default)]
+    reflected: bool,
 }
 impl Arrow {
     fn spawn(self) -> Event {
@@ -3350,6 +3357,7 @@ impl Mobs {
             kind: ProjectileKind::Arrow,
             age: 0,
             damage,
+            reflected: false,
         };
         let event = arrow.spawn();
         self.arrows.insert(id, arrow);
@@ -3375,6 +3383,64 @@ impl Mobs {
         let projectile = self.arrows.get_mut(&id)?;
         projectile.kind = kind;
         Some(projectile.spawn())
+    }
+    /// 1.7.10 `EntityFireball.attackEntityFrom`: a melee hit reverses a
+    /// Ghast's fireball along the attacker's look vector. Only the large
+    /// Ghast fireball deflects — Blaze fireballs and Wither skulls
+    /// hard-code a rejection — and the swing must land within the six
+    /// blocks NetHandlerPlayServer allows (eye height included). The
+    /// deflected shot keeps its shooter attribution but gains the
+    /// `reflected` flag, which replaces vanilla's shooter swap: the mob
+    /// collision filter stops honouring the exclusion, so the return trip
+    /// can hit the Ghast. The age reset grants a full flight window;
+    /// vanilla fireballs never age out, the repo model caps projectiles
+    /// at 100 ticks.
+    pub fn reflect_fireball(
+        &mut self,
+        id: i32,
+        yaw: f32,
+        pitch: f32,
+        from: &PlayerPosition,
+    ) -> bool {
+        if !yaw.is_finite() || !pitch.is_finite() {
+            return false;
+        }
+        let Some(arrow) = self.arrows.get(&id) else {
+            return false;
+        };
+        if arrow.kind != ProjectileKind::GhastFireball {
+            return false;
+        }
+        let dx = arrow.position.x - from.x;
+        let dy = arrow.position.y - (from.y + 1.62);
+        let dz = arrow.position.z - from.z;
+        if dx * dx + dy * dy + dz * dz > 36.0 {
+            return false;
+        }
+        let yaw = (yaw as f64).to_radians();
+        let pitch = (pitch as f64).to_radians();
+        let direction = [
+            -yaw.sin() * pitch.cos(),
+            -pitch.sin(),
+            yaw.cos() * pitch.cos(),
+        ];
+        Self::deflect(&mut self.arrows, id, &direction)
+    }
+    /// Flip one Ghast fireball onto the attacker's direction. Vanilla sets
+    /// the fireball motion to the look vector — a unit vector — and the
+    /// repo projectile model stores a plain per-tick velocity, so the unit
+    /// direction transfers directly.
+    fn deflect(arrows: &mut BTreeMap<i32, Arrow>, id: i32, direction: &[f64; 3]) -> bool {
+        let Some(arrow) = arrows.get_mut(&id) else {
+            return false;
+        };
+        if arrow.kind != ProjectileKind::GhastFireball || !direction.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        arrow.velocity = *direction;
+        arrow.age = 0;
+        arrow.reflected = true;
+        true
     }
     /// Spawn attempts use dimension, biome, true 3D player distance, support,
     /// and the world's propagated sky and block light. Runtime safety limits
@@ -4660,6 +4726,18 @@ impl Mobs {
     ) {
         let mut removed = Vec::new();
         let mut arrow_hits = Vec::new();
+        // Player-shot arrows can bat an incoming Ghast fireball back
+        // (the wiki's "deflected ... using a projectile"). The sweep may
+        // not mutate the arrow map while iterating it, so fireball
+        // positions are snapshotted here and each deflection is applied
+        // once the sweep has finished.
+        let fireballs: Vec<(i32, PlayerPosition)> = self
+            .arrows
+            .values()
+            .filter(|a| a.kind == ProjectileKind::GhastFireball)
+            .map(|a| (a.id, a.position))
+            .collect();
+        let mut deflections: Vec<(i32, [f64; 3])> = Vec::new();
         for arrow in self.arrows.values_mut() {
             arrow.age = arrow.age.saturating_add(1);
             let previous = arrow.position;
@@ -4777,14 +4855,58 @@ impl Mobs {
                         break;
                     }
                 }
+                // EntityArrow.onUpdate → fireball.attackEntityFrom: a
+                // player-shot arrow that touches a Ghast fireball dies
+                // with a normal impact and the fireball adopts the
+                // arrow's flight direction as the attacker's look vector.
+                // Dispenser arrows carry no living shooter, so vanilla
+                // rejects those hits.
+                if arrow.kind == ProjectileKind::Arrow && !arrow.hostile && arrow.shooter.is_some()
+                {
+                    if let Some((id, _)) = fireballs.iter().find(|(_, at)| {
+                        (at.x - sample.x).hypot(at.z - sample.z) < 1.05
+                            && (at.y - sample.y).abs() < 1.05
+                    }) {
+                        let length = (arrow.velocity[0] * arrow.velocity[0]
+                            + arrow.velocity[1] * arrow.velocity[1]
+                            + arrow.velocity[2] * arrow.velocity[2])
+                            .sqrt();
+                        if length > 0.0 {
+                            deflections.push((
+                                *id,
+                                [
+                                    arrow.velocity[0] / length,
+                                    arrow.velocity[1] / length,
+                                    arrow.velocity[2] / length,
+                                ],
+                            ));
+                        }
+                        impacted = true;
+                        break;
+                    }
+                }
                 // Skeleton arrows can hit a different mob. Preserve
                 // existing special-projectile splash handling separately,
-                // and never collide with the firing entity.
+                // and never collide with the firing entity. A reflected
+                // Ghast fireball replaces vanilla's shooter swap with the
+                // `reflected` flag: it strikes mobs — including the Ghast
+                // that fired it — and explodes on impact.
                 if let Some(mob) = self.entities.values().find(|mob| {
-                    arrow.kind == ProjectileKind::Arrow
-                        && mob.id != arrow.shooter.unwrap_or(-1)
+                    (arrow.kind == ProjectileKind::Arrow
+                        || (arrow.reflected && arrow.kind == ProjectileKind::GhastFireball))
+                        && (arrow.reflected || mob.id != arrow.shooter.unwrap_or(-1))
                         && projectile_hits_mob(mob, sample)
                 }) {
+                    if arrow.kind == ProjectileKind::GhastFireball {
+                        self.explosions.push(Explosion {
+                            position: sample,
+                            radius: 1.0,
+                            origin: DamageOrigin::Explosion {
+                                kind: "Ghast Fireball",
+                                source_id: arrow.shooter,
+                            },
+                        });
+                    }
                     arrow_hits.push((
                         mob.id,
                         arrow.damage,
@@ -4801,6 +4923,11 @@ impl Mobs {
             }
             arrow.position = next;
             events.push(multiplayer::teleport(arrow.id, &next, 0.0, 0.0));
+        }
+        for (id, direction) in deflections {
+            // A fireball that already impacted this tick is gone, and the
+            // get_mut simply misses.
+            Self::deflect(&mut self.arrows, id, &direction);
         }
         let mut earned_xp = Vec::new();
         for (id, damage, player_shot, from) in arrow_hits {
@@ -13117,5 +13244,221 @@ mod protocol5_facing_regression_tests {
             crossed,
             "spider never crossed the wall (last: {previous:?})"
         );
+    }
+
+    fn ghast_fireball_store() -> (World, Mobs, i32, i32) {
+        let world = World::new();
+        let mut mobs = Mobs::default();
+        let ghast_at = PlayerPosition {
+            x: 10.0,
+            y: 65.8,
+            z: 0.5,
+        };
+        mobs.insert(Kind::Ghast, ghast_at, false);
+        let ghast = mobs.next_id - 1;
+        mobs.fire_special(ghast, ghast_at, 90.0, 0.0, ProjectileKind::GhastFireball)
+            .expect("Ghast fireball spawn");
+        let fireball = mobs.next_id - 1;
+        // Incoming shot travels along -x at the repo Ghast speed.
+        mobs.arrows.get_mut(&fireball).unwrap().velocity = [-0.7, 0.0, 0.0];
+        (world, mobs, ghast, fireball)
+    }
+
+    /// 1.7.10 EntityFireball.attackEntityFrom: a melee swing within the
+    /// six-block server reach reverses the fireball along the attacker's
+    /// look vector, resets its flight window and keeps the Ghast as the
+    /// damage attribution. Out of reach or non-finite aim never lands.
+    #[test]
+    fn a_melee_swing_reflects_a_ghast_fireball_along_the_attacker_look() {
+        let (_world, mut mobs, ghast, fireball) = ghast_fireball_store();
+        let player = PlayerPosition {
+            x: 2.0,
+            y: 64.0,
+            z: 0.5,
+        };
+        assert!(
+            !mobs.reflect_fireball(fireball, -90.0, 0.0, &player),
+            "a fireball eight blocks away is out of melee reach"
+        );
+        mobs.arrows.get_mut(&fireball).unwrap().position.x = 4.0;
+        // yaw -90, pitch 0 is the +x look: straight back at the Ghast.
+        assert!(mobs.reflect_fireball(fireball, -90.0, 0.0, &player));
+        let shot = mobs.arrows.get(&fireball).unwrap();
+        assert!(shot.reflected);
+        let unit = shot.velocity;
+        assert!(
+            (unit[0] - 1.0).abs() < 1e-9 && unit[1].abs() < 1e-9 && unit[2].abs() < 1e-9,
+            "deflected shot must fly the exact look vector: {unit:?}"
+        );
+        assert_eq!(shot.age, 0, "the return trip gets a fresh window");
+        assert_eq!(shot.shooter, Some(ghast), "attribution stays");
+        mobs.arrows.get_mut(&fireball).unwrap().reflected = false;
+        mobs.arrows.get_mut(&fireball).unwrap().velocity = [-0.7, 0.0, 0.0];
+        assert!(mobs.reflect_fireball(fireball, -90.0, -30.0, &player));
+        assert!(
+            mobs.arrows.get(&fireball).unwrap().velocity[1] > 0.4,
+            "looking up must lift the deflected shot"
+        );
+    }
+
+    /// Only the large Ghast fireball deflects: Blaze fireballs and plain
+    /// arrows hard-code the vanilla rejection, unknown ids and non-finite
+    /// aim are inert.
+    #[test]
+    fn blaze_fireballs_plain_arrows_and_stale_ids_never_deflect() {
+        let (_world, mut mobs, ghast, fireball) = ghast_fireball_store();
+        let player = PlayerPosition {
+            x: 8.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        mobs.arrows.get_mut(&fireball).unwrap().position.x = 9.0;
+        mobs.fire_special(
+            ghast,
+            PlayerPosition {
+                x: 9.0,
+                y: 65.8,
+                z: 2.5,
+            },
+            90.0,
+            0.0,
+            ProjectileKind::BlazeFireball,
+        )
+        .expect("Blaze fireball spawn");
+        let blaze = mobs.next_id - 1;
+        assert!(!mobs.reflect_fireball(blaze, -90.0, 0.0, &player));
+        mobs.fire_arrow(
+            None,
+            PlayerPosition {
+                x: 9.0,
+                y: 65.8,
+                z: 4.5,
+            },
+            90.0,
+            0.0,
+            1.5,
+            3,
+        )
+        .expect("plain arrow spawn");
+        let arrow = mobs.next_id - 1;
+        assert!(!mobs.reflect_fireball(arrow, -90.0, 0.0, &player));
+        assert!(!mobs.reflect_fireball(999_999, -90.0, 0.0, &player));
+        assert!(!mobs.reflect_fireball(fireball, f32::NAN, 0.0, &player));
+        assert!(!mobs.arrows.get(&fireball).unwrap().reflected);
+    }
+
+    /// An incoming fireball passes straight through its own Ghast, but a
+    /// deflected one ignores the shooter exclusion, damages the Ghast and
+    /// queues the impact explosion the session later applies to everyone
+    /// nearby.
+    #[test]
+    fn a_reflected_fireball_strikes_the_ghast_that_fired_it() {
+        let (world, mut mobs, ghast, fireball) = ghast_fireball_store();
+        let player = PlayerPosition {
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        mobs.arrows.get_mut(&fireball).unwrap().position = PlayerPosition {
+            x: 3.0,
+            y: 67.1,
+            z: 0.5,
+        };
+        // Control: the same shot flying +x while still owned by the Ghast
+        // sails through the exclusion.
+        mobs.arrows.get_mut(&fireball).unwrap().velocity = [0.7, 0.0, 0.0];
+        for tick in 1..=4 {
+            let mut events = Vec::new();
+            mobs.tick_arrows(&world, &[player], tick, &mut events);
+        }
+        assert_eq!(mobs.entities.get(&ghast).unwrap().health, 10);
+        mobs.arrows.get_mut(&fireball).unwrap().velocity = [-0.7, 0.0, 0.0];
+        mobs.arrows.get_mut(&fireball).unwrap().position.x = 2.5;
+        assert!(mobs.reflect_fireball(fireball, -90.0, 0.0, &player));
+        for tick in 5..=12 {
+            let mut events = Vec::new();
+            mobs.tick_arrows(&world, &[player], tick, &mut events);
+        }
+        let explosions = mobs.take_explosions();
+        assert_eq!(explosions.len(), 1, "the mob hit must explode once");
+        assert!(matches!(
+            explosions[0].origin,
+            DamageOrigin::Explosion {
+                kind: "Ghast Fireball",
+                source_id: Some(id)
+            } if id == ghast
+        ));
+        assert!(
+            mobs.entities
+                .get(&ghast)
+                .is_none_or(|ghast| ghast.health < 10),
+            "the deflected shot must damage its own Ghast"
+        );
+        assert!(mobs.arrows.is_empty(), "the fireball is consumed");
+    }
+
+    /// EntityArrow.onUpdate routes an arrow hit into the fireball's
+    /// attackEntityFrom: the arrow dies with a normal impact and the
+    /// fireball adopts the arrow's flight direction. Dispenser arrows
+    /// carry no living shooter, so vanilla rejects those.
+    #[test]
+    fn a_player_shot_arrow_bats_a_fireball_and_dies_itself() {
+        let (world, mut mobs, _ghast, fireball) = ghast_fireball_store();
+        // A high lane (y 67) clears the flat floor as arrows fall, and
+        // z = 8.0 keeps both shots far outside the Ghast's own hitbox.
+        mobs.arrows.get_mut(&fireball).unwrap().position = PlayerPosition {
+            x: 6.0,
+            y: 67.1,
+            z: 8.0,
+        };
+        // Dispenser arrow (no shooter): passes, no deflection.
+        mobs.fire_arrow(
+            None,
+            PlayerPosition {
+                x: 0.5,
+                y: 65.8,
+                z: 8.0,
+            },
+            -90.0,
+            0.0,
+            2.0,
+            3,
+        )
+        .expect("dispenser arrow");
+        let dispenser = mobs.next_id - 1;
+        for tick in 1..=8 {
+            let mut events = Vec::new();
+            mobs.tick_arrows(&world, &[], tick, &mut events);
+        }
+        assert!(!mobs.arrows.get(&fireball).unwrap().reflected);
+        assert!(mobs.arrows.contains_key(&dispenser));
+        // Player-shot arrow (shooter set, no mob shooter_kind).
+        mobs.arrows.get_mut(&fireball).unwrap().position.x = 6.0;
+        mobs.arrows.get_mut(&fireball).unwrap().velocity = [-0.7, 0.0, 0.0];
+        mobs.fire_arrow(
+            Some(9_000),
+            PlayerPosition {
+                x: 0.5,
+                y: 65.8,
+                z: 8.0,
+            },
+            -90.0,
+            0.0,
+            2.0,
+            3,
+        )
+        .expect("player arrow");
+        let shot = mobs.next_id - 1;
+        for tick in 9..=16 {
+            let mut events = Vec::new();
+            mobs.tick_arrows(&world, &[], tick, &mut events);
+        }
+        assert!(
+            !mobs.arrows.contains_key(&shot),
+            "the batting arrow is consumed by the impact"
+        );
+        let deflected = mobs.arrows.get(&fireball).expect("fireball lives on");
+        assert!(deflected.reflected);
+        assert!(deflected.velocity[0] > 0.9, "flown back along +x");
     }
 }

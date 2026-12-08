@@ -4285,6 +4285,17 @@ fn play(
                         }
                         continue;
                     }
+                    // 1.7.10 EntityFireball.attackEntityFrom: swinging at
+                    // an incoming Ghast fireball bats it back along the
+                    // attacker's look vector. The deflected shot ignores
+                    // the shooter exclusion, so the Ghast is fair game.
+                    let deflected = {
+                        let mut creatures = mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
+                        creatures.reflect_fireball(target_id, yaw, pitch, player)
+                    };
+                    if deflected {
+                        continue;
+                    }
                     let mut creatures = mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
                     let result =
                         creatures.player_attack(target_id, *player, inventory.held(), now_tick);

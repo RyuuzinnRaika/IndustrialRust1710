@@ -4495,6 +4495,92 @@ fn native_1710_horse_inventory_opens_equips_shares_and_never_dupes() {
     server.wait_idle();
 }
 
+/// 1.7.10 EntityFireball.attackEntityFrom over the live wire: a melee
+/// swing at an incoming Ghast fireball bats it back along the attacker's
+/// look vector, and the deflected shot keeps flying as the same entity.
+#[test]
+fn native_1710_ghast_fireball_reflect_flies_back_to_its_ghast() {
+    let mut server = NativeServer::start_with_mode(true);
+    let (mut client, _, _) = server.join("RustTester");
+    let console = |server: &mut NativeServer, command: &str| {
+        let stdin = server.process.stdin.as_mut().unwrap();
+        stdin.write_all(command.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    // PositionAndLook (id 6): feet (0, 64, 0), stance 64.62, yaw -90
+    // pitch 0 — the exact +x look toward the Ghast the reflection must
+    // adopt.
+    let mut look = Vec::new();
+    for value in [0.0f64, 64.0, 64.62, 0.0] {
+        look.extend_from_slice(&value.to_be_bytes());
+    }
+    look.extend_from_slice(&(-90.0f32).to_be_bytes());
+    look.extend_from_slice(&0.0f32.to_be_bytes());
+    look.push(1);
+    client.write_all(&frame(6, &look)).unwrap();
+    console(&mut server, "/summon Ghast 8.5 68 0.5\n");
+    until_packet(&mut client, 0x0f, |p| {
+        let mut raw = p;
+        match read_varint(&mut raw) {
+            Ok(_) => raw.first() == Some(&56),
+            Err(_) => false,
+        }
+    });
+    // Spawn Object 0x0e [varint id][type 63][...]: the fireball launch.
+    let spawn = until_packet(&mut client, 0x0e, |p| {
+        let mut raw = p;
+        match read_varint(&mut raw) {
+            Ok(_) => raw.first() == Some(&63),
+            Err(_) => false,
+        }
+    });
+    let mut raw = spawn.as_slice();
+    let fireball = read_varint(&mut raw).unwrap() as i32;
+    // Entity Teleport 0x18 carries a big-endian i32 id and 1/32 fixed
+    // coordinates. Watch the shot approach, bat it mid-flight, then
+    // require the very next steps to move away along +x.
+    let mut previous: Option<f64> = None;
+    let mut reflected = false;
+    let mut reversal = false;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while !reversal {
+        assert!(Instant::now() < deadline, "fireball never reversed");
+        let packet = read_frame(&mut client).expect("stream alive");
+        let mut body = packet.as_slice();
+        let id = read_varint(&mut body).expect("packet id");
+        if id == 0 && body.len() == 4 {
+            client.write_all(&frame(0, body)).unwrap();
+            continue;
+        }
+        if id != 0x18 || body.len() < 16 {
+            continue;
+        }
+        if i32::from_be_bytes([body[0], body[1], body[2], body[3]]) != fireball {
+            continue;
+        }
+        let x = i32::from_be_bytes([body[4], body[5], body[6], body[7]]) as f64 / 32.0;
+        let y = i32::from_be_bytes([body[8], body[9], body[10], body[11]]) as f64 / 32.0;
+        let z = i32::from_be_bytes([body[12], body[13], body[14], body[15]]) as f64 / 32.0;
+        if let Some(last) = previous {
+            if x - last > 0.15 {
+                reversal = true;
+            }
+        }
+        previous = Some(x);
+        if !reflected && x.hypot(y - 65.62).hypot(z) < 5.5 {
+            // NetHandlerPlayServer reach (6 blocks from the eyes): bat
+            // the shot back exactly along the yaw -90 pitch 0 look.
+            let mut attack = fireball.to_be_bytes().to_vec();
+            attack.push(1); // Attack
+            client.write_all(&frame(2, &attack)).unwrap();
+            reflected = true;
+        }
+    }
+    assert!(reflected, "the swing must have been sent");
+    drop(client);
+    server.wait_idle();
+}
+
 #[test]
 fn chest_minecart_opens_container_keeps_contents_and_drops_on_break() {
     let mut server = NativeServer::start();
