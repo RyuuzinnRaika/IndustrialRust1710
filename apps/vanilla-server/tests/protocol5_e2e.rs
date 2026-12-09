@@ -2041,6 +2041,125 @@ fn native_ender_chest_is_personal_and_survives_reopening_over_tcp() {
 }
 
 #[test]
+fn next096_two_fresh_ender_windows_keep_private_storage_after_restart() {
+    let names = ["RustTester", "TwinAlpha"];
+    let seeded = [(names[0], vec![(36, 4, 5)]), (names[1], vec![(36, 5, 3)])];
+    let save_name = |name: &str| format!("players/{}.survival.inventory.json", name.to_lowercase());
+    let mut server = NativeServer::start_with_fixture(true, &seeded, false, |directory| {
+        let mut world = b"IRW1".to_vec();
+        world.extend_from_slice(&1u32.to_be_bytes());
+        world.extend_from_slice(&2i32.to_be_bytes());
+        world.push(64);
+        world.extend_from_slice(&0i32.to_be_bytes());
+        world.extend_from_slice(&((130u16 << 4) | 2).to_be_bytes());
+        fs::write(directory.join("flat.irw"), world).unwrap();
+        // Saved inventory before first enrollment has no Ender Chest field.
+        for name in names {
+            let path = directory.join(save_name(name));
+            let bytes = fs::read(&path).unwrap();
+            let mut inventory: Value = serde_json::from_slice(&bytes).unwrap();
+            inventory
+                .as_object_mut()
+                .unwrap()
+                .remove("ender_chest")
+                .unwrap();
+            fs::write(path, serde_json::to_vec(&inventory).unwrap()).unwrap();
+        }
+    });
+    let window_items = |client: &mut TcpStream, window| {
+        until_packet(client, 0x30, |p| p.starts_with(&[window, 0, 63]))
+    };
+    let open = |client: &mut TcpStream, window| {
+        client
+            .write_all(&frame(
+                8,
+                &[0, 0, 0, 2, 64, 0, 0, 0, 0, 1, 255, 255, 8, 8, 8],
+            ))
+            .unwrap();
+        let opened = until_packet(client, 0x2d, |p| p.first() == Some(&window));
+        assert_open_window_protocol5(&opened, window, 0, "Ender Chest", 27);
+        window_items(client, window)
+    };
+    let close = |client: &mut TcpStream, window| {
+        client.write_all(&frame(0x0d, &[window])).unwrap();
+        until_packet(client, 0x30, |p| p.starts_with(&[0, 0, 45]));
+    };
+    let insert = |client: &mut TcpStream, id, count| {
+        // Shift-click one real hotbar stack into this player's open chest.
+        let payload = [1, 0, 54, 0, 0, 1, 1, 0, id, count, 0, 0, 0];
+        client.write_all(&frame(0x0e, &payload)).unwrap();
+        let ack = until_packet(client, 0x32, |p| p.starts_with(&[1, 0, 1]));
+        assert_eq!(ack, [1, 0, 1, 1]);
+    };
+    let assert_stock = |items: &[u8], id, count| {
+        assert_eq!(&items[3..9], &[0, id, count, 0, 0, 0]);
+        assert_eq!(
+            &items[9..],
+            &[255; 62 * 2],
+            "all remaining slots, including moved hotbar, are empty"
+        );
+    };
+    let (mut alice, _, _) = server.join(names[0]);
+    let (mut bob, _, _) = server.join(names[1]);
+    for (client, id, count) in [(&mut alice, 4, 5), (&mut bob, 5, 3)] {
+        let first = open(client, 1);
+        assert_eq!(&first[3..111], &[255; 54 * 2]);
+        assert_eq!(&first[111..117], &[0, id, count, 0, 0, 0]);
+    }
+    for (client, id, count) in [(&mut alice, 4, 5), (&mut bob, 5, 3)] {
+        insert(client, id, count);
+        assert_stock(&window_items(client, 1), id, count);
+    }
+    for (client, id, count) in [(&mut alice, 4, 5), (&mut bob, 5, 3)] {
+        close(client, 1);
+        assert_stock(&open(client, 2), id, count);
+    }
+
+    drop(alice);
+    drop(bob);
+    server.wait_idle();
+    server
+        .process
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"/stop\n")
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Some(status) = server.process.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "clean stop did not finish");
+        thread::sleep(Duration::from_millis(25));
+    }
+    for (name, id, count) in [(names[0], 4, 5), (names[1], 5, 3)] {
+        let raw = fs::read(server.directory.join(save_name(name))).unwrap();
+        let value: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(
+            value["ender_chest"][0],
+            json!({"id": id, "count": count, "damage": 0})
+        );
+        assert!(value["ender_chest"].as_array().unwrap()[1..]
+            .iter()
+            .all(Value::is_null));
+        assert!(value["slots"][36].is_null());
+    }
+
+    let (child, port) = restart_in(&server.directory, true);
+    server.process = child;
+    server.port = port;
+    let (mut alice, _, _) = server.join(names[0]);
+    let (mut bob, _, _) = server.join(names[1]);
+    assert_stock(&open(&mut alice, 1), 4, 5);
+    assert_stock(&open(&mut bob, 1), 5, 3);
+    drop(alice);
+    drop(bob);
+    server.wait_idle();
+}
+
+#[test]
 fn add056_furnace_comparator_tracks_reserve_fuel_during_one_burn() {
     let item = |id: i16, count: u8| json!({"id": id, "count": count, "damage": 0});
     let fixed = json!([item(15, 12), null, item(265, 1)]);
@@ -2544,11 +2663,14 @@ fn survival_unsupported_drop_falls_under_gravity_and_is_collected() {
 
 /// Restart a fresh native server over the same isolated test directory.
 /// REG-188 uses this to prove a saved session reloads byte-identical.
-fn restart_in(directory: &Path) -> (Child, u16) {
+fn restart_in(directory: &Path, survival: bool) -> (Child, u16) {
     let reservation = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let port = reservation.local_addr().unwrap().port();
     drop(reservation);
     let mut command = Command::new(env!("CARGO_BIN_EXE_vanilla-server"));
+    if survival {
+        command.arg("--survival");
+    }
     let child = command
         .args(["--bind", &format!("127.0.0.1:{port}")])
         .arg("--whitelist")
@@ -2653,7 +2775,7 @@ fn negative_position_survives_logout_restart_and_rejoin() {
 
     // A genuine restart of the same isolated world restores the exact
     // negative position and the untouched eight items.
-    let (child, port) = restart_in(&server.directory);
+    let (child, port) = restart_in(&server.directory, false);
     server.process = child;
     server.port = port;
     let (rejoined, _, restored) = server.join("Positioner");
