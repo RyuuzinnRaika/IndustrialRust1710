@@ -117,6 +117,10 @@ pub fn effect(potion: Stack) -> Option<(u8, u8, u16)> {
 pub struct Brewer {
     pub slots: [Option<Stack>; 4],
     pub brew_time: u16,
+    // Tracks the item that armed the current in-process cycle. The native
+    // snapshot format is unchanged; load seeds this from the saved slots.
+    #[serde(skip)]
+    pub(crate) active_reagent: Option<i16>,
 }
 impl Brewer {
     pub fn valid(&self) -> bool {
@@ -138,15 +142,19 @@ impl Brewer {
         if !self.product_possible() {
             let changed = self.brew_time != 0;
             self.brew_time = 0;
+            self.active_reagent = None;
             return changed;
         }
+        let ingredient = self.slots[3].expect("available ingredient");
         if self.brew_time == 0 {
             self.brew_time = BREW_TICKS;
+            self.active_reagent = Some(ingredient.id);
             return true;
         }
         self.brew_time -= 1;
         if self.brew_time == 0 {
-            let ingredient = self.slots[3].expect("available ingredient");
+            // 1.7.10 completes before comparing the previous reagent type.
+            self.active_reagent = None;
             for slot in &mut self.slots[..3] {
                 if let Some(value) = *slot {
                     if let Some(next) = result(value, ingredient) {
@@ -157,6 +165,9 @@ impl Brewer {
             let mut remaining = ingredient;
             remaining.count -= 1;
             self.slots[3] = (remaining.count != 0).then_some(remaining);
+        } else if self.active_reagent != Some(ingredient.id) {
+            self.brew_time = 0;
+            self.active_reagent = None;
         }
         true
     }
@@ -238,8 +249,15 @@ impl Brewers {
             return Err(invalid("brewer file metadata"));
         }
         let bytes = fs::read(path)?;
-        let value: Self = serde_json::from_slice(&bytes).map_err(|_| invalid("brewer JSON"))?;
+        let mut value: Self = serde_json::from_slice(&bytes).map_err(|_| invalid("brewer JSON"))?;
         value.validate()?;
+        // Preserve native checkpoint resume behavior. Old snapshots have no
+        // lineage for a reagent changed earlier than their last saved tick.
+        for stand in value.entries.values_mut() {
+            if stand.brew_time != 0 {
+                stand.active_reagent = stand.slots[3].map(|item| item.id);
+            }
+        }
         Ok(value)
     }
     pub fn get(&self, pos: Position) -> Brewer {
@@ -308,7 +326,7 @@ mod tests {
         assert_eq!(result(water, wart).unwrap().damage, 16);
         let mut stand = Brewer {
             slots: [Some(water), None, None, Some(wart)],
-            brew_time: 0,
+            ..Brewer::default()
         };
         for _ in 0..=400 {
             stand.tick();
@@ -317,6 +335,146 @@ mod tests {
         assert_eq!(stand.slots[3].unwrap().count, 1);
         assert_eq!(stand.brew_time, 0);
     }
+    fn at_brew_boundary(left: u16) -> Brewer {
+        let water = Stack {
+            id: 373,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        };
+        let wart = Stack {
+            id: 372,
+            count: 2,
+            ..water
+        };
+        let mut stand = Brewer {
+            slots: [Some(water), None, None, Some(wart)],
+            ..Brewer::default()
+        };
+        for _ in 0..=BREW_TICKS - left {
+            stand.tick();
+        }
+        assert_eq!(stand.brew_time, left);
+        stand
+    }
+
+    fn brew_state(stand: Brewer) -> (u16, i16, u8) {
+        (
+            stand.brew_time,
+            stand.slots[0].unwrap().damage,
+            stand.slots[3].map_or(0, |s| s.count),
+        )
+    }
+
+    #[test]
+    fn add038_controls_match_stock_near_completion() {
+        for left in [1, 2] {
+            let mut unchanged = at_brew_boundary(left);
+            let mut removed = unchanged;
+            let mut same_item = unchanged;
+            let mut replaced = unchanged;
+            removed.slots[3] = None;
+            same_item.slots[3].as_mut().unwrap().count += 1;
+            replaced.slots[3].as_mut().unwrap().id = 376;
+            for stand in [&mut unchanged, &mut removed, &mut same_item, &mut replaced] {
+                stand.tick();
+            }
+            assert_eq!(brew_state(removed), (0, 0, 0));
+            if left == 1 {
+                // The official completion tick uses the item currently in
+                // the slot before checking an in-progress reagent identity.
+                assert_eq!(brew_state(unchanged), (0, 16, 1));
+                assert_eq!(brew_state(same_item), (0, 16, 2));
+                assert_eq!(brew_state(replaced), (0, 8200, 1));
+            } else {
+                assert_eq!(brew_state(unchanged), (1, 0, 2));
+                assert_eq!(brew_state(same_item), (1, 0, 3));
+            }
+        }
+    }
+
+    #[test]
+    fn add038_different_reagent_with_two_ticks_left_cancels_and_rearms() {
+        let mut stand = at_brew_boundary(2);
+        stand.slots[3].as_mut().unwrap().id = 376;
+        stand.tick();
+        assert_eq!(brew_state(stand), (0, 0, 2));
+        stand.tick();
+        assert_eq!(brew_state(stand), (400, 0, 2));
+        for _ in 0..399 {
+            stand.tick();
+        }
+        assert_eq!(brew_state(stand), (1, 0, 2));
+        stand.tick();
+        assert_eq!(brew_state(stand), (0, 8200, 1));
+    }
+
+    #[test]
+    fn add038_normal_number_key_update_and_saved_countdown() {
+        use crate::inventory::Inventory;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!(
+            "ir1710-brew-add038-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir(&temp).unwrap();
+        let path = temp.join("world.brewers.json");
+        let pos = (0, 64, 0);
+        let initial = at_brew_boundary(2);
+        let replacement = Stack {
+            id: 376,
+            ..initial.slots[3].unwrap()
+        };
+        let mut storage = Brewers::default();
+        let staged = storage.staged_update(pos, initial).unwrap();
+        storage.commit_staged(&path, staged).unwrap();
+        let original_json = fs::read_to_string(&path).unwrap();
+        assert!(!original_json.contains("active_reagent"));
+
+        // Reload a native snapshot with the original reagent still in place.
+        let mut resumed = Brewers::load(&path).unwrap();
+        resumed.advance(&path, 1).unwrap();
+        assert_eq!(brew_state(resumed.get(pos)), (1, 0, 2));
+        resumed.advance(&path, 1).unwrap();
+        assert_eq!(brew_state(resumed.get(pos)), (0, 16, 1));
+
+        fn swap(store: &mut Brewers, at: Position, path: &Path, inventory: &mut Inventory) {
+            let mut stand = store.get(at);
+            assert!(inventory
+                .chest_click_window(1, &mut stand.slots, 3, 0, 2)
+                .is_some());
+            let staged = store.staged_update(at, stand).unwrap();
+            store.commit_staged(path, staged).unwrap();
+        }
+
+        for restore_original in [false, true] {
+            let original = storage.staged_update(pos, initial).unwrap();
+            storage.commit_staged(&path, original).unwrap();
+            let mut player = Inventory::default();
+            assert!(player.creative_set(36, Some(replacement)).unwrap());
+            swap(&mut storage, pos, &path, &mut player);
+            assert_eq!(storage.get(pos).slots[3], Some(replacement));
+            if restore_original {
+                swap(&mut storage, pos, &path, &mut player);
+                assert_eq!(storage.get(pos).slots[3], initial.slots[3]);
+            }
+            // With two steps in one worker batch, a different reagent
+            // cancels and re-arms, but restoring the same item completes.
+            storage.advance(&path, 2).unwrap();
+            let expected = if restore_original {
+                (0, 16, 1)
+            } else {
+                (400, 0, 2)
+            };
+            assert_eq!(brew_state(storage.get(pos)), expected);
+        }
+        fs::remove_dir_all(temp).unwrap();
+    }
+
     #[test]
     fn empty_glass_bottle_is_valid_in_brewing_slots_but_cannot_brew() {
         let glass = Stack {
@@ -335,7 +493,7 @@ mod tests {
         let wart = Stack { id: 372, ..glass };
         let mut stand = Brewer {
             slots: [Some(glass), None, None, Some(wart)],
-            brew_time: 0,
+            ..Brewer::default()
         };
         assert!(stand.valid());
         assert!(!stand.tick());
