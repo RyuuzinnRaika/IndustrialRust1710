@@ -5269,3 +5269,149 @@ mod tests {
         assert_eq!(xp.total, spent);
     }
 }
+
+#[cfg(test)]
+mod issue1082_potion_nbt_probe {
+    use super::*;
+    fn potion(amplifier: i8, damage: i16) -> Stack {
+        use fastnbt::Value;
+        use std::collections::HashMap;
+        let effect = Value::Compound(HashMap::from([
+            ("Id".into(), Value::Byte(1)),
+            ("Amplifier".into(), Value::Byte(amplifier)),
+            ("Duration".into(), Value::Int(200)),
+        ]));
+        let nbt = Value::Compound(HashMap::from([(
+            "CustomPotionEffects".into(),
+            Value::List(vec![effect]),
+        )]));
+        Stack {
+            id: 373,
+            count: 1,
+            damage,
+            nbt: Some(crate::item_nbt::from_value(&nbt).unwrap()),
+        }
+    }
+
+    #[test]
+    fn tagged_potions_remain_single_and_survive_inventory_chest_and_roundtrip() {
+        let first = potion(0, 8194);
+        let altered_tag = potion(1, 8194);
+        let altered_damage = Stack {
+            damage: 8193,
+            ..first
+        };
+        assert!(first.is_valid() && altered_tag.is_valid() && altered_damage.is_valid());
+        assert_eq!(first.max_count(), 1);
+        assert!(!(Stack { count: 2, ..first }).is_valid());
+        assert_ne!(
+            crate::item_nbt::wire(first.nbt.unwrap()),
+            crate::item_nbt::wire(altered_tag.nbt.unwrap())
+        );
+        assert_eq!(
+            crate::item_nbt::wire(first.nbt.unwrap()),
+            crate::item_nbt::wire(altered_damage.nbt.unwrap())
+        );
+        let mut inv = Inventory::default();
+        for (slot, item) in [
+            (36, first),
+            (37, altered_tag),
+            (38, altered_damage),
+            (39, first),
+        ] {
+            assert!(inv.creative_set(slot, Some(item)).unwrap());
+        }
+        assert!(inv.click_window(0, 36, 0, 0));
+        assert!(inv.click_window(0, 37, 0, 0));
+        assert_eq!(inv.slots[36], None);
+        assert_eq!(inv.slots[37], Some(first));
+        assert_eq!(inv.cursor, Some(altered_tag));
+        assert_eq!(inv.slots[38], Some(altered_damage));
+        assert_eq!(inv.slots[39], Some(first));
+        let mut chest = [None; 27];
+        chest[0] = Some(first);
+        // Unlike items in separate storage files are not swapped here.
+        assert!(inv.chest_click(&mut chest, 0, 0, 0).is_none());
+        assert_eq!(chest[0], Some(first));
+        assert_eq!(inv.cursor, Some(altered_tag));
+        assert!(inv.chest_click(&mut chest, 1, 0, 0).is_some());
+        assert_eq!(chest[1], Some(altered_tag));
+        assert_eq!(inv.cursor, None);
+        assert!(inv.click_window(0, 39, 0, 0));
+        assert_eq!(inv.cursor, Some(first));
+        assert_eq!(inv.slots[39], None);
+        assert_eq!(inv.receive_stack(altered_damage), Some(vec![36]));
+        let encoded = inv.encoded().unwrap();
+        let restored: Inventory = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored, inv);
+        for (slot, expected) in [(36, altered_damage), (37, first), (38, altered_damage)] {
+            let actual = restored.slots[slot].unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(
+                crate::item_nbt::wire(actual.nbt.unwrap()),
+                crate::item_nbt::wire(expected.nbt.unwrap())
+            );
+        }
+        assert_eq!(restored.cursor, Some(first));
+        assert_eq!(
+            crate::item_nbt::wire(chest[1].unwrap().nbt.unwrap()),
+            crate::item_nbt::wire(altered_tag.nbt.unwrap())
+        );
+    }
+
+    #[test]
+    fn tagged_potions_survive_fresh_inventory_file_save_and_load() {
+        let first = potion(0, 8194);
+        let altered_tag = potion(1, 8194);
+        let altered_damage = Stack {
+            damage: 8193,
+            ..first
+        };
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let scratch = parent.join(format!("ir1710-i1082-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&scratch).unwrap();
+        let resolved = scratch.canonicalize().unwrap();
+        assert_eq!(resolved.parent(), Some(parent.as_path()));
+        let path = scratch.join("inventory.json");
+        let mut inventory = Inventory::default();
+        for (slot, item) in [(36, first), (37, altered_tag), (38, altered_damage)] {
+            assert!(inventory.creative_set(slot, Some(item)).unwrap());
+        }
+        assert!(inventory.click_window(0, 37, 0, 0));
+        assert_eq!(inventory.cursor, Some(altered_tag));
+        assert!(!path.exists());
+        inventory.save(&path).unwrap();
+        drop(inventory);
+        let restored = Inventory::load(&path).unwrap();
+        assert_eq!(restored.slots[36], Some(first));
+        assert_eq!(restored.slots[37], None);
+        assert_eq!(restored.slots[38], Some(altered_damage));
+        assert_eq!(restored.cursor, Some(altered_tag));
+        for item in [
+            restored.slots[36].unwrap(),
+            restored.slots[38].unwrap(),
+            restored.cursor.unwrap(),
+        ] {
+            assert_eq!(item.count, 1);
+        }
+        assert_eq!(
+            crate::item_nbt::wire(restored.slots[36].unwrap().nbt.unwrap()),
+            crate::item_nbt::wire(first.nbt.unwrap())
+        );
+        assert_eq!(
+            crate::item_nbt::wire(restored.cursor.unwrap().nbt.unwrap()),
+            crate::item_nbt::wire(altered_tag.nbt.unwrap())
+        );
+        assert_eq!(scratch.canonicalize().unwrap(), resolved);
+        assert_eq!(
+            path.canonicalize().unwrap().parent(),
+            Some(resolved.as_path())
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(scratch).unwrap();
+    }
+}
