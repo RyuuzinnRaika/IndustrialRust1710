@@ -54,6 +54,7 @@ mod migration_staging;
 mod minecarts;
 mod mobs;
 mod multiplayer;
+mod multiworld_preflight;
 mod native_tile_export;
 mod navigation;
 mod online_auth;
@@ -11249,7 +11250,17 @@ fn main() -> io::Result<()> {
     } else {
         PathBuf::from(".")
     };
-    let administration = Arc::new(Administration::new(administration_root)?);
+    // Multiworld must not create admin files through an unsafe ancestor or
+    // before a pending-journal guard refuses startup. Keep single-world
+    // initialization in its existing position.
+    if let Some(root) = dimension_root.as_deref() {
+        multiworld_preflight::validate_directories(root)?;
+    }
+    let administration = if dimension_root.is_none() {
+        Some(Arc::new(Administration::new(administration_root.clone())?))
+    } else {
+        None
+    };
     println!(
         "Whitelist: {} permitted name(s) (NOT cryptographic identity authentication)",
         list.len()
@@ -11272,6 +11283,13 @@ fn main() -> io::Result<()> {
         .map_err(|_| bad("session lock mutex poisoned"))?
         .verify()?;
 
+    if let Some(root) = dimension_root.as_deref() {
+        multiworld_preflight::check(root, &world_path)?;
+    }
+    let administration = match administration {
+        Some(administration) => administration,
+        None => Arc::new(Administration::new(administration_root)?),
+    };
     // Replay interrupted multi-file credits before loading any container or
     // accepting connections. Corrupt/unrecoverable logs prevent startup.
     journal::recover(&world_path.with_extension("pending-txn.json"))?;
