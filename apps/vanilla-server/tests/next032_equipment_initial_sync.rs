@@ -303,7 +303,12 @@ fn teleport(client: &mut BufferedClient, server: &mut Server, target: [f64; 3]) 
 
 /// Locate the entity ID of the named player's 0x0c Spawn on this stream.
 fn named_spawn(client: &mut BufferedClient, name: &str, context: &str) -> i32 {
-    let body = wait_for(client, 0x0c, |body| has_utf16(body, name), context);
+    let body = wait_for(
+        client,
+        0x0c,
+        |body| body.windows(name.len()).any(|w| w == name.as_bytes()),
+        context,
+    );
     entity_varint(&body).expect("spawn entity varint")
 }
 
@@ -425,10 +430,4 @@ fn next032_late_observers_replay_true_armor_and_held_item() {
     drop(watcher);
     drop(latecomer);
     server.stop();
-}
-
-/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
-fn has_utf16(body: &[u8], marker: &str) -> bool {
-    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
-    body.windows(needle.len()).any(|w| w == needle)
 }

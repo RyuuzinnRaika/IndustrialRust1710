@@ -3,8 +3,10 @@
 import contextlib
 import json
 import socket
+import struct
 import threading
 import unittest
+from unittest.mock import patch
 
 import check_server_ready as ready
 
@@ -24,7 +26,10 @@ def status_server(protocol=5, label="IndustrialRust1710 vanilla-only prototype",
             connection, _ = listener.accept()
             with connection:
                 connection.settimeout(3)
-                ready._read_frame(connection)  # Handshake.
+                # Independent 1.7.10 handshake fixture: packet ID, protocol,
+                # VarInt UTF-8 host, port, and status next-state.
+                expected = b"\x00\x05\x09127.0.0.1" + struct.pack(">H", port) + b"\x01"
+                assert ready._read_frame(connection) == expected
                 assert ready._read_frame(connection) == b"\x00"  # Status request.
                 if malformed:
                     connection.sendall(ready._varint(ready.MAX_STATUS_FRAME + 1))
@@ -33,10 +38,8 @@ def status_server(protocol=5, label="IndustrialRust1710 vanilla-only prototype",
                         "version": {"protocol": protocol, "name": "1.7.10"},
                         "description": {"text": label},
                         "players": {"max": 8, "online": 0},
-                    }).encode("utf-16-be")
-                    connection.sendall(
-                        ready._frame(b"\x00" + ready._varshort(len(body)) + body)
-                    )
+                    }).encode("utf-8")
+                    connection.sendall(ready._frame(b"\x00" + ready._varint(len(body)) + body))
         except Exception as error:
             errors.append(error)
         finally:
@@ -55,6 +58,21 @@ def status_server(protocol=5, label="IndustrialRust1710 vanilla-only prototype",
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_host_limit_counts_java_utf16_units(self):
+        # Stub connection before DNS: this checks packet validation, not whether
+        # these hostnames can actually be resolved or connected to.
+        with patch.object(ready.socket, "create_connection", side_effect=OSError("connect reached")) as connect:
+            for host in ("界" * 100, "a" * 255, "😀" * 127 + "a"):
+                with self.subTest(host_length=len(host)):
+                    with self.assertRaisesRegex(OSError, "connect reached"):
+                        ready.probe(host, 25565)
+            self.assertEqual(connect.call_count, 3)
+            for host in ("a" * 256, "😀" * 128):
+                with self.subTest(host_length=len(host)):
+                    with self.assertRaisesRegex(ValueError, "invalid hostname"):
+                        ready.probe(host, 25565)
+            self.assertEqual(connect.call_count, 3)
+
     def test_valid_legacy_status_counts_as_ready(self):
         with status_server() as port:
             self.assertEqual(ready.probe("127.0.0.1", port)["version"]["protocol"], 5)

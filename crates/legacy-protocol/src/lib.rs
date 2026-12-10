@@ -130,10 +130,8 @@ pub fn write_frame<W: Write>(w: &mut W, p: &[u8]) -> io::Result<()> {
     w.write_all(&b)?;
     w.write_all(p)
 }
-/// Netty 4.0 `ByteBufUtils.writeVarShort` exactly as Java 1.7.10 uses it for
-/// string length prefixes: a big-endian signed Short whose top bit flags an
-/// appended third byte carrying bits 15..22. Ordinary strings (below 2^15
-/// bytes) are a plain two-byte BE length.
+/// Write a three-byte-extended short for protocols that explicitly use it.
+/// Vanilla Protocol 5 packet strings use a VarInt instead.
 pub fn write_varshort(value: usize, out: &mut Vec<u8>) -> io::Result<()> {
     if value > 0x007F_FFFF {
         return Err(invalid("varshort out of range"));
@@ -147,20 +145,14 @@ pub fn write_varshort(value: usize, out: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-/// Java 1.7.10 packet strings are UTF-16BE bytes with a varshort prefix
-/// giving their *byte* length (Netty `ByteBufUtils.writeUTF16String`).
+/// Java 1.7.10 packet strings use a VarInt byte count followed by UTF-8.
 pub fn write_string(s: &str, out: &mut Vec<u8>) -> io::Result<()> {
-    let units = s.encode_utf16().count();
-    let bytes = units
-        .checked_mul(2)
-        .ok_or_else(|| invalid("string too long"))?;
-    if bytes > MAX_FRAME_BYTES - 5 {
+    // The vanilla PacketBuffer writer limits the encoded byte array to 32767.
+    if s.len() > 32767 {
         return Err(invalid("string too long"));
     }
-    write_varshort(bytes, out)?;
-    for unit in s.encode_utf16() {
-        out.extend_from_slice(&unit.to_be_bytes());
-    }
+    write_varint(s.len() as u32, out);
+    out.extend_from_slice(s.as_bytes());
     Ok(())
 }
 pub struct Cursor<'a> {
@@ -207,21 +199,18 @@ impl<'a> Cursor<'a> {
         let high = self.take(1)?[0] as usize;
         Ok((high << 15) | (low as usize & 0x7FFF))
     }
-    /// Java 1.7.10 string: varshort byte length + UTF-16BE. Java strings are
-    /// UTF-16 code units, so the decoded unit count is exactly `bytes / 2`;
-    /// unpaired surrogates are rejected because Rust `String` cannot hold one.
+    /// Vanilla packet string: VarInt UTF-8 byte length and Java UTF-16 unit limit.
     pub fn read_string(&mut self, max_chars: usize) -> io::Result<String> {
-        let bytes = self.read_varshort()?;
-        if bytes % 2 != 0 || bytes > max_chars.saturating_mul(2) {
+        let length = self.read_varint()?;
+        if length < 0 || length as usize > max_chars.saturating_mul(4) {
             return Err(invalid("string length"));
         }
-        let raw = self.take(bytes)?;
-        let units: Vec<u16> = raw
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-            .collect();
-        let s = String::from_utf16(&units).map_err(|_| invalid("utf16"))?;
-        Ok(s)
+        let raw = self.take(length as usize)?;
+        let s = std::str::from_utf8(raw).map_err(|_| invalid("utf8"))?;
+        if s.encode_utf16().count() > max_chars {
+            return Err(invalid("string chars"));
+        }
+        Ok(s.to_owned())
     }
     pub fn finish(&self) -> io::Result<()> {
         if self.pos == self.bytes.len() {

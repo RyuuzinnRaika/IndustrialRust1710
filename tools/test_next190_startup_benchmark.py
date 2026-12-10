@@ -70,6 +70,21 @@ def fake_join(_port, _name, result):
 
 
 class StartupHarnessTests(unittest.TestCase):
+    def test_parse_vanilla_1710_string_wire_bytes(self):
+        for wire, expected in [
+            (b"\x00", ""),
+            (b"\x01A", "A"),
+            (b"\x02\xc3\xa9", "é"),
+            (b"\x04\xf0\x9f\x98\x80", "😀"),
+            (b"\x80\x01" + b"x" * 128, "x" * 128),
+        ]:
+            with self.subTest(expected=expected):
+                self.assertEqual(benchmark.parse_string(wire, 0), (expected, len(wire)))
+        with self.assertRaises(ValueError):
+            benchmark.parse_string(b"\x02A", 0)
+        with self.assertRaises(UnicodeDecodeError):
+            benchmark.parse_string(b"\x01\xff", 0)
+
     def run_measure(self, child, directory, **kwargs):
         with mock.patch.object(benchmark.subprocess, "Popen", return_value=child), \
                 mock.patch.object(benchmark, "join_measurement", side_effect=fake_join):

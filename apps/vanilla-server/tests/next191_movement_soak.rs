@@ -216,7 +216,7 @@ fn next191_continuous_movement_soak_records_spurious_teleports() {
             thread::sleep(Duration::from_millis(50));
             continue;
         };
-        listed = id == 0x02 && has_utf16(&body, "Online (1)");
+        listed = id == 0x02 && String::from_utf8_lossy(&body).contains("Online (1)");
     }
     assert!(listed, "session lost during soak");
 
@@ -256,10 +256,4 @@ fn next191_continuous_movement_soak_records_spurious_teleports() {
         corrections, 0,
         "continuous legal movement produced {corrections} spurious S08 corrections"
     );
-}
-
-/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
-fn has_utf16(body: &[u8], marker: &str) -> bool {
-    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
-    body.windows(needle.len()).any(|w| w == needle)
 }

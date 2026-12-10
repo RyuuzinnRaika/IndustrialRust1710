@@ -644,9 +644,8 @@ mod tests {
         assert_eq!(&bytes[..4], &(-1i32).to_be_bytes());
         assert_eq!(&bytes[4..6], &(64i16).to_be_bytes());
         assert_eq!(&bytes[6..10], &(2i32).to_be_bytes());
-        // "Hello": varshort byte length (10) + UTF-16BE units.
-        assert_eq!(&bytes[10..12], &[0x00, 0x0A]);
-        assert_eq!(&bytes[12..22], b"\x00H\x00e\x00l\x00l\x00o");
+        assert_eq!(bytes[10], 5);
+        assert_eq!(&bytes[11..16], b"Hello");
         assert!(sign_packet(
             (0, 64, 0),
             &["1234567890123456".into(), "".into(), "".into(), "".into()]

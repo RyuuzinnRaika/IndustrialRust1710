@@ -240,16 +240,16 @@ fn varint_len(body: &[u8]) -> usize {
         .map_or(5, |index| index + 1)
 }
 
-/// Spawn Painting (0x10): [entity VarInt][title varshort+UTF-16BE][x i32]
-/// [y i32][z i32][direction i32]. Returns (id, title, anchor, direction).
+/// Spawn Painting (0x10): [entity VarInt][title string][x i32][y i32][z i32]
+/// [direction i32]. Returns (id, title, anchor, direction).
 fn painting_spawn(body: &[u8]) -> Option<(i32, Vec<u8>, [i32; 3], i32)> {
     let id = entity_varint(body)?;
     let head = varint_len(body);
-    let title_bytes = usize::from(u16::from_be_bytes([*body.get(head)?, *body.get(head + 1)?]));
-    if title_bytes == 0 || title_bytes % 2 != 0 || title_bytes > 26 {
+    let title_len = usize::from(*body.get(head)?);
+    if title_len == 0 || title_len > 13 {
         return None;
     }
-    let coords = head + 2 + title_bytes;
+    let coords = head + 1 + title_len;
     if body.len() != coords + 16 {
         return None;
     }
@@ -259,7 +259,7 @@ fn painting_spawn(body: &[u8]) -> Option<(i32, Vec<u8>, [i32; 3], i32)> {
         i32::from_be_bytes(body[coords + 8..coords + 12].try_into().unwrap()),
     ];
     let direction = i32::from_be_bytes(body[coords + 12..coords + 16].try_into().unwrap());
-    Some((id, body[head + 2..coords].to_vec(), anchor, direction))
+    Some((id, body[head + 1..coords].to_vec(), anchor, direction))
 }
 
 /// Destroy Entities (0x13) with a single entity.
@@ -460,13 +460,8 @@ fn next038_painting_packets_anchor_the_wall_for_both_placing_and_joining_clients
                         "wall {:?} face {} direction byte",
                         wall, face
                     );
-                    let units: Vec<u16> = title
-                        .chunks_exact(2)
-                        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-                        .collect();
                     assert!(
-                        String::from_utf16(&units)
-                            .is_ok_and(|t| !t.is_empty() && t.chars().count() <= 13),
+                        String::from_utf8(title).is_ok_and(|t| !t.is_empty() && t.len() <= 13),
                         "vanilla art title bound"
                     );
                     assert!(

@@ -380,7 +380,7 @@ fn reg127_slow_tcp_receiver_cannot_starve_other_sessions() {
             thread::sleep(Duration::from_millis(50));
             continue;
         };
-        listed = id == 0x02 && has_utf16(&body, "Online (3)");
+        listed = id == 0x02 && String::from_utf8_lossy(&body).contains("Online (3)");
     }
     assert!(listed, "all three sessions must still be online");
 
@@ -413,9 +413,9 @@ fn reg127_slow_tcp_receiver_cannot_starve_other_sessions() {
          teleport (delayed but never starved); saw {slow_x:?}"
     );
     assert!(
-        frames
-            .iter()
-            .any(|(id, body)| { *id == 0x02 && has_utf16(body, "reg127 lag probe") }),
+        frames.iter().any(|(id, body)| {
+            *id == 0x02 && String::from_utf8_lossy(body).contains("reg127 lag probe")
+        }),
         "the slow client's backlog must still contain the broadcast chat \
          queued behind its backlog (delayed, never starved away)"
     );
@@ -443,10 +443,4 @@ fn reg127_slow_tcp_receiver_cannot_starve_other_sessions() {
         }
     }
     let _ = fs::remove_dir_all(&server.root);
-}
-
-/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
-fn has_utf16(body: &[u8], marker: &str) -> bool {
-    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
-    body.windows(needle.len()).any(|w| w == needle)
 }

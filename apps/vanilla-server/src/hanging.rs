@@ -727,13 +727,9 @@ mod tests {
             assert!(id >= FIRST_ENTITY_ID && id > previous_id, "ids ascend");
             previous_id = id;
             let id_end = body.len() - rest.len();
-            // Title string: varshort byte length + UTF-16BE units.
-            let title_len = u16::from_be_bytes([body[id_end], body[id_end + 1]]) as usize;
-            assert!(
-                title_len.is_multiple_of(2) && (2..=26).contains(&title_len),
-                "vanilla art title byte bound"
-            );
-            let coords = id_end + 2 + title_len;
+            let title_len = body[id_end] as usize;
+            assert!((1..=13).contains(&title_len), "vanilla art title bound");
+            let coords = id_end + 1 + title_len;
             assert_eq!(
                 body.len(),
                 coords + 16,

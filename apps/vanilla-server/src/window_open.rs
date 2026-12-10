@@ -82,9 +82,8 @@ mod tests {
             (WindowKind::Dropper, 10, "Dropper", 9),
         ];
         for (kind, wire_type, title, slots) in cases {
-            let units: Vec<u8> = title.encode_utf16().flat_map(u16::to_be_bytes).collect();
-            let mut expected = vec![42, wire_type, (units.len() >> 8) as u8, units.len() as u8];
-            expected.extend_from_slice(&units);
+            let mut expected = vec![42, wire_type, title.len() as u8];
+            expected.extend_from_slice(title.as_bytes());
             expected.extend_from_slice(&[slots, 1]);
             assert_eq!(
                 encode(42, kind, title, slots).unwrap(),
@@ -95,10 +94,10 @@ mod tests {
     }
 
     #[test]
-    fn window_title_uses_utf16_byte_length_not_character_count() {
+    fn window_title_uses_utf8_byte_length_not_character_count() {
         assert_eq!(
             encode(1, WindowKind::Chest, "箱", 27).unwrap(),
-            [1, 0, 0, 2, 0x7b, 0xb1, 27, 1]
+            [1, 0, 3, 0xe7, 0xae, 0xb1, 27, 1]
         );
     }
     #[test]
@@ -107,7 +106,7 @@ mod tests {
         assert!(encode_horse(4, "Horse", 2, 0).is_err());
         assert_eq!(
             encode_horse(4, "Horse", 2, 0x01020304).unwrap(),
-            [4, 11, 0, 10, 0, b'H', 0, b'o', 0, b'r', 0, b's', 0, b'e', 2, 1, 1, 2, 3, 4],
+            [4, 11, 5, b'H', b'o', b'r', b's', b'e', 2, 1, 1, 2, 3, 4],
         );
     }
 }

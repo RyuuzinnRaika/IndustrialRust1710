@@ -44,24 +44,9 @@ def frame(packet_id: int, payload: bytes) -> bytes:
     return varint(len(message)) + message
 
 
-def varshort(value: int) -> bytes:
-    """Netty ByteBufUtils.writeVarShort as Java 1.7.10 uses it for strings."""
-    if value > 0x007FFFFF:
-        raise ValueError("VarShort outside 23-bit range")
-    low = value & 0x7FFF
-    high = (value & 0x7F8000) >> 15
-    if high:
-        low |= 0x8000
-    out = struct.pack(">H", low)
-    if high:
-        out += bytes([high])
-    return out
-
-
 def mc_string(value: str) -> bytes:
-    # Protocol 5 (1.7.10): varshort byte length + UTF-16BE units.
-    data = value.encode("utf-16-be")
-    return varshort(len(data)) + data
+    data = value.encode("utf-8")
+    return varint(len(data)) + data
 
 
 def read_exact(sock: socket.socket, count: int) -> bytes:

@@ -37,8 +37,8 @@ fn varint(value: i32) -> Vec<u8> {
 }
 
 fn mc_string(text: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    legacy_protocol::write_string(text, &mut out).unwrap();
+    let mut out = varint(text.len() as i32);
+    out.extend_from_slice(text.as_bytes());
     out
 }
 

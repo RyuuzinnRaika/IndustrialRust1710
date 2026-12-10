@@ -150,18 +150,15 @@ mod tests {
     #[test]
     fn wire_layout_matches_protocol_5_named_sound() {
         let body = named_sound_body("dig.stone", 0.5, 64.5, 0.5, 1.0, 0.8).unwrap();
-        // VarShort(18) + UTF-16BE "dig.stone" + three Int32 (4, 516, 4) + f32 1.0 + byte 50.
-        assert_eq!(&body[0..2], &[0, 18]);
-        assert_eq!(
-            &body[2..20],
-            b"\x00d\x00i\x00g\x00.\x00s\x00t\x00o\x00n\x00e"
-        );
-        assert_eq!(&body[20..24], &[0, 0, 0, 4]); // 0.5*8 = 4.0
-        assert_eq!(&body[24..28], &[0, 0, 2, 4]); // 64.5*8 = 516
-        assert_eq!(&body[28..32], &[0, 0, 0, 4]);
-        assert_eq!(&body[32..36], 1.0f32.to_be_bytes());
-        assert_eq!(body[36], 50); // pitch 0.8 * 63
-        assert_eq!(body.len(), 37);
+        // VarInt(9) + "dig.stone" + three Int32 (4, 516, 4) + f32 1.0 + byte 50.
+        assert_eq!(body[0], 9);
+        assert_eq!(&body[1..10], b"dig.stone");
+        assert_eq!(&body[10..14], &[0, 0, 0, 4]); // 0.5*8 = 4.0
+        assert_eq!(&body[14..18], &[0, 0, 2, 4]); // 64.5*8 = 516
+        assert_eq!(&body[18..22], &[0, 0, 0, 4]);
+        assert_eq!(&body[22..26], 1.0f32.to_be_bytes());
+        assert_eq!(body[26], 50); // pitch 0.8 * 63
+        assert_eq!(body.len(), 27);
     }
 
     #[test]

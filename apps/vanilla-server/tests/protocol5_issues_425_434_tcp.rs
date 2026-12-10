@@ -887,7 +887,7 @@ fn next198_wait_for_play_processing(socket: &mut TcpStream, label: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let (id, body) = next198_receive_until(socket, &mut reader, deadline, label);
-        if id == 0x02 && has_utf16(&body, "Online (1)") {
+        if id == 0x02 && body.windows(10).any(|window| window == b"Online (1)") {
             break;
         }
     }
@@ -1269,10 +1269,4 @@ fn keepalive_challenge_allows_full_response_timeout() {
     assert_ne!(next_challenge, challenge);
     socket.write_all(&frame(0, &next_challenge)).unwrap();
     assert_eq!(server.status_online(), 1);
-}
-
-/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
-fn has_utf16(body: &[u8], marker: &str) -> bool {
-    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
-    body.windows(needle.len()).any(|w| w == needle)
 }

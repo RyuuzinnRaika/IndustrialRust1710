@@ -44,8 +44,8 @@ fn varint(value: i32) -> Vec<u8> {
 }
 
 fn mc_string(text: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    legacy_protocol::write_string(text, &mut out).unwrap();
+    let mut out = varint(text.len() as i32);
+    out.extend_from_slice(text.as_bytes());
     out
 }
 
@@ -337,7 +337,7 @@ fn add088_two_client_scenario_login_mine_chest_reconnect() {
     miner.send_chat("/list");
     miner
         .until(Duration::from_secs(8), |id, payload| {
-            id == 0x02 && has_utf16(payload, "Online (2)")
+            id == 0x02 && payload.windows(10).any(|w| w == b"Online (2)")
         })
         .expect("/list must report both sessions");
 
@@ -450,13 +450,13 @@ fn add088_two_client_scenario_login_mine_chest_reconnect() {
     peer2.send_chat("rejoin-visible");
     miner
         .until(Duration::from_secs(8), |id, payload| {
-            id == 0x02 && has_utf16(payload, "rejoin-visible")
+            id == 0x02 && payload.windows(14).any(|w| w == b"rejoin-visible")
         })
         .expect("miner must receive the rejoined peer's chat");
     peer2.send_chat("/list");
     peer2
         .until(Duration::from_secs(8), |id, payload| {
-            id == 0x02 && has_utf16(payload, "Online (2)")
+            id == 0x02 && payload.windows(10).any(|w| w == b"Online (2)")
         })
         .expect("both sessions are live again after the reconnect");
     close_window(&mut peer2, peer2_window);
@@ -488,10 +488,4 @@ fn add088_two_client_scenario_login_mine_chest_reconnect() {
         Some(10)
     );
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
-fn has_utf16(body: &[u8], marker: &str) -> bool {
-    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
-    body.windows(needle.len()).any(|w| w == needle)
 }

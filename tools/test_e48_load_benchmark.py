@@ -21,9 +21,22 @@ class BenchmarkProtocolTests(unittest.TestCase):
         self.assertEqual(module.varint(127), b"\x7f")
         self.assertEqual(module.varint(128), b"\x80\x01")
         self.assertEqual(module.frame(0, module.mc_string("A")),
-                         b"\x05\x00\x00\x02\x00\x41")
+                         b"\x03\x00\x01A")
         with self.assertRaises(ValueError):
             module.varint(-1)
+
+    def test_string_wire_bytes_match_vanilla_1710_oracle(self):
+        # Independently checked against et.a(String) in the unmodified
+        # Minecraft 1.7.10 client, not against the server encoder.
+        for value, expected in [
+            ("", b"\x00"),
+            ("A", b"\x01A"),
+            ("é", b"\x02\xc3\xa9"),
+            ("😀", b"\x04\xf0\x9f\x98\x80"),
+            ("x" * 128, b"\x80\x01" + b"x" * 128),
+        ]:
+            with self.subTest(value=value):
+                self.assertEqual(module.mc_string(value), expected)
 
     def test_frame_reading_handles_fragmentation_and_rejects_malformed(self):
         left, right = socket.socketpair()
