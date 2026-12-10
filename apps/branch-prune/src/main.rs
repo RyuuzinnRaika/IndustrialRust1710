@@ -5,8 +5,8 @@
 //! them and requires `GITHUB_TOKEN` with `contents:write`. Only
 //! `RyuuzinnRaika/IndustrialRust1710` with `main` as its default branch is
 //! ever touched, every retired head is an immutable SHA pin, and each
-//! deletion is rechecked immediately before the API call so a concurrent
-//! push is skipped instead of erased.
+//! deletion is rechecked before the API call. Separate checks cannot prevent
+//! concurrent ref updates or PR state changes before deletion.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::io::{self, Write};
@@ -165,7 +165,7 @@ fn keep_set(
             if let Some(base) = pr.pointer("/base/ref").and_then(Value::as_str) {
                 keep.insert(base.to_owned());
             }
-        } else if pr["merged_at"].is_null() && !retired_closed_pr(pr, repo) {
+        } else if pr["merged_at"].is_null() {
             let (Some(name), Some(sha)) = (head_ref(pr), head_sha(pr)) else {
                 continue;
             };
@@ -173,6 +173,9 @@ fn keep_set(
                 continue;
             }
             if let Some(live) = branches.get(name) {
+                if retired_closed_pr(pr, repo) && sha == *live {
+                    continue; // Retirement applies only to the exact pinned live tip.
+                }
                 if sha != *live && merged_main_heads.get(name) == Some(live) {
                     continue; // Older abandoned PR, but current tip was merged to main.
                 }
@@ -315,6 +318,16 @@ fn collect_candidates(
         candidates.insert(child_name.to_owned(), pin(child_name, child_sha, child_num));
     }
     candidates
+}
+
+/// Check the shared keep set before looking for ancestor-based candidates.
+fn should_check_ancestry(
+    name: &str,
+    candidates: &BTreeMap<String, Candidate>,
+    keep: &BTreeSet<String>,
+    protected: &BTreeSet<&str>,
+) -> bool {
+    !candidates.contains_key(name) && !keep.contains(name) && !protected.contains(name)
 }
 
 /// `GET /compare/{branch}...main` says the branch adds nothing new when it
@@ -484,23 +497,10 @@ fn main() -> io::Result<()> {
 
     // Also prune refs whose exact tip is reachable from main. This catches
     // squash-independent branches and obsolete refs without an associated
-    // PR. An open PR head/base remains protected even when its tip is an
-    // ancestor.
-    let mut open_refs: BTreeSet<String> = [default_branch.clone()].into_iter().collect();
-    for pr in &prs {
-        if pr["state"] == "open" {
-            if let Some(base) = pr.pointer("/base/ref").and_then(Value::as_str) {
-                open_refs.insert(base.to_owned());
-            }
-            if head_repo(pr) == Some(repo.as_str()) {
-                if let Some(name) = head_ref(pr) {
-                    open_refs.insert(name.to_owned());
-                }
-            }
-        }
-    }
+    // PR. The same keep set used above protects open refs and the closed,
+    // unmerged heads that keep_set retains, even when tips are ancestors.
     for (name, head_sha) in &branches_by_name {
-        if candidates.contains_key(*name) || open_refs.contains(*name) || protected.contains(name) {
+        if !should_check_ancestry(name, &candidates, &keep, &protected) {
             continue;
         }
         let path = format!(
@@ -544,7 +544,7 @@ fn main() -> io::Result<()> {
         if !apply {
             continue;
         }
-        // Recheck just before deleting; a concurrent push must be skipped.
+        // Recheck before deleting; a later concurrent push can still race.
         let current = api(
             &agent,
             &repo,
@@ -711,6 +711,80 @@ mod tests {
         drifted.insert("feat/abandoned", "someone-elses-work");
         let keep = keep_set(&prs, &drifted, REPO, "main");
         assert!(keep.contains("feat/abandoned"));
+    }
+
+    #[test]
+    fn ancestry_scan_respects_closed_unmerged_pr_keep_set() {
+        let prs = [pr(3600, "closed", Value::Null, "feat/closed", "aaa")];
+        let branches = HashMap::from([("feat/closed", "aaa"), ("feat/other", "aaa")]);
+        let protected = BTreeSet::new();
+        let keep = keep_set(&prs, &branches, REPO, "main");
+        let candidates = collect_candidates(&prs, &branches, &protected, &keep, REPO, "main");
+        let comparison = json!({
+            "behind_by": 0,
+            "status": "ahead",
+            "merge_base_commit": {"sha": "aaa"}
+        });
+        assert!(fully_contained(&comparison, "aaa"));
+        assert!(keep.contains("feat/closed"));
+        assert!(!should_check_ancestry(
+            "feat/closed",
+            &candidates,
+            &keep,
+            &protected
+        ));
+        assert!(should_check_ancestry(
+            "feat/other",
+            &candidates,
+            &keep,
+            &protected
+        ));
+    }
+
+    #[test]
+    fn retirement_pin_does_not_unprotect_a_changed_live_tip() {
+        let pinned = retired_pin(35).unwrap();
+        let retired = pr(35, "closed", Value::Null, "feat/retired", pinned);
+        let changed = HashMap::from([("feat/retired", "new-tip")]);
+        let protected = BTreeSet::new();
+        let prs = [retired.clone()];
+        let keep = keep_set(&prs, &changed, REPO, "main");
+        let candidates = collect_candidates(&prs, &changed, &protected, &keep, REPO, "main");
+        let comparison = json!({
+            "behind_by": 0,
+            "status": "ahead",
+            "merge_base_commit": {"sha": "new-tip"}
+        });
+        assert!(fully_contained(&comparison, "new-tip"));
+        assert!(keep.contains("feat/retired"));
+        assert!(!candidates.contains_key("feat/retired"));
+        assert!(!should_check_ancestry(
+            "feat/retired",
+            &candidates,
+            &keep,
+            &protected
+        ));
+
+        let unchanged = HashMap::from([("feat/retired", pinned)]);
+        let keep = keep_set(&prs, &unchanged, REPO, "main");
+        let candidates = collect_candidates(&prs, &unchanged, &protected, &keep, REPO, "main");
+        assert!(!keep.contains("feat/retired"));
+        assert_eq!(candidates["feat/retired"].sha, pinned);
+
+        // Preserve the existing exception for a changed live tip that a
+        // separate PR already merged into main.
+        let merged = pr(
+            3601,
+            "closed",
+            json!("2026-01-02T00:00:00Z"),
+            "feat/retired",
+            "new-tip",
+        );
+        let prs = [retired, merged];
+        let keep = keep_set(&prs, &changed, REPO, "main");
+        assert!(!keep.contains("feat/retired"));
+        let candidates = collect_candidates(&prs, &changed, &protected, &keep, REPO, "main");
+        assert_eq!(candidates["feat/retired"].sha, "new-tip");
     }
 
     #[test]
