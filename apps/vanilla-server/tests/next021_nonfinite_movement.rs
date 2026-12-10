@@ -445,7 +445,7 @@ fn next021_nonfinite_positions_close_only_their_connection_and_never_poison_stat
     let mut listed = false;
     while Instant::now() < deadline && !listed {
         let (id, body) = pump(&mut keeper, deadline);
-        listed = id == 0x02 && has_utf16(&body, "Online (1)");
+        listed = id == 0x02 && String::from_utf8_lossy(&body).contains("Online (1)");
     }
     assert!(listed, "keeper session lost after hostile packets");
     assert!(
@@ -499,7 +499,7 @@ fn next021_huge_finite_position_gets_finite_teleport_correction_not_adoption() {
     let mut listed = false;
     while Instant::now() < deadline && !listed {
         let (id, body) = pump(&mut client, deadline);
-        listed = id == 0x02 && has_utf16(&body, "Online (1)");
+        listed = id == 0x02 && String::from_utf8_lossy(&body).contains("Online (1)");
     }
     assert!(listed, "session did not resume after teleport correction");
 
@@ -526,10 +526,4 @@ fn next021_huge_finite_position_gets_finite_teleport_correction_not_adoption() {
     let save = server.root.join("players").join("finitetester.dat");
     assert!(save.exists(), "player save must exist after clean stop");
     let _ = fs::remove_dir_all(&server.root);
-}
-
-/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
-fn has_utf16(body: &[u8], marker: &str) -> bool {
-    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
-    body.windows(needle.len()).any(|w| w == needle)
 }

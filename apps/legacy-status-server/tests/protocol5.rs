@@ -71,10 +71,7 @@ fn status_ping_and_honest_login_denial() {
         sock.write_all(&frame(0, &login)).unwrap();
         let (id, body) = received(&mut sock);
         assert_eq!(id, 0);
-        // 1.7.10 login disconnect: varshort UTF-16BE JSON string.
-        let mut cursor = Cursor::new(&body);
-        let text = cursor.read_string(32768).unwrap();
-        assert!(text.contains("not yet implemented"));
+        assert!(String::from_utf8_lossy(&body).contains("not yet implemented"));
     };
     let result = std::panic::catch_unwind(run);
     let _ = child.kill();

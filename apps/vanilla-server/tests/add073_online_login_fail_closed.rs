@@ -84,11 +84,7 @@ fn encryption_request(stream: &mut TcpStream) -> Vec<u8> {
     let mut cursor = frame.as_slice();
     let id = read_varint(&mut cursor).unwrap();
     assert_eq!(id, 0x01, "online-mode must demand encryption before play");
-    // 1.7.10: server id is a varshort UTF-16 string (empty here); the public
-    // key and verify token that follow are Short-prefixed raw byte arrays.
-    let mut server_id = [0u8; 2];
-    (&mut cursor).read_exact(&mut server_id).unwrap();
-    assert_eq!(server_id, [0, 0], "empty server id varshort");
+    assert_eq!(read_varint(&mut cursor).unwrap(), 0, "empty server id");
     let mut der_len = [0u8; 2];
     (&mut cursor).read_exact(&mut der_len).unwrap();
     let der_len = u16::from_be_bytes(der_len) as usize;

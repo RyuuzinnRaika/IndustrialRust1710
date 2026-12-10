@@ -249,7 +249,7 @@ fn barrier(client: &mut BufferedClient, marker: &str) {
             0x00 if body.len() == 4 => client.write_all(&packet(0, &body)).unwrap(),
             0x08 => panic!("spurious S08 rollback during {marker:?}: {body:?}"),
             0x40 => panic!("disconnected during {marker:?}: {body:?}"),
-            0x02 if has_utf16(&body, marker) => return,
+            0x02 if body.windows(marker.len()).any(|w| w == marker.as_bytes()) => return,
             _ => {}
         }
     }
@@ -372,10 +372,4 @@ fn next023_water_land_crossing_never_rolls_back_and_corrections_never_repeat() {
 
     drop(mover);
     server.stop();
-}
-
-/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
-fn has_utf16(body: &[u8], marker: &str) -> bool {
-    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
-    body.windows(needle.len()).any(|w| w == needle)
 }

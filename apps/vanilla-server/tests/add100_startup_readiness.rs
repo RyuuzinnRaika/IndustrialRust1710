@@ -132,11 +132,9 @@ fn add100_reported_listener_answers_status_and_ping() {
     let response = read_frame(&mut connection).unwrap();
     let mut payload = response.as_slice();
     assert_eq!(read_varint(&mut payload).unwrap(), 0);
-    // Status JSON is a 1.7.10 string: varshort UTF-16BE byte count + units.
-    let mut cursor = legacy_protocol::Cursor::new(payload);
-    let text = cursor.read_string(65536).expect("status JSON string");
-    cursor.finish().expect("status frame has no trailer");
-    let status: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let len = read_varint(&mut payload).unwrap() as usize;
+    assert_eq!(len, payload.len());
+    let status: serde_json::Value = serde_json::from_slice(payload).unwrap();
     assert_eq!(status["version"]["protocol"], 5);
     assert_eq!(status["players"]["online"], 0);
 

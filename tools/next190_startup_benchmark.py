@@ -86,24 +86,11 @@ def parse_vi(data: bytes, offset: int = 0) -> tuple[int, int]:
     raise ValueError("overlong VarInt")
 
 
-def parse_varshort(data: bytes, offset: int) -> tuple[int, int]:
-    """Netty varshort string length prefix (1.7.10)."""
-    if offset + 2 > len(data):
-        raise ValueError("truncated VarShort")
-    low = (data[offset] << 8) | data[offset + 1]
-    offset += 2
-    if low & 0x8000:
-        if offset >= len(data):
-            raise ValueError("truncated VarShort")
-        return ((data[offset] & 0xFF) << 15) | (low & 0x7FFF), offset + 1
-    return low, offset
-
-
 def parse_string(data: bytes, offset: int) -> tuple[str, int]:
-    size, offset = parse_varshort(data, offset)
+    size, offset = parse_vi(data, offset)
     if size > len(data) - offset:
         raise ValueError("truncated string")
-    return data[offset:offset + size].decode("utf-16-be"), offset + size
+    return data[offset:offset + size].decode("utf-8"), offset + size
 
 
 def check_chunk(body: bytes) -> tuple[int, int]:

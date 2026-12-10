@@ -61,25 +61,18 @@ fn add002_zero_negative_and_oversize_frame_lengths_are_bounded() {
 }
 
 #[test]
-fn add003_truncated_or_invalid_utf16_is_never_replaced_silently() {
-    // Protocol 5 strings are varshort byte length + UTF-16BE units; every
-    // truncated, odd-length or lone-surrogate form must fail closed.
+fn add003_truncated_or_invalid_utf8_is_never_replaced_silently() {
     for bytes in [
-        &[0u8, 4, 0xe3, 0x81, 0x82][..], // declares 4 bytes, only 3 present
-        &[0, 3, 0x41, 0x42, 0x43][..],   // odd unit byte count
-        &[0, 4, 0x00, 0x41, 0x00][..],   // half of the second UTF-16 unit
-        &[0x80, 0x00][..],               // varshort flag without third byte
-        &[0, 2, 0xd8, 0x00][..],         // lone high surrogate
+        &[2, 0xc3, 0x28][..], // invalid continuation byte
+        &[2, 0xc0, 0xaf][..], // overlong slash
+        &[3, 0xe3, 0x81][..], // truncated multibyte codepoint
+        &[4, b'a', b'b'][..], // truncated payload
     ] {
         assert!(Cursor::new(bytes).read_string(16).is_err());
     }
-    let valid = [0u8, 2, 0x30, 0x42]; // hiragana 'あ'
+    let valid = [3, 0xe3, 0x81, 0x82]; // hiragana 'あ'
     let mut cursor = Cursor::new(&valid);
     assert_eq!(cursor.read_string(16).unwrap(), "あ");
-    cursor.finish().unwrap();
-    let astral = [0u8, 4, 0xd8, 0x35, 0xdd, 0x6c]; // surrogate pair U+1D56C
-    let mut cursor = Cursor::new(&astral);
-    assert_eq!(cursor.read_string(16).unwrap(), "\u{1d56c}");
     cursor.finish().unwrap();
 }
 
@@ -111,10 +104,10 @@ fn add004_handshake_and_login_length_boundaries() {
 fn add006_protocol5_uses_an_uncompressed_packet_id_directly_after_length() {
     // Minecraft 1.7.10 (protocol 5) has no modern Set Compression packet,
     // nor the extra "uncompressed data length" field within every frame.
-    let mut handshake = vec![0x00, 0x05, 0x00, 0x02, 0x00, b'a', 0x63, 0xdd, 0x02];
+    let mut handshake = vec![0x00, 0x05, 0x01, b'a', 0x63, 0xdd, 0x02];
     let mut wire = Vec::new();
     write_frame(&mut wire, &handshake).unwrap();
-    assert_eq!(wire, [9, 0, 5, 0, 2, 0, b'a', 0x63, 0xdd, 2]);
+    assert_eq!(wire, [7, 0, 5, 1, b'a', 0x63, 0xdd, 2]);
     let decoded = read_frame(&mut wire.as_slice()).unwrap();
     let (id, mut body) = packet_id_and_body(&decoded).unwrap();
     assert_eq!(id, 0);
