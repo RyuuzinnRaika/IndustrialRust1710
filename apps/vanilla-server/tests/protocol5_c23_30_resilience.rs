@@ -97,7 +97,7 @@ impl Harness {
         let (id, payload) = read_packet(&mut socket);
         assert_eq!(id, 0);
         let mut cursor = Cursor::new(&payload);
-        let info = serde_json::from_str(cursor.read_string(65536).unwrap()).unwrap();
+        let info = serde_json::from_str(&cursor.read_string(65536).unwrap()).unwrap();
         cursor.finish().unwrap();
         info
     }

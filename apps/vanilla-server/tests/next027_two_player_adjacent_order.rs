@@ -205,7 +205,7 @@ fn barrier(client: &mut BufferedClient, marker: &str) {
                 panic!("damage during {marker:?}: {body:?}");
             }
             0x40 => panic!("disconnected during {marker:?}: {body:?}"),
-            0x02 if body.windows(marker.len()).any(|w| w == marker.as_bytes()) => return,
+            0x02 if has_utf16(&body, marker) => return,
             _ => {}
         }
     }
@@ -287,4 +287,10 @@ fn next027_adjacent_two_player_swaps_never_diverge_regardless_of_order() {
     barrier(&mut two, "next027 two rejoined");
     drop(two);
     server.stop();
+}
+
+/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
+fn has_utf16(body: &[u8], marker: &str) -> bool {
+    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    body.windows(needle.len()).any(|w| w == needle)
 }

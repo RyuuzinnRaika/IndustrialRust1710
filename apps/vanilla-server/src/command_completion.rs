@@ -395,9 +395,16 @@ mod tests {
         let mut cursor = packet.as_slice();
         assert_eq!(read_varint(&mut cursor).unwrap(), 2);
         for value in expected {
-            let length = read_varint(&mut cursor).unwrap() as usize;
-            assert_eq!(&cursor[..length], value.as_bytes());
-            cursor = &cursor[length..];
+            // Protocol 5 strings: varshort byte length + UTF-16BE units.
+            let low = u16::from_be_bytes([cursor[0], cursor[1]]);
+            assert_eq!(low & 0x8000, 0, "suggestions are far below 2^15 bytes");
+            cursor = &cursor[2..];
+            let units: Vec<u16> = cursor[..low as usize]
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            assert_eq!(String::from_utf16(&units).unwrap(), value);
+            cursor = &cursor[low as usize..];
         }
         assert!(cursor.is_empty());
         assert!(response_packet(&vec![String::from("x"); MAX_SUGGESTIONS + 1]).is_err());

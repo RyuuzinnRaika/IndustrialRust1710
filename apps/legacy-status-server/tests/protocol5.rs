@@ -57,7 +57,7 @@ fn status_ping_and_honest_login_denial() {
         let (id, body) = received(&mut sock);
         assert_eq!(id, 0);
         let mut cursor = Cursor::new(&body);
-        let status: Value = serde_json::from_str(cursor.read_string(32768).unwrap()).unwrap();
+        let status: Value = serde_json::from_str(&cursor.read_string(32768).unwrap()).unwrap();
         assert_eq!(status["version"]["protocol"], 5);
         let ping = 123456789i64.to_be_bytes();
         sock.write_all(&frame(1, &ping)).unwrap();
@@ -71,7 +71,10 @@ fn status_ping_and_honest_login_denial() {
         sock.write_all(&frame(0, &login)).unwrap();
         let (id, body) = received(&mut sock);
         assert_eq!(id, 0);
-        assert!(String::from_utf8_lossy(&body).contains("not yet implemented"));
+        // 1.7.10 login disconnect: varshort UTF-16BE JSON string.
+        let mut cursor = Cursor::new(&body);
+        let text = cursor.read_string(32768).unwrap();
+        assert!(text.contains("not yet implemented"));
     };
     let result = std::panic::catch_unwind(run);
     let _ = child.kill();

@@ -14,10 +14,27 @@ use std::io::{self, Read};
 #[test]
 fn add084_anonymized_protocol5_login_to_play_trace_replays_in_order() {
     const ZERO_UUID: &str = "00000000-0000-0000-0000-000000000000";
-    const HANDSHAKE: &[u8] = b"\x07\x00\x05\x01A\x63\xdd\x02";
-    const LOGIN_START: &[u8] = b"\x03\x00\x01A";
-    const LOGIN_SUCCESS: &[u8] = b"\x28\x02\x2400000000-0000-0000-0000-000000000000\x01A";
-    const JOIN_GAME: &[u8] = b"\x11\x01\x00\x00\x00\x01\x01\x00\x02\x08\x07default";
+    // 1.7.10 strings: Netty varshort byte count + UTF-16BE characters.
+    const HANDSHAKE: &[u8] = b"\x09\x00\x05\x00\x02\x00\x41\x63\xdd\x02";
+    const LOGIN_START: &[u8] = b"\x05\x00\x00\x02\x00\x41";
+    const LOGIN_SUCCESS: &[u8] = concat!(
+        "\x4F\x02\x00\x48\x00\x30\x00\x30",
+        "\x00\x30\x00\x30\x00\x30\x00\x30",
+        "\x00\x30\x00\x30\x00\x2D\x00\x30",
+        "\x00\x30\x00\x30\x00\x30\x00\x2D",
+        "\x00\x30\x00\x30\x00\x30\x00\x30",
+        "\x00\x2D\x00\x30\x00\x30\x00\x30",
+        "\x00\x30\x00\x2D\x00\x30\x00\x30",
+        "\x00\x30\x00\x30\x00\x30\x00\x30",
+        "\x00\x30\x00\x30\x00\x30\x00\x30",
+        "\x00\x30\x00\x30\x00\x02\x00\x41",
+    )
+    .as_bytes();
+    const JOIN_GAME: &[u8] = concat!(
+        "\x19\x01\x00\x00\x00\x01\x01\x00\x02\x08",
+        "\x00\x0E\x00\x64\x00\x65\x00\x66\x00\x61\x00\x75\x00\x6C\x00\x74",
+    )
+    .as_bytes();
     const KEEPALIVE: &[u8] = b"\x05\x00\x01\x02\x03\x04";
 
     // (direction/state, immutable complete frame, Protocol 5 packet ID).
@@ -60,8 +77,12 @@ fn add084_anonymized_protocol5_login_to_play_trace_replays_in_order() {
             }
             "S->C Play Join Game" => {
                 // 1.7.10: i32 entity id, u8 gamemode, i8 dimension,
-                // u8 difficulty, u8 max players and legacy level type.
-                assert_eq!(&frame[1..], b"\x00\x00\x00\x01\x01\x00\x02\x08\x07default");
+                // u8 difficulty, u8 max players and legacy level type
+                // (varshort byte count + UTF-16BE "default").
+                assert_eq!(
+                    &frame[1..],
+                    b"\x00\x00\x00\x01\x01\x00\x02\x08\x00\x0E\x00\x64\x00\x65\x00\x66\x00\x61\x00\x75\x00\x6C\x00\x74"
+                );
             }
             "S->C Play KeepAlive" | "C->S Play KeepAlive" => {
                 assert_eq!(&frame[1..], &[1, 2, 3, 4]);
@@ -97,7 +118,7 @@ fn handshake_protocol5_exact_wire_fixture() {
     write_varint(2, &mut payload); // Login state.
     let mut frame = Vec::new();
     write_frame(&mut frame, &payload).unwrap();
-    assert_eq!(frame, [7, 0, 5, 1, b'a', 0x63, 0xdd, 2]);
+    assert_eq!(frame, [9, 0, 5, 0, 2, 0, b'a', 0x63, 0xdd, 2]);
     let received = read_frame(&mut frame.as_slice()).unwrap();
     let (packet_id, mut fields) = packet_id_and_body(&received).unwrap();
     assert_eq!(packet_id, 0);
@@ -110,13 +131,13 @@ fn handshake_protocol5_exact_wire_fixture() {
 
 #[test]
 fn player_list_packet_is_not_minecraft_1_8_format() {
-    let fixture = [6u8, 0x38, 1, b'A', 1, 0, 0];
+    let fixture = [8u8, 0x38, 0, 2, 0, b'A', 1, 0, 0];
     let frame = read_frame(&mut fixture.as_slice()).unwrap();
     let (id, mut body) = packet_id_and_body(&frame).unwrap();
     assert_eq!(id, 0x38);
     assert_eq!(body.read_string(16).unwrap(), "A");
     // Protocol 5: name + online bool + signed 16-bit ping. No UUID/action list.
-    let tail = &frame[3..];
+    let tail = &frame[5..];
     assert_eq!(tail, [1, 0, 0]);
     assert!(body.read_varint().is_ok()); // online flag (single byte) = 1
     assert_eq!(body.read_u16().unwrap(), 0);

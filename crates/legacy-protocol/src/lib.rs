@@ -130,12 +130,37 @@ pub fn write_frame<W: Write>(w: &mut W, p: &[u8]) -> io::Result<()> {
     w.write_all(&b)?;
     w.write_all(p)
 }
+/// Netty 4.0 `ByteBufUtils.writeVarShort` exactly as Java 1.7.10 uses it for
+/// string length prefixes: a big-endian signed Short whose top bit flags an
+/// appended third byte carrying bits 15..22. Ordinary strings (below 2^15
+/// bytes) are a plain two-byte BE length.
+pub fn write_varshort(value: usize, out: &mut Vec<u8>) -> io::Result<()> {
+    if value > 0x007F_FFFF {
+        return Err(invalid("varshort out of range"));
+    }
+    let low = (value & 0x7FFF) as u16;
+    let high = ((value & 0x7F_8000) >> 15) as u8;
+    out.extend_from_slice(&(if high != 0 { low | 0x8000 } else { low }).to_be_bytes());
+    if high != 0 {
+        out.push(high);
+    }
+    Ok(())
+}
+
+/// Java 1.7.10 packet strings are UTF-16BE bytes with a varshort prefix
+/// giving their *byte* length (Netty `ByteBufUtils.writeUTF16String`).
 pub fn write_string(s: &str, out: &mut Vec<u8>) -> io::Result<()> {
-    if s.len() > MAX_FRAME_BYTES - 5 {
+    let units = s.encode_utf16().count();
+    let bytes = units
+        .checked_mul(2)
+        .ok_or_else(|| invalid("string too long"))?;
+    if bytes > MAX_FRAME_BYTES - 5 {
         return Err(invalid("string too long"));
     }
-    write_varint(s.len() as u32, out);
-    out.extend_from_slice(s.as_bytes());
+    write_varshort(bytes, out)?;
+    for unit in s.encode_utf16() {
+        out.extend_from_slice(&unit.to_be_bytes());
+    }
     Ok(())
 }
 pub struct Cursor<'a> {
@@ -172,18 +197,30 @@ impl<'a> Cursor<'a> {
             b.try_into().map_err(|_| invalid("short i64"))?,
         ))
     }
-    pub fn read_string(&mut self, max_chars: usize) -> io::Result<&'a str> {
-        let n = self.read_varint()?;
-        if n < 0 || (n as usize) > max_chars.saturating_mul(4) {
+    /// Netty `readVarShort`: two-byte BE length unless the top bit flags a
+    /// third byte with the high bits (see [`write_varshort`]).
+    pub fn read_varshort(&mut self) -> io::Result<usize> {
+        let low = self.read_u16()?;
+        if low & 0x8000 == 0 {
+            return Ok(low as usize);
+        }
+        let high = self.take(1)?[0] as usize;
+        Ok((high << 15) | (low as usize & 0x7FFF))
+    }
+    /// Java 1.7.10 string: varshort byte length + UTF-16BE. Java strings are
+    /// UTF-16 code units, so the decoded unit count is exactly `bytes / 2`;
+    /// unpaired surrogates are rejected because Rust `String` cannot hold one.
+    pub fn read_string(&mut self, max_chars: usize) -> io::Result<String> {
+        let bytes = self.read_varshort()?;
+        if bytes % 2 != 0 || bytes > max_chars.saturating_mul(2) {
             return Err(invalid("string length"));
         }
-        let b = self.take(n as usize)?;
-        let s = std::str::from_utf8(b).map_err(|_| invalid("utf8"))?;
-        // Minecraft Java String.length() counts UTF-16 code units,
-        // not Unicode scalar values. Astral characters take two units.
-        if s.encode_utf16().count() > max_chars {
-            return Err(invalid("string chars"));
-        }
+        let raw = self.take(bytes)?;
+        let units: Vec<u16> = raw
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        let s = String::from_utf16(&units).map_err(|_| invalid("utf16"))?;
         Ok(s)
     }
     pub fn finish(&self) -> io::Result<()> {

@@ -167,10 +167,11 @@ mod tests {
         assert!(stats.award("mineWood").unwrap().is_none());
         let packet = stats.award("openInventory").unwrap().unwrap();
         assert_eq!(packet.id, 0x37);
-        assert!(packet
-            .body
-            .windows(25)
-            .any(|data| data == b"achievement.openInventory"));
+        let key: Vec<u8> = "achievement.openInventory"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_be_bytes())
+            .collect();
+        assert!(packet.body.windows(key.len()).any(|data| data == key));
         assert!(stats.award("openInventory").unwrap().is_none());
         assert!(stats.award("mineWood").unwrap().is_some());
         assert!(stats.has("mineWood"));

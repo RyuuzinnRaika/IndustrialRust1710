@@ -244,15 +244,24 @@ impl<'a> Input<'a> {
         Ok(read_varint(&mut self.0)? as i32)
     }
     fn string(&mut self, limit: usize) -> io::Result<String> {
-        let size = self.varint()?;
-        if size < 0 || size as usize > limit.saturating_mul(4) {
+        // Java 1.7.10 Netty: varshort byte length + UTF-16BE characters.
+        let low = self.u16()?;
+        let size = if low & 0x8000 == 0 {
+            low as usize
+        } else {
+            let high = self.u8()? as usize;
+            (high << 15) | (low as usize & 0x7FFF)
+        };
+        if size % 2 != 0 || size > limit.saturating_mul(2) {
             return Err(bad("invalid string size"));
         }
-        let s = std::str::from_utf8(self.take(size as usize)?).map_err(|_| bad("invalid utf8"))?;
-        if s.encode_utf16().count() > limit {
-            return Err(bad("too many characters"));
-        }
-        Ok(s.to_owned())
+        let units: Vec<u16> = self
+            .take(size)?
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        let s = String::from_utf16(&units).map_err(|_| bad("invalid utf16"))?;
+        Ok(s)
     }
     /// Consume the vanilla Slot NBT tail: uncompressed, self-delimiting.
     /// A single TAG_End byte (0x00) means absent; otherwise the envelope
@@ -436,7 +445,7 @@ mod server_input_utf16_tests {
     }
 }
 
-/// Vanilla 1.7.10 sends a VarInt-length UTF-8 String in MC|ItemName.
+/// Vanilla 1.7.10 sends a varshort-length UTF-16BE String in MC|ItemName.
 fn parse_anvil_name(payload: &[u8]) -> Option<String> {
     let mut input = Input(payload);
     let name = input.string(30).ok()?;
@@ -13397,18 +13406,18 @@ mod tests {
         assert_eq!(&payload[payload.len() - 256..], &[1u8; 256]);
     }
     #[test]
-    fn protocol5_anvil_rename_payload_is_bounded_utf8_and_varint_encoded() {
+    fn protocol5_anvil_rename_payload_is_bounded_utf16_and_varshort_encoded() {
         let mut valid = Vec::new();
         write_string("Named Sword", &mut valid).unwrap();
         assert_eq!(parse_anvil_name(&valid), Some("Named Sword".into()));
         let mut japanese = Vec::new();
         write_string("名前変更", &mut japanese).unwrap();
         assert_eq!(parse_anvil_name(&japanese), Some("名前変更".into()));
-        assert_eq!(parse_anvil_name(&[0]), Some(String::new()));
-        assert!(parse_anvil_name(&[10, b't', b'o']).is_none());
-        assert!(parse_anvil_name(&[2, 0xff, 0xff]).is_none());
-        assert!(parse_anvil_name(&[1, b'A', 0]).is_none());
-        assert!(parse_anvil_name(&[1, 10]).is_none());
+        assert_eq!(parse_anvil_name(&[0, 0]), Some(String::new()));
+        assert!(parse_anvil_name(&[0, 10, b't', b'o']).is_none());
+        assert!(parse_anvil_name(&[0, 2, 0xd8, 0x00]).is_none());
+        assert!(parse_anvil_name(&[0, 2, 0, b'A', 0]).is_none());
+        assert!(parse_anvil_name(&[0, 2, 0, 65, 7]).is_none());
         let mut too_long = Vec::new();
         write_string(&"a".repeat(31), &mut too_long).unwrap();
         assert!(parse_anvil_name(&too_long).is_none());

@@ -21,7 +21,7 @@ class BenchmarkProtocolTests(unittest.TestCase):
         self.assertEqual(module.varint(127), b"\x7f")
         self.assertEqual(module.varint(128), b"\x80\x01")
         self.assertEqual(module.frame(0, module.mc_string("A")),
-                         b"\x03\x00\x01A")
+                         b"\x05\x00\x00\x02\x00\x41")
         with self.assertRaises(ValueError):
             module.varint(-1)
 

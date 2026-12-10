@@ -33,8 +33,10 @@ def status_server(protocol=5, label="IndustrialRust1710 vanilla-only prototype",
                         "version": {"protocol": protocol, "name": "1.7.10"},
                         "description": {"text": label},
                         "players": {"max": 8, "online": 0},
-                    }).encode("utf-8")
-                    connection.sendall(ready._frame(b"\x00" + ready._varint(len(body)) + body))
+                    }).encode("utf-16-be")
+                    connection.sendall(
+                        ready._frame(b"\x00" + ready._varshort(len(body)) + body)
+                    )
         except Exception as error:
             errors.append(error)
         finally:

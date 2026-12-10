@@ -29,8 +29,8 @@ fn varint(value: i32) -> Vec<u8> {
 }
 
 fn mc_string(text: &str) -> Vec<u8> {
-    let mut out = varint(text.len() as i32);
-    out.extend_from_slice(text.as_bytes());
+    let mut out = Vec::new();
+    legacy_protocol::write_string(text, &mut out).unwrap();
     out
 }
 
@@ -176,11 +176,13 @@ fn be_f64(data: &[u8], at: usize) -> f64 {
     f64::from_be_bytes(data[at..at + 8].try_into().unwrap())
 }
 
-fn packet_string(payload: &[u8]) -> &str {
-    let (length, prefix) = read_varint(payload).expect("packet must contain a string length");
-    let length = usize::try_from(length).expect("packet string length must be nonnegative");
-    assert_eq!(payload.len() - prefix, length, "packet string length");
-    std::str::from_utf8(&payload[prefix..]).expect("packet string must be UTF-8")
+fn packet_string(payload: &[u8]) -> String {
+    let mut cursor = legacy_protocol::Cursor::new(payload);
+    let text = cursor
+        .read_string(32768)
+        .expect("packet string must decode as varshort UTF-16BE");
+    cursor.finish().expect("packet string consumes the payload");
+    text
 }
 
 struct TestServer {
@@ -269,7 +271,7 @@ fn online_players(port: u16) -> u64 {
     let response = status
         .until(Duration::from_secs(5), |id, _| id == 0)
         .expect("status must return population");
-    let status_json: Value = serde_json::from_str(packet_string(&response)).unwrap();
+    let status_json: Value = serde_json::from_str(&packet_string(&response)).unwrap();
     let online = status_json["players"]["online"]
         .as_u64()
         .expect("status must report a nonnegative player count");

@@ -167,7 +167,7 @@ impl Server {
                         scan.spawns.insert(spawn_id);
                     }
                 }
-                0x0c if body.windows(8).any(|window| window == b"Trampler") => {
+                0x0c if has_utf16(&body, "Trampler") => {
                     scan.saw_trampler = true;
                 }
                 0x40 => return Err(String::from_utf8_lossy(&body).into_owned()),
@@ -188,7 +188,7 @@ impl Server {
                         scan.spawns.insert(spawn_id);
                     }
                 }
-                0x0c if body.windows(8).any(|window| window == b"Trampler") => {
+                0x0c if has_utf16(&body, "Trampler") => {
                     scan.saw_trampler = true;
                 }
                 0x40 => return Err(format!("disconnected during scan: {body:?}")),
@@ -592,4 +592,10 @@ fn wait_until_dead(client: &mut BufferedClient, descents: &mut usize) -> bool {
             _ => {}
         }
     }
+}
+
+/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
+fn has_utf16(body: &[u8], marker: &str) -> bool {
+    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    body.windows(needle.len()).any(|w| w == needle)
 }

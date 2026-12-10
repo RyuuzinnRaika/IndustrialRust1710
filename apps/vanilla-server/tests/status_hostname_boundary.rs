@@ -139,7 +139,7 @@ fn status(server: &TestServer, host: &str, advertised_port: u16) -> Value {
     let (id, response) = next_packet(&mut client);
     assert_eq!(id, 0, "Status response packet ID");
     let mut cursor = Cursor::new(&response);
-    let value: Value = serde_json::from_str(cursor.read_string(65536).unwrap()).unwrap();
+    let value: Value = serde_json::from_str(&cursor.read_string(65536).unwrap()).unwrap();
     cursor.finish().unwrap();
     // Finish the Status state with a Ping round trip. Closing after Status
     // Response alone can leave a per-IP admission slot temporarily occupied,

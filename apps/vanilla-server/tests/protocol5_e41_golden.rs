@@ -45,7 +45,12 @@ fn received(socket: &mut TcpStream) -> (u32, Vec<u8>) {
 fn frozen_handshake_and_keepalive_wire_images() {
     assert_eq!(
         handshake(25565, 2),
-        [0x0f, 0, 5, 9, b'l', b'o', b'c', b'a', b'l', b'h', b'o', b's', b't', 0x63, 0xdd, 2]
+        [
+            0x19, 0, 5, // frame length, packet id, protocol VarInt
+            0, 18, // varshort byte-length of "localhost" in UTF-16BE
+            0, 108, 0, 111, 0, 99, 0, 97, 0, 108, 0, 104, 0, 111, 0, 115, 0, 116, 0x63, 0xdd,
+            2, // port + next state
+        ]
     );
     assert_eq!(
         packet(1, &[1, 2, 3, 4, 5, 6, 7, 8]),
@@ -223,8 +228,14 @@ fn consume_initial(socket: &mut TcpStream, expected_entity_id: i32) {
         match id {
             0x01 => {
                 let mut expected = expected_entity_id.to_be_bytes().to_vec();
-                expected.extend_from_slice(&[1, 0, 2, 8, 7]);
-                expected.extend_from_slice(b"default");
+                // levelType string: varshort UTF-16BE byte count + units.
+                expected.extend_from_slice(&[1, 0, 2, 8, 0, 14]);
+                expected.extend_from_slice(
+                    &"default"
+                        .encode_utf16()
+                        .flat_map(u16::to_be_bytes)
+                        .collect::<Vec<u8>>(),
+                );
                 assert_eq!(body, expected, "Join Game Protocol 5 golden bytes");
                 join = true;
             }
@@ -279,7 +290,14 @@ fn live_protocol5_entity_chunk_inventory_and_window_golden() {
     for _ in 0..80 {
         let (id, body) = received(&mut alpha);
         match id {
-            0x38 if body == [4, b'B', b'e', b't', b'a', 1, 0, 0] => saw_list = true,
+            0x38 if body
+                == [
+                    0, 8, 0, 66, 0, 101, 0, 116, 0, 97, // "Beta" varshort + UTF-16BE
+                    1, 0, 0,
+                ] =>
+            {
+                saw_list = true
+            }
             0x0c => {
                 // Golden Spawn Player 1.7.10: entity VarInt, UUID/name strings,
                 // empty properties, XYZ fixed *32, yaw/pitch, item and metadata.
@@ -288,9 +306,25 @@ fn live_protocol5_entity_chunk_inventory_and_window_golden() {
                 // at 64.0 (64.0 * 32 = 2048). This became the wire value when
                 // #669 routed joining through the world-spawn surface search;
                 // before that the server sent 65.0, one block above the floor.
-                let mut expected = vec![2, 36];
-                expected.extend_from_slice(b"1110dc55-a244-318c-9843-101d405cbf34");
-                expected.extend_from_slice(&[4, b'B', b'e', b't', b'a', 0]);
+                let mut expected = vec![2];
+                // UUID + name strings are varshort UTF-16BE on the 1.7.10 wire.
+                expected.push(0);
+                expected.push(72); // 36 UTF-16 units
+                expected.extend_from_slice(
+                    &"1110dc55-a244-318c-9843-101d405cbf34"
+                        .encode_utf16()
+                        .flat_map(u16::to_be_bytes)
+                        .collect::<Vec<u8>>(),
+                );
+                expected.push(0);
+                expected.push(8); // "Beta": 4 UTF-16 units
+                expected.extend_from_slice(
+                    &"Beta"
+                        .encode_utf16()
+                        .flat_map(u16::to_be_bytes)
+                        .collect::<Vec<u8>>(),
+                );
+                expected.push(0);
                 expected.extend_from_slice(&[
                     0, 0, 0, 16, // X = 0.5 blocks * 32
                     0, 0, 8, 0, // Y = 64.0 feet * 32

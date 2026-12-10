@@ -132,7 +132,7 @@ fn status(port: u16) -> Value {
     let (id, payload) = receive(&mut client);
     assert_eq!(id, 0, "Status Response packet ID");
     let mut parser = Cursor::new(&payload);
-    let response: Value = serde_json::from_str(parser.read_string(65536).unwrap()).unwrap();
+    let response: Value = serde_json::from_str(&parser.read_string(65536).unwrap()).unwrap();
     parser.finish().unwrap();
     // Complete the Protocol 5 Status state instead of abandoning the socket
     // after Status Response; this also prevents lingering per-IP slots.

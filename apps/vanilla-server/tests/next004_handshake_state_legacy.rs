@@ -292,7 +292,7 @@ fn next004_abnormal_ports_and_legacy_ping_are_fail_closed() {
     let mut payload = Cursor::new(&frame);
     assert_eq!(payload.read_varint().unwrap(), 0);
     let response: Value =
-        serde_json::from_str(payload.read_string(32768).unwrap()).expect("status JSON");
+        serde_json::from_str(&payload.read_string(32768).unwrap()).expect("status JSON");
     assert_eq!(response["version"]["protocol"], 5);
     drop(status_socket);
 

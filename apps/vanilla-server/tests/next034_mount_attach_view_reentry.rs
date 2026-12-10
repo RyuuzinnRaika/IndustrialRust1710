@@ -275,12 +275,7 @@ fn wait_for(
 }
 
 fn named_spawn(client: &mut BufferedClient, name: &str, context: &str) -> i32 {
-    let body = wait_for(
-        client,
-        0x0c,
-        |body| body.windows(name.len()).any(|w| w == name.as_bytes()),
-        context,
-    );
+    let body = wait_for(client, 0x0c, |body| has_utf16(body, name), context);
     entity_varint(&body).expect("spawn entity varint")
 }
 
@@ -471,7 +466,7 @@ fn scan_join_attach(client: &mut BufferedClient, rider: i32, pig: i32) -> (bool,
         };
         match packet_id {
             0x00 if body.len() == 4 => client.write_all(&packet(0, &body)).unwrap(),
-            0x0c if body.windows(8).any(|w| w == b"Trampler") => {
+            0x0c if has_utf16(&body, "Trampler") => {
                 if entity_varint(&body) == Some(rider) {
                     rider_seen = true;
                 }
@@ -488,4 +483,10 @@ fn scan_join_attach(client: &mut BufferedClient, rider: i32, pig: i32) -> (bool,
         }
     }
     (rider_seen, pig_seen, attach_after)
+}
+
+/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
+fn has_utf16(body: &[u8], marker: &str) -> bool {
+    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    body.windows(needle.len()).any(|w| w == needle)
 }

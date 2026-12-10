@@ -82,7 +82,7 @@ fn status(port: u16) -> io::Result<Value> {
         ));
     }
     let mut reader = Cursor::new(&body);
-    let json: Value = serde_json::from_str(reader.read_string(32768)?)
+    let json: Value = serde_json::from_str(&reader.read_string(32768)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     reader.finish()?;
 
@@ -113,7 +113,7 @@ fn reject_reason(port: u16, version: u32, username: Option<&str>) -> Value {
     let (id, data) = receive(&mut socket).expect("Login Disconnect packet");
     assert_eq!(id, 0, "rejection must use Login Disconnect, not Play");
     let mut reader = Cursor::new(&data);
-    let json: Value = serde_json::from_str(reader.read_string(4096).unwrap())
+    let json: Value = serde_json::from_str(&reader.read_string(4096).unwrap())
         .expect("Disconnect reason must be valid JSON");
     reader.finish().unwrap();
     assert!(

@@ -62,29 +62,57 @@ def _frame(payload):
     return _varint(len(payload)) + payload
 
 
+def _varshort(value: int) -> bytes:
+    """Netty ByteBufUtils.writeVarShort used by 1.7.10 for string lengths."""
+    if value > 0x007FFFFF:
+        raise ValueError("VarShort out of range")
+    low = value & 0x7FFF
+    high = (value & 0x7F8000) >> 15
+    if high:
+        low |= 0x8000
+    out = struct.pack(">H", low)
+    if high:
+        out += bytes([high])
+    return out
+
+
 def probe(host, port, timeout=2.0):
     """Probe status once. Return a verified status dict; raise on failure."""
     if not 1 <= port <= 65535 or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("invalid port or timeout")
-    host_bytes = host.encode("utf-8")
-    if not host_bytes or len(host_bytes) > 255:
+    host_bytes = host.encode("utf-16-be")
+    if not host_bytes or len(host_bytes) > 510:
         raise ValueError("invalid hostname")
     handshake = (
-        _varint(0) + _varint(5) + _varint(len(host_bytes)) + host_bytes
+        _varint(0) + _varint(5) + _varshort(len(host_bytes)) + host_bytes
         + struct.pack(">H", port) + _varint(1)
     )
     with socket.create_connection((host, port), timeout=timeout) as connection:
         connection.settimeout(timeout)
         connection.sendall(_frame(handshake) + _frame(_varint(0)))
         payload = _read_frame(connection)
-        # A status response contains VarInt packet-id 0, then VarInt string size.
+        # A status response contains packet-id VarInt 0, then a varshort
+        # byte length followed by UTF-16BE JSON (Netty readUTF16String).
         packet_id, idx = _decode_varint(payload, 0)
         if packet_id != 0:
             raise ValueError("server returned a non-status packet")
-        text_length, idx = _decode_varint(payload, idx)
+        if idx + 2 > len(payload):
+            raise ValueError("malformed status JSON length")
+        low = (payload[idx] << 8) | payload[idx + 1]
+        idx += 2
+        if low & 0x8000:
+            if idx >= len(payload):
+                raise ValueError("malformed status JSON length")
+            text_length = ((payload[idx] & 0xFF) << 15) | (low & 0x7FFF)
+            idx += 1
+        else:
+            text_length = low
         if text_length > MAX_STATUS_FRAME or len(payload) - idx != text_length:
             raise ValueError("malformed status JSON length")
-        status = json.loads(payload[idx:].decode("utf-8"))
+        units = payload[idx:]
+        if text_length % 2:
+            raise ValueError("odd UTF-16 length in status JSON")
+        status = json.loads(units.decode("utf-16-be"))
     if (
         not isinstance(status, dict)
         or not isinstance(status.get("version"), dict)

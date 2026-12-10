@@ -1857,13 +1857,19 @@ mod tests {
         assert_eq!(
             spawn(&peer).unwrap().body,
             [
-                1, 1, b'u', 1, b'A', 0, // ID, UUID, name, properties
+                1, // entity id
+                0, 2, 0, b'u', // UUID: varshort byte length + UTF-16BE
+                0, 2, 0, b'A', // name
+                0,    // properties
                 0, 0, 0, 16, 0, 0, 8, 32, 0, 0, 0, 16, // fixed-point XYZ
                 0, 0, 0, 0, 0x7f, // yaw, pitch, held item, metadata terminator
             ]
         );
         assert_eq!(destroy(id).body, [1, 0, 0, 0, 1]);
-        assert_eq!(list_entry("A", true).unwrap().body, [1, b'A', 1, 0, 0]);
+        assert_eq!(
+            list_entry("A", true).unwrap().body,
+            [0, 2, 0, b'A', 1, 0, 0]
+        );
         assert_eq!(
             teleport(id, &PlayerPosition::default(), 90.0, 0.0).body,
             [0, 0, 0, 1, 0, 0, 0, 16, 0, 0, 8, 32, 0, 0, 0, 16, 64, 0]
@@ -1950,9 +1956,13 @@ mod tests {
     fn protocol5_player_list_and_spawn() {
         let list = list_entry("RustTester", true).unwrap();
         assert_eq!(list.id, 0x38);
-        assert_eq!(list.body[0], 10);
-        assert_eq!(&list.body[1..11], b"RustTester");
-        assert_eq!(list.body[11..], [1, 0, 0]);
+        // varshort byte length (20) + UTF-16BE "RustTester" + online + ping.
+        assert_eq!(&list.body[0..2], &[0, 20]);
+        assert_eq!(
+            &list.body[2..22],
+            b"\x00R\x00u\x00s\x00t\x00T\x00e\x00s\x00t\x00e\x00r"
+        );
+        assert_eq!(list.body[22..], [1, 0, 0]);
         let hub = Hub::default();
         let (id, _rx, _) = hub
             .add(

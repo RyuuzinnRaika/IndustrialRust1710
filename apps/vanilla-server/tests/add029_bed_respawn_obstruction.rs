@@ -74,8 +74,8 @@ fn varint(value: i32) -> Vec<u8> {
 }
 
 fn mc_string(text: &str) -> Vec<u8> {
-    let mut out = varint(text.len() as i32);
-    out.extend_from_slice(text.as_bytes());
+    let mut out = Vec::new();
+    legacy_protocol::write_string(text, &mut out).unwrap();
     out
 }
 
@@ -309,7 +309,7 @@ fn move_to_safe_location(client: &mut Client, server: &mut Child) {
     client.send(&frame(0x01, &mc_string("/list")));
     client
         .until(Duration::from_secs(10), |id, p| {
-            id == 0x02 && p.windows(10).any(|window| window == b"Online (1)")
+            id == 0x02 && has_utf16(p, "Online (1)")
         })
         .expect("session must process packets before teleport");
     client.backlog.retain(|(id, _)| *id != 0x08);
@@ -333,7 +333,7 @@ fn move_to_safe_location(client: &mut Client, server: &mut Child) {
     client.send(&frame(0x01, &mc_string("/list ")));
     client
         .until(Duration::from_secs(10), |id, p| {
-            id == 0x02 && p.windows(10).any(|window| window == b"Online (1)")
+            id == 0x02 && has_utf16(p, "Online (1)")
         })
         .expect("session must process the teleport acknowledgement");
 }
@@ -535,4 +535,10 @@ fn add029_obstructed_bed_respawns_adjacent_then_world_spawn() {
         std::thread::sleep(Duration::from_millis(100));
     }
     remove_owned_fixture(&dir);
+}
+
+/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
+fn has_utf16(body: &[u8], marker: &str) -> bool {
+    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    body.windows(needle.len()).any(|w| w == needle)
 }

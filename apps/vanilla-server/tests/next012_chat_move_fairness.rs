@@ -312,7 +312,10 @@ fn next012_chat_flood_cannot_starve_other_sessions_movement() {
                     teleports.entry(id32).or_default().push((tx, tz));
                 }
                 0x02 => {
-                    let text = String::from_utf8_lossy(&body).into_owned();
+                    // 1.7.10 chat text is UTF-16BE; drop NUL bytes so the
+                    // JSON's ASCII content matches the needles below.
+                    let ascii: Vec<u8> = body.iter().copied().filter(|byte| *byte != 0).collect();
+                    let text = String::from_utf8_lossy(&ascii).into_owned();
                     *chats.entry(text).or_default() += 1;
                 }
                 _ => {}

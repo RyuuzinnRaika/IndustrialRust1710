@@ -216,10 +216,7 @@ fn processing_barrier(mover: &mut BufferedClient, marker: &str, expect_correctio
             0x00 if body.len() == 4 => mover.write_all(&packet(0, &body)).unwrap(),
             0x08 => corrected = true,
             0x40 => panic!("mover disconnected: {body:?}"),
-            0x02 if body
-                .windows(marker.len())
-                .any(|part| part == marker.as_bytes()) =>
-            {
+            0x02 if has_utf16(&body, marker) => {
                 assert_eq!(
                     corrected, expect_correction,
                     "accepted bursts must have no S08; the rejected sample must cause one"
@@ -334,4 +331,10 @@ fn next022_quiet_mover_eventually_publishes_final_position_and_look() {
     drop(mover);
     drop(observer);
     server.stop();
+}
+
+/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
+fn has_utf16(body: &[u8], marker: &str) -> bool {
+    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    body.windows(needle.len()).any(|w| w == needle)
 }

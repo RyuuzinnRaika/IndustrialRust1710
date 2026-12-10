@@ -81,7 +81,7 @@ fn status_probe(port: u16) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "missing Status"));
     }
     let mut cursor = Cursor::new(body);
-    let reply: Value = serde_json::from_str(cursor.read_string(32768)?)
+    let reply: Value = serde_json::from_str(&cursor.read_string(32768)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     cursor.finish()?;
     if reply["version"]["protocol"] != 5 {

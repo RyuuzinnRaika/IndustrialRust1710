@@ -180,7 +180,7 @@ impl Server {
         let json_text = cursor
             .read_string(65536)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-        let status: Value = serde_json::from_str(json_text)
+        let status: Value = serde_json::from_str(&json_text)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
         cursor
             .finish()
@@ -237,7 +237,7 @@ impl Server {
         let (id, payload) = receive(&mut s);
         assert_eq!(id, 0);
         let mut c = Cursor::new(&payload);
-        let value: Value = serde_json::from_str(c.read_string(65536).unwrap()).unwrap();
+        let value: Value = serde_json::from_str(&c.read_string(65536).unwrap()).unwrap();
         c.finish().unwrap();
         assert_eq!(value["version"]["protocol"], 5);
         let online = value["players"]["online"].as_u64().unwrap();
@@ -887,7 +887,7 @@ fn next198_wait_for_play_processing(socket: &mut TcpStream, label: &str) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let (id, body) = next198_receive_until(socket, &mut reader, deadline, label);
-        if id == 0x02 && body.windows(10).any(|window| window == b"Online (1)") {
+        if id == 0x02 && has_utf16(&body, "Online (1)") {
             break;
         }
     }
@@ -1051,7 +1051,7 @@ fn next198_status_request_seed_is_valid_in_status_but_rejected_in_play() {
     );
     assert_eq!(id, 0);
     let mut cursor = Cursor::new(&payload);
-    let response: Value = serde_json::from_str(cursor.read_string(65536).unwrap()).unwrap();
+    let response: Value = serde_json::from_str(&cursor.read_string(65536).unwrap()).unwrap();
     cursor.finish().unwrap();
     assert_eq!(response["version"]["protocol"], 5);
     let token = 0x1234_5678_1020_3040i64.to_be_bytes();
@@ -1134,7 +1134,7 @@ fn next198_status_after_response_counts_invalid_frames_but_not_idle() {
         );
         assert_eq!(id, 0, "{label}: expected Status response");
         let mut cursor = Cursor::new(&body);
-        let response: Value = serde_json::from_str(cursor.read_string(65536).unwrap()).unwrap();
+        let response: Value = serde_json::from_str(&cursor.read_string(65536).unwrap()).unwrap();
         cursor.finish().unwrap();
         assert_eq!(response["version"]["protocol"], 5);
         if let Some(invalid) = invalid {
@@ -1269,4 +1269,10 @@ fn keepalive_challenge_allows_full_response_timeout() {
     assert_ne!(next_challenge, challenge);
     socket.write_all(&frame(0, &next_challenge)).unwrap();
     assert_eq!(server.status_online(), 1);
+}
+
+/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
+fn has_utf16(body: &[u8], marker: &str) -> bool {
+    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    body.windows(needle.len()).any(|w| w == needle)
 }

@@ -19,8 +19,11 @@ static SERVER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // Inspect the actual server TCP payload, not the shared encoder, to detect
 // 1.8+ strings/JSON titles accidentally sent to a 1.7.10 client.
 fn assert_open_window_protocol5(body: &[u8], window_id: u8, kind: u8, title: &str, slots: u8) {
-    let mut expected = vec![window_id, kind, title.len() as u8];
-    expected.extend_from_slice(title.as_bytes());
+    // 1.7.10 title: varshort UTF-16BE byte count + units, not 1.8 VarInt UTF-8.
+    let units: Vec<u8> = title.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let mut expected = vec![window_id, kind];
+    expected.extend_from_slice(&(units.len() as u16).to_be_bytes());
+    expected.extend_from_slice(&units);
     expected.extend_from_slice(&[slots, 1]);
     assert_eq!(body, expected, "invalid 1.7.10 Open Window payload");
 }
@@ -246,7 +249,7 @@ impl NativeServer {
         let (packet_id, body) = receive(&mut socket);
         assert_eq!(packet_id, 0);
         let mut cursor = Cursor::new(&body);
-        let status = serde_json::from_str::<Value>(cursor.read_string(65536).unwrap()).unwrap();
+        let status = serde_json::from_str::<Value>(&cursor.read_string(65536).unwrap()).unwrap();
         cursor.finish().unwrap();
         status
     }
@@ -258,7 +261,7 @@ impl NativeServer {
         let (packet_id, body) = receive(&mut socket);
         assert_eq!(packet_id, 0, "missing Status Response before Ping");
         let mut cursor = Cursor::new(&body);
-        let _: Value = serde_json::from_str(cursor.read_string(65536).unwrap()).unwrap();
+        let _: Value = serde_json::from_str(&cursor.read_string(65536).unwrap()).unwrap();
         cursor.finish().unwrap();
 
         let payload = token.to_be_bytes();
@@ -626,8 +629,8 @@ fn f54_stop_drains_two_live_protocol5_players_and_persists_their_state() {
         .unwrap();
     let first_reason = until_packet(&mut first, 0x40, |_| true);
     let second_reason = until_packet(&mut second, 0x40, |_| true);
-    assert!(String::from_utf8_lossy(&first_reason).contains("Server shutting down"));
-    assert!(String::from_utf8_lossy(&second_reason).contains("Server shutting down"));
+    assert!(has_utf16(&first_reason, "Server shutting down"));
+    assert!(has_utf16(&second_reason, "Server shutting down"));
 
     let deadline = Instant::now() + Duration::from_secs(25);
     let exit = loop {
@@ -793,9 +796,7 @@ fn native_1710_aborted_spawn_generation_never_reaches_next_login() {
     let (mut client, _, position) = server.join("Positioner");
     assert_eq!(position, [0.5, 64.0, 0.5]);
     client.write_all(&frame(1, &mc_string("/list"))).unwrap();
-    until_packet(&mut client, 2, |body| {
-        body.windows(10).any(|window| window == b"Online (1)")
-    });
+    until_packet(&mut client, 2, |body| has_utf16(body, "Online (1)"));
     drop(client);
     server.wait_idle();
 }
@@ -895,9 +896,7 @@ fn native_1710_batch_boundary_chunk_frames_are_independent_zlib_streams() {
     let (mut second, _, position) = server.join("ChunkScout");
     assert_eq!(position, [0.5, 64.0, 0.5]);
     second.write_all(&frame(1, &mc_string("/list"))).unwrap();
-    until_packet(&mut second, 2, |body| {
-        body.windows(10).any(|window| window == b"Online (1)")
-    });
+    until_packet(&mut second, 2, |body| has_utf16(body, "Online (1)"));
     drop(second);
     server.wait_idle();
 }
@@ -916,9 +915,7 @@ fn native_1710_packet_stats_report_is_anonymous_and_per_type() {
     client
         .write_all(&frame(1, &mc_string("hello PacketCanary")))
         .unwrap();
-    until_packet(&mut client, 2, |body| {
-        body.windows(12).any(|window| window == b"PacketCanary")
-    });
+    until_packet(&mut client, 2, |body| has_utf16(body, "PacketCanary"));
     drop(client);
     server.wait_idle();
 
@@ -999,9 +996,7 @@ fn native_1710_chunk_congestion_never_starves_active_sessions() {
     alice
         .write_all(&frame(1, &mc_string("congestion probe")))
         .unwrap();
-    until_packet(&mut carol, 2, |body| {
-        body.windows(10).any(|window| window == b"congestion")
-    });
+    until_packet(&mut carol, 2, |body| has_utf16(body, "congestion"));
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "chat took {:?} to fan out during the chunk storm",
@@ -1010,18 +1005,14 @@ fn native_1710_chunk_congestion_never_starves_active_sessions() {
 
     // Both active connections survive and stay responsive throughout.
     alice.write_all(&frame(1, &mc_string("/list"))).unwrap();
-    until_packet(&mut alice, 2, |body| {
-        body.windows(8).any(|window| window == b"Online (")
-    });
+    until_packet(&mut alice, 2, |body| has_utf16(body, "Online ("));
 
     // Releasing the stalled sockets drains the server cleanly.
     drop(stalled);
     alice
         .write_all(&frame(1, &mc_string("after drain")))
         .unwrap();
-    until_packet(&mut carol, 2, |body| {
-        body.windows(11).any(|window| window == b"after drain")
-    });
+    until_packet(&mut carol, 2, |body| has_utf16(body, "after drain"));
     drop(alice);
     drop(carol);
     server.wait_idle();
@@ -1046,9 +1037,7 @@ fn native_1710_minecart_checkpoint_keeps_survival_session_and_movement_alive() {
     // vanilla C04 data AFTER the checkpoint and verify persistence on relogin.
     send_position(&mut client, 1.5, 64.0, 0.5);
     client.write_all(&frame(1, &mc_string("/list"))).unwrap();
-    until_packet(&mut client, 2, |body| {
-        body.windows(10).any(|window| window == b"Online (1)")
-    });
+    until_packet(&mut client, 2, |body| has_utf16(body, "Online (1)"));
     drop(client);
     server.wait_idle();
 
@@ -1073,9 +1062,7 @@ fn native_1710_c04_c06_decode_feet_y_before_stance() {
     // Assert C04 independently, so a broken C04 cannot be hidden by C06.
     send_position(&mut client, 1.5, 65.0, 0.5);
     client.write_all(&frame(1, &mc_string("/list"))).unwrap();
-    until_packet(&mut client, 2, |body| {
-        body.windows(10).any(|window| window == b"Online (1)")
-    });
+    until_packet(&mut client, 2, |body| has_utf16(body, "Online (1)"));
     drop(client);
     server.wait_idle();
 
@@ -1084,9 +1071,7 @@ fn native_1710_c04_c06_decode_feet_y_before_stance() {
     // C06 adds rotation, but preserves the same vanilla coordinate order.
     send_position_and_look(&mut client, 2.5, 65.0, 0.5);
     client.write_all(&frame(1, &mc_string("/list"))).unwrap();
-    until_packet(&mut client, 2, |body| {
-        body.windows(10).any(|window| window == b"Online (1)")
-    });
+    until_packet(&mut client, 2, |body| has_utf16(body, "Online (1)"));
     drop(client);
     server.wait_idle();
 
@@ -1105,9 +1090,7 @@ fn native_1710_survival_c04_c06_feet_y_precedes_stance() {
     // the third wire double (eye-height stance). Test C04 and C06 separately.
     send_position(&mut client, 1.5, 64.0, 0.5);
     client.write_all(&frame(1, &mc_string("/list"))).unwrap();
-    until_packet(&mut client, 2, |body| {
-        body.windows(10).any(|window| window == b"Online (1)")
-    });
+    until_packet(&mut client, 2, |body| has_utf16(body, "Online (1)"));
     drop(client);
     server.wait_idle();
 
@@ -1115,9 +1098,7 @@ fn native_1710_survival_c04_c06_feet_y_precedes_stance() {
     assert_eq!(restored, [1.5, 64.0, 0.5], "Survival C04 feet Y");
     send_position_and_look(&mut client, 2.5, 64.0, 0.5);
     client.write_all(&frame(1, &mc_string("/list"))).unwrap();
-    until_packet(&mut client, 2, |body| {
-        body.windows(10).any(|window| window == b"Online (1)")
-    });
+    until_packet(&mut client, 2, |body| has_utf16(body, "Online (1)"));
     drop(client);
     server.wait_idle();
 
@@ -1138,7 +1119,7 @@ fn native_1710_protocol5_whitelist_movement_multiplayer_and_save_roundtrip() {
     let mut denied = server.connect("NotAllowed");
     let (pid, body) = receive(&mut denied);
     assert_eq!(pid, 0);
-    assert!(String::from_utf8_lossy(&body).contains("whitelist"));
+    assert!(has_utf16(&body, "whitelist"));
     drop(denied);
     server.wait_idle();
 
@@ -1147,13 +1128,11 @@ fn native_1710_protocol5_whitelist_movement_multiplayer_and_save_roundtrip() {
     assert_eq!(pos, [0.5, 64.0, 0.5]);
     let list = frame(1, &mc_string("/list"));
     send_fragments(&mut client, &list, &[1, 1, 1, 2]);
-    let response = until_packet(&mut client, 2, |body| {
-        body.windows(10).any(|window| window == b"Online (1)")
-    });
-    assert!(String::from_utf8_lossy(&response).contains("RustTester"));
+    let response = until_packet(&mut client, 2, |body| has_utf16(body, "Online (1)"));
+    assert!(has_utf16(&response, "RustTester"));
     send_fragments(&mut client, &frame(1, &mc_string("/help")), &[1, 2]);
     until_packet(&mut client, 2, |body| {
-        body.windows(14).any(|w| w == b"Commands page ") // paginated /help header from #524
+        has_utf16(body, "Commands page ") // paginated /help header from #524
     });
 
     // Dig a grass block. Placement is denied until the Creative action has
@@ -1228,10 +1207,8 @@ fn native_1710_protocol5_whitelist_movement_multiplayer_and_save_roundtrip() {
     // Wait for a later packet response as a protocol-order barrier. Without
     // it this test can close TCP before the server has polled the final move.
     mover.write_all(&frame(1, &mc_string("/list"))).unwrap();
-    let list = until_packet(&mut mover, 2, |body| {
-        body.windows(10).any(|window| window == b"Online (1)")
-    });
-    assert!(String::from_utf8_lossy(&list).contains("Positioner"));
+    let list = until_packet(&mut mover, 2, |body| has_utf16(body, "Online (1)"));
+    assert!(has_utf16(&list, "Positioner"));
     drop(mover);
     server.wait_idle();
     await_file(&server.directory.join("players/positioner.dat"));
@@ -1256,9 +1233,7 @@ fn native_1710_protocol5_whitelist_movement_multiplayer_and_save_roundtrip() {
     alice
         .write_all(&frame(1, &mc_string("hello from Rust")))
         .unwrap();
-    until_packet(&mut bob, 2, |b| {
-        b.windows(15).any(|w| w == b"hello from Rust")
-    });
+    until_packet(&mut bob, 2, |b| has_utf16(b, "hello from Rust"));
     drop(alice);
     until_packet(&mut bob, 0x13, |b| {
         b.len() >= 5 && i32::from_be_bytes(b[1..5].try_into().unwrap()) == alice_id
@@ -1375,7 +1350,7 @@ fn reg123_status_ping_keeps_signed_tokens_isolated_between_sessions() {
         let (id, response) = receive(client);
         assert_eq!(id, 0);
         let mut cursor = Cursor::new(&response);
-        let _: Value = serde_json::from_str(cursor.read_string(65536).unwrap()).unwrap();
+        let _: Value = serde_json::from_str(&cursor.read_string(65536).unwrap()).unwrap();
         cursor.finish().unwrap();
     }
 
@@ -2237,11 +2212,18 @@ fn native_furnace_protocol5_gui_fuel_and_20tps_smelting() {
     open.extend_from_slice(&[8, 8, 8]);
     alice.write_all(&frame(8, &open)).unwrap();
     let opened = until_packet(&mut alice, 0x2d, |p| p.first() == Some(&1));
-    // 1.7.10 Open Window: id, numeric type 2, UTF-8 title, slots, title flag.
-    assert_eq!(
-        opened,
-        [1, 2, 7, b'F', b'u', b'r', b'n', b'a', b'c', b'e', 3, 1]
+    // 1.7.10 Open Window: id, numeric type 2, varshort UTF-16BE title,
+    // slots, title flag.
+    let mut expected_open = vec![1, 2];
+    expected_open.extend_from_slice(&14u16.to_be_bytes());
+    expected_open.extend_from_slice(
+        &"Furnace"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<u8>>(),
     );
+    expected_open.extend_from_slice(&[3, 1]);
+    assert_eq!(opened, expected_open);
     until_packet(&mut alice, 0x30, |p| p.starts_with(&[1, 0, 39]));
     for property in 0..3u8 {
         until_packet(&mut alice, 0x31, |p| {
@@ -3246,7 +3228,7 @@ fn check_normal_server_throw(action: u8, drop_count: u8, expected_slot: &[u8]) {
         .write_all(b"/stop\n")
         .unwrap();
     let reason = until_packet(&mut client, 0x40, |_| true);
-    assert!(String::from_utf8_lossy(&reason).contains("Server shutting down"));
+    assert!(has_utf16(&reason, "Server shutting down"));
     let deadline = Instant::now() + Duration::from_secs(25);
     let exit = loop {
         if let Some(exit) = server.process.try_wait().unwrap() {
@@ -3825,7 +3807,7 @@ fn native_protocol5_eight_player_admission_full_and_reconnect() {
     let (packet_id, response) = receive(&mut ninth);
     assert_eq!(packet_id, 0, "ninth player must not enter Play state");
     assert!(
-        String::from_utf8_lossy(&response).contains("Server is full"),
+        has_utf16(&response, "Server is full"),
         "ninth player was rejected for the wrong reason: {response:?}"
     );
     drop(ninth);
@@ -3950,7 +3932,7 @@ fn minecart_dismount_is_safe_in_both_modes_and_restart_preserves_position_invent
             id != 0x0e || !is_cart_spawn(&body),
             "forged held-item snapshot spawned a minecart"
         );
-        if id == 2 && body.windows(10).any(|window| window == b"Online (1)") {
+        if id == 2 && has_utf16(&body, "Online (1)") {
             barrier_seen = true;
             break;
         }
@@ -4174,8 +4156,11 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
     let opened = until_packet(&mut client, 0x2d, |p| p.len() >= 13 && p[1] == 6);
     let window = opened[0];
     assert_eq!(
-        &opened[2..12],
-        &[8, b'V', b'i', b'l', b'l', b'a', b'g', b'e', b'r', 3]
+        &opened[2..21],
+        &[
+            0, 16, // varshort byte length
+            0, b'V', 0, b'i', 0, b'l', 0, b'l', 0, b'a', 0, b'g', 0, b'e', 0, b'r', 3,
+        ][..]
     );
     let list = until_packet(&mut client, 0x6a, |p| p.len() == 26 && p[0] == window);
     assert_eq!(&list[1..9], &[0, 0, 0, 0, 0, 2, 0, 1]);
@@ -4372,14 +4357,15 @@ fn native_1710_horse_inventory_opens_equips_shares_and_never_dupes() {
     ride_inventory.push(4); // C0B action 4
     ride_inventory.extend_from_slice(&0i32.to_be_bytes());
     client.write_all(&frame(11, &ride_inventory)).unwrap();
-    let opened = until_packet(&mut client, 0x2d, |p| p.len() == 14 && p[1] == 11);
+    // [win, kind 11, varshort 10, "Horse" UTF-16BE, slots 2, flag 1, int] = 20.
+    let opened = until_packet(&mut client, 0x2d, |p| p.len() == 20 && p[1] == 11);
     let window = opened[0];
     assert_eq!(
-        &opened[2..10],
-        &[5, b'H', b'o', b'r', b's', b'e', 2, 1],
+        &opened[2..16],
+        &[0, 10, 0, b'H', 0, b'o', 0, b'r', 0, b's', 0, b'e', 2, 1][..],
         "type 11 title 'Horse' and the 2-slot unchested storage length"
     );
-    assert_eq!(&opened[10..14], &horse.to_be_bytes());
+    assert_eq!(&opened[16..20], &horse.to_be_bytes());
     let items = until_packet(&mut client, 0x30, |p| p[0] == window);
     assert_eq!(&items[1..3], &(2u16 + 36).to_be_bytes());
     assert!(items.windows(6).any(|e| e == [1, 73, 1, 0, 0, 0])); // saddle 329
@@ -4428,10 +4414,11 @@ fn native_1710_horse_inventory_opens_equips_shares_and_never_dupes() {
     // opens the 17-slot window for the first viewer.
     select_slot(&mut client, 3);
     interact(&mut client, donkey);
-    let opened2 = until_packet(&mut client, 0x2d, |p| p.len() == 14 && p[1] == 11);
+    // [win, kind 11, varshort 10, "Horse" UTF-16BE, slots 17, flag 1, int] = 20.
+    let opened2 = until_packet(&mut client, 0x2d, |p| p.len() == 20 && p[1] == 11);
     let window2 = opened2[0];
-    assert_eq!(opened2[8], 17, "chested storage length");
-    assert_eq!(&opened2[10..14], &donkey.to_be_bytes());
+    assert_eq!(opened2[14], 17, "chested storage length");
+    assert_eq!(&opened2[16..20], &donkey.to_be_bytes());
     until_packet(&mut client, 0x30, |p| {
         p[0] == window2 && p[1..3] == (17u16 + 36).to_be_bytes()
     });
@@ -4450,7 +4437,7 @@ fn native_1710_horse_inventory_opens_equips_shares_and_never_dupes() {
     // (late openers read the shared store, never a cached copy).
     let (mut peer, _, _) = server.join("TwinBeta");
     interact(&mut peer, donkey);
-    let opened3 = until_packet(&mut peer, 0x2d, |p| p.len() == 14 && p[1] == 11);
+    let opened3 = until_packet(&mut peer, 0x2d, |p| p.len() == 20 && p[1] == 11);
     let window3 = opened3[0];
     until_packet(&mut peer, 0x30, |p| {
         p[0] == window3 && slot_at(p, 2) == Some((276, 1))
@@ -5379,7 +5366,7 @@ fn protocol5_replay_jump_trace_reports_server_position_and_health() {
     let mut barrier_observed = false;
     for _ in 0..MAX_PACKETS {
         let (id, body) = replay_receive(&mut client, &mut log, None);
-        if id == 2 && body.windows(10).any(|chunk| chunk == b"Online (1)") {
+        if id == 2 && has_utf16(&body, "Online (1)") {
             barrier_observed = true;
             break;
         }
@@ -5820,4 +5807,10 @@ fn survival_beacon_activates_once_consuming_payment_and_break_clears_sidecar() {
     client.write_all(&frame(13, &[1])).unwrap();
     drop(client);
     server.wait_idle();
+}
+
+/// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
+fn has_utf16(body: &[u8], marker: &str) -> bool {
+    let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    body.windows(needle.len()).any(|w| w == needle)
 }

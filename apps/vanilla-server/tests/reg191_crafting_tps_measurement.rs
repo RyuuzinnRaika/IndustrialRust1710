@@ -295,7 +295,7 @@ fn status(port: u16) -> io::Result<(Value, Duration)> {
         ));
     }
     let mut reader = Cursor::new(body);
-    let json: Value = serde_json::from_str(reader.read_string(32768)?)
+    let json: Value = serde_json::from_str(&reader.read_string(32768)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let token: i64 = 0x1020_3040_5060_7080;
     socket.write_all(&packet(1, &token.to_be_bytes()))?;

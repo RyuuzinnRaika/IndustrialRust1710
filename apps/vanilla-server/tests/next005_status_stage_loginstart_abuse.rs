@@ -200,7 +200,7 @@ fn expect_status_json(port: u16) {
     let mut payload = Cursor::new(&frame);
     assert_eq!(payload.read_varint().unwrap(), 0);
     let response: Value =
-        serde_json::from_str(payload.read_string(32768).unwrap()).expect("status JSON");
+        serde_json::from_str(&payload.read_string(32768).unwrap()).expect("status JSON");
     assert_eq!(response["version"]["protocol"], 5);
     drop(socket);
 }

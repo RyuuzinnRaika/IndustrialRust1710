@@ -126,7 +126,7 @@ fn status_probe(port: u16) -> io::Result<()> {
         ));
     }
     let mut parser = Cursor::new(body);
-    let response: Value = serde_json::from_str(parser.read_string(32768)?)
+    let response: Value = serde_json::from_str(&parser.read_string(32768)?)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     parser.finish()?;
     if response["version"]["protocol"] != 5 {
