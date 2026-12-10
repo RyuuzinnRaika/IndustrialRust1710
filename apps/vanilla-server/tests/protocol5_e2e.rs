@@ -5810,6 +5810,92 @@ fn survival_beacon_activates_once_consuming_payment_and_break_clears_sidecar() {
 }
 
 /// Does the frame body contain the given text as UTF-16BE units (1.7.10 wire strings)?
+// ==== A1/A3: command block (block 137) permission boundaries =================================
+// This server grants operator authority only to a Mojang-session-verified UUID
+// (online mode), and the online login path fail-closes without a session
+// server, so no raw TCP client here can be an operator (same documented
+// constraint as audit1318_spawn_protection_square.rs). The op-2 happy path
+// (creative GUI open, MC|AdvCdm save, redstone execution) is pinned in the
+// unit/world suites (src/command_blocks.rs, src/world.rs and game_rules);
+// here it is NOT_RUN. Raw TCP CAN prove the security boundary: an offline
+// username must never place a command block or persist a command into one.
+
+#[test]
+fn next_a13_offline_player_cannot_place_a_command_block() {
+    // Slot 36 is hotbar index 0, the held slot of the seeded inventory.
+    let server = NativeServer::start_with_mode_and_items(false, &[(36, 137)]);
+    let (mut socket, _, position) = server.join("RustTester");
+    let x = position[0].floor() as i32 + 3;
+    let y = position[1].floor() as i32 - 1;
+    let z = position[2].floor() as i32;
+    let mut place = Vec::new();
+    place.extend_from_slice(&x.to_be_bytes());
+    place.push(y as u8);
+    place.extend_from_slice(&z.to_be_bytes());
+    place.push(1); // face: top of the clicked block
+                   // The held-item snapshot is untrusted but must be a valid envelope.
+    place.extend_from_slice(&137i16.to_be_bytes());
+    place.push(1); // count
+    place.extend_from_slice(&0i16.to_be_bytes()); // damage
+    place.push(0); // NBT: single TAG_End byte
+    place.extend_from_slice(&[8, 8, 8]); // cursor
+    socket.write_all(&frame(8, &place)).unwrap();
+    until_packet(&mut socket, 2, |b| {
+        has_utf16(b, "permission to place a command block")
+    });
+    // The server answers with the authoritative unchanged cell, never 137.
+    until_packet(&mut socket, 0x23, |b| {
+        b.len() >= 11
+            && i32::from_be_bytes(b[..4].try_into().unwrap()) == x
+            && b[4] == (y + 1) as u8
+            && i32::from_be_bytes(b[5..9].try_into().unwrap()) == z
+            && !block_change_is(b, (y + 1) as u8, 137)
+    });
+    drop(socket);
+    server.wait_idle();
+    assert!(
+        !server.directory.join("flat.command-blocks.json").exists(),
+        "a refused placement must never create command block storage"
+    );
+}
+
+#[test]
+fn next_a13_offline_player_cannot_save_a_command_block() {
+    let server = NativeServer::start();
+    let (mut socket, _, position) = server.join("RustTester");
+    // A perfectly well-formed MC|AdvCdm save (mode 0 block + PacketBuffer
+    // string + TrackOutput byte) still requires verified operator level >= 2.
+    let x = position[0].floor() as i32;
+    let y = position[1].floor() as i32;
+    let z = position[2].floor() as i32;
+    let command = "time set 6000";
+    let mut payload = vec![0u8];
+    payload.extend_from_slice(&x.to_be_bytes());
+    payload.extend_from_slice(&y.to_be_bytes());
+    payload.extend_from_slice(&z.to_be_bytes());
+    payload.extend_from_slice(&(command.len() as u16).to_be_bytes());
+    payload.extend_from_slice(command.as_bytes());
+    payload.push(1);
+    let mut body = mc_string("MC|AdvCdm");
+    body.extend_from_slice(&(payload.len() as i16).to_be_bytes());
+    body.extend_from_slice(&payload);
+    socket.write_all(&frame(23, &body)).unwrap();
+    until_packet(&mut socket, 2, |b| {
+        has_utf16(b, "permission to edit this command block")
+    });
+    // The refusal must not disturb the session: chat still round-trips.
+    socket
+        .write_all(&frame(1, &mc_string("A13STILLALIVE")))
+        .unwrap();
+    until_packet(&mut socket, 2, |b| has_utf16(b, "A13STILLALIVE"));
+    drop(socket);
+    server.wait_idle();
+    assert!(
+        !server.directory.join("flat.command-blocks.json").exists(),
+        "a refused MC|AdvCdm save must never create command block storage"
+    );
+}
+
 fn has_utf16(body: &[u8], marker: &str) -> bool {
     let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
     body.windows(needle.len()).any(|w| w == needle)

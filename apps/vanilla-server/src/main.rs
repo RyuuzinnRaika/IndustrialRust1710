@@ -14,6 +14,7 @@ mod brewing;
 mod chests;
 mod chunk_pipeline;
 mod clock;
+mod command_blocks;
 mod command_completion;
 mod commands;
 mod crafting;
@@ -94,6 +95,7 @@ use beacon::{Beacon, Beacons, Position as BeaconPosition};
 use brewing::{Brewer, Brewers, Position as BrewerPosition};
 use chests::{Chests, Position as ChestPosition};
 use clock::Clock;
+use command_blocks::CommandBlocks;
 use commands::PublicCommand;
 use death_log::{DeathCause, DeathRecord, FatalHit};
 use decorations::Decorations;
@@ -1772,6 +1774,8 @@ struct PlayerSession<'a> {
     hopper_path: &'a Path,
     devices: &'a Mutex<Devices>,
     device_path: &'a Path,
+    command_blocks: &'a Mutex<CommandBlocks>,
+    command_block_path: &'a Path,
     brewers: &'a Mutex<Brewers>,
     brewer_path: &'a Path,
     beacons: &'a Mutex<Beacons>,
@@ -1940,6 +1944,8 @@ fn play(
         hopper_path,
         devices,
         device_path,
+        command_blocks,
+        command_block_path,
         brewers,
         brewer_path,
         beacons,
@@ -6740,6 +6746,38 @@ fn play(
                     }
                     continue;
                 }
+                // A1/A3: Command block GUI. Vanilla 1.7.10 requires the
+                // creative capability plus permission level 2 to open the
+                // editor; project policy additionally requires a *verified*
+                // operator (documented stricter deviation, docs/28 A3).
+                if (0..=5).contains(&face)
+                    && world::in_bounds(x, y, z)
+                    && near(location, x, y, z)
+                    && world
+                        .lock()
+                        .map_err(|_| bad("world mutex poisoned"))?
+                        .get(x, y, z)
+                        >> 4
+                        == command_blocks::COMMAND_BLOCK_ID
+                {
+                    if survival || administration.operator_level(name, verified_uuid)? < 2 {
+                        as_chat(s, "You do not have permission to edit this command block.")?;
+                    } else {
+                        let position = (x, y, z);
+                        let stored = command_blocks
+                            .lock()
+                            .map_err(|_| bad("command block lock poisoned"))?;
+                        let body = command_blocks::gui_packet(
+                            position,
+                            stored.command_block(position).as_ref(),
+                        )?;
+                        drop(stored);
+                        // S35 action 2 makes a creative 1.7.10 client open
+                        // GuiCommandBlock with the stored command prefilled.
+                        send(s, 0x35, &body)?;
+                    }
+                    continue;
+                }
                 if (0..=5).contains(&face)
                     && world::in_bounds(x, y, z)
                     && near(location, x, y, z)
@@ -7419,7 +7457,23 @@ fn play(
                                 metadata,
                                 &peers,
                             );
-                            if (world::is_placeable(block_id) || block_id == 61)
+                            // A1/A3: command blocks place only in creative for a
+                            // verified level-2 operator (stricter than vanilla
+                            // 1.7.10, which gates placement not at all).
+                            let command_block_allowed = block_id
+                                == command_blocks::COMMAND_BLOCK_ID
+                                && !survival
+                                && administration.operator_level(name, verified_uuid)? >= 2;
+                            if block_id == command_blocks::COMMAND_BLOCK_ID
+                                && !command_block_allowed
+                            {
+                                // A1/A3: the block never enters the world, and the
+                                // refusal is visible instead of a silent echo.
+                                as_chat(s, "You do not have permission to place a command block.")?;
+                            }
+                            if (world::is_placeable(block_id)
+                                || block_id == 61
+                                || command_block_allowed)
                                 && w.can_support(nx, ny, nz, (block_id << 4) | metadata)
                                 && block_id != 7
                                 && (block_id != 131 || (2..=5).contains(&face))
@@ -8869,6 +8923,50 @@ fn play(
                 {
                     send(s, 0x2f, &inventory.set_slot(inventory.held_slot())?)?;
                     send(s, 0x30, &inventory.window_items())?;
+                } else if channel == "MC|AdvCdm" {
+                    // A1/A3: GuiCommandBlock save. Same permission model as
+                    // GUI open: creative plus verified operator level >= 2.
+                    // Minecart command blocks (mode 1) have no entity backing
+                    // on this server and fail visibly, not silently.
+                    if survival || administration.operator_level(name, verified_uuid)? < 2 {
+                        as_chat(s, "You do not have permission to edit this command block.")?;
+                    } else {
+                        match command_blocks::parse_advcdm(payload) {
+                            Err(error) => {
+                                as_chat(s, &format!("Invalid command block update: {error}"))?;
+                            }
+                            Ok(command_blocks::AdvCdm::Minecart { .. }) => {
+                                as_chat(s, "Minecart command blocks are not supported.")?;
+                            }
+                            Ok(command_blocks::AdvCdm::Block {
+                                position,
+                                command,
+                                track_output,
+                            }) => {
+                                let present = world
+                                    .lock()
+                                    .map_err(|_| bad("world mutex poisoned"))?
+                                    .get(position.0, position.1, position.2)
+                                    >> 4
+                                    == command_blocks::COMMAND_BLOCK_ID;
+                                if !present {
+                                    as_chat(s, "That command block is no longer present.")?;
+                                } else {
+                                    let mut stored = command_blocks
+                                        .lock()
+                                        .map_err(|_| bad("command block lock poisoned"))?;
+                                    // Success closes the client GUI silently,
+                                    // like vanilla; failures must stay visible.
+                                    if let Err(error) = stored
+                                        .set_command(position, &command, track_output)
+                                        .and_then(|()| stored.save(command_block_path))
+                                    {
+                                        as_chat(s, &format!("Could not save command: {error}"))?;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // Other packets are not trusted inventory or world mutations.
@@ -9001,6 +9099,8 @@ struct ServerContext {
     hopper_path: Arc<PathBuf>,
     devices: Arc<Mutex<Devices>>,
     device_path: Arc<PathBuf>,
+    command_blocks: Arc<Mutex<CommandBlocks>>,
+    command_block_path: Arc<PathBuf>,
     brewers: Arc<Mutex<Brewers>>,
     brewer_path: Arc<PathBuf>,
     beacons: Arc<Mutex<Beacons>>,
@@ -9072,6 +9172,8 @@ fn handle(
         hopper_path,
         devices,
         device_path,
+        command_blocks,
+        command_block_path,
         brewers,
         brewer_path,
         beacons,
@@ -9458,6 +9560,8 @@ fn handle(
                 hopper_path: &hopper_path,
                 devices: &devices,
                 device_path: &device_path,
+                command_blocks: &command_blocks,
+                command_block_path: &command_block_path,
                 brewers: &brewers,
                 brewer_path: &brewer_path,
                 beacons: &beacons,
@@ -11393,6 +11497,10 @@ fn main() -> io::Result<()> {
     let hoppers = Arc::new(Mutex::new(Hoppers::load(&hopper_path)?));
     let device_path = Arc::new(Devices::location(&world_path));
     let devices = Arc::new(Mutex::new(Devices::load(&device_path)?));
+    let command_block_path = Arc::new(command_blocks::CommandBlocks::location(&world_path));
+    let command_blocks = Arc::new(Mutex::new(command_blocks::CommandBlocks::load(
+        &command_block_path,
+    )?));
     let brewer_path = Arc::new(Brewers::location(&world_path));
     let brewers = Arc::new(Mutex::new(Brewers::load(&brewer_path)?));
     let beacon_path = Arc::new(Beacons::location(&world_path));
@@ -11496,6 +11604,15 @@ fn main() -> io::Result<()> {
     let ejection_furnace_file = Arc::clone(&furnace_path);
     let ejection_brewers = Arc::clone(&brewers);
     let ejection_brewer_file = Arc::clone(&brewer_path);
+    let tick_command_blocks = Arc::clone(&command_blocks);
+    let tick_command_blocks_file = Arc::clone(&command_block_path);
+    let tick_game_rules = Arc::clone(&world_rules);
+    let tick_administration = Arc::clone(&administration);
+    let tick_difficulty_state = Arc::clone(&shared_difficulty);
+    let tick_dimension = world
+        .lock()
+        .map_err(|_| bad("world mutex poisoned"))?
+        .dimension();
     let tick_shutdown = Arc::clone(&shutdown);
     let tick_thread = thread::spawn(move || {
         let mut telemetry =
@@ -11614,6 +11731,9 @@ fn main() -> io::Result<()> {
                 gravity_world.set_raining(weather.0);
                 gravity_world.set_thundering(weather.1);
                 gravity_world.set_day_time(furnace_clock.day_time());
+                // A1/A3: command block executions are collected across the
+                // catch-up steps and run once the world lock is released.
+                let mut command_block_firings: Vec<(i32, i32, i32)> = Vec::new();
                 for _ in 0..steps {
                     // A /stop request must not replay up to twenty expensive
                     // catch-up ticks (including queued TNT detonations) while
@@ -11756,6 +11876,14 @@ fn main() -> io::Result<()> {
                             // redo-journaled before either state is published.
                             for pos in gravity_world.drain_device_activations() {
                                 let state = gravity_world.get(pos.0, pos.1, pos.2);
+                                if state >> 4 == command_blocks::COMMAND_BLOCK_ID {
+                                    // A1/A3: execute after the world lock is
+                                    // released so admin commands may re-lock it.
+                                    if state & 1 != 0 {
+                                        command_block_firings.push(pos);
+                                    }
+                                    continue;
+                                }
                                 if !matches!(state >> 4, 23 | 158) || state & 8 == 0 {
                                     continue;
                                 }
@@ -12244,7 +12372,75 @@ fn main() -> io::Result<()> {
                 for (cx, cz) in gravity_world.drain_light_chunks(32) {
                     furnace_hub.broadcast(chunk_relight_event(cx, cz));
                 }
+                // A1/A3: forget stored command data whose block was mined,
+                // setblock-replaced or explosion-removed. Holds the world
+                // lock first, matching the session lock order.
+                {
+                    let mut stored = match tick_command_blocks.lock() {
+                        Ok(value) => value,
+                        Err(_) => return,
+                    };
+                    if !stored.is_empty() && !stored.prune_missing(&gravity_world).is_empty() {
+                        if let Err(error) = stored.save(&tick_command_blocks_file) {
+                            eprintln!("COMMAND BLOCK PRUNE STORAGE ERROR: {error}");
+                        }
+                    }
+                }
                 drop(gravity_world);
+                // A1/A3: execute command blocks that received power this
+                // tick. Vanilla 1.7.10 runs each block once per rising edge
+                // (chain and repeating blocks are 1.8+). Project-policy
+                // deviation: commands run at operator level 2, so a stored
+                // block can never escalate to /op, /ban or /save paths.
+                for (x, y, z) in command_block_firings {
+                    let entry = match tick_command_blocks.lock() {
+                        Ok(value) => value.command_block((x, y, z)),
+                        Err(_) => return,
+                    };
+                    let Some(block) = entry else { continue };
+                    let mut command = block.command.trim().to_string();
+                    if command.is_empty() {
+                        continue;
+                    }
+                    if !command.starts_with('/') {
+                        command.insert(0, '/');
+                    }
+                    let services = PlayerAdminServices {
+                        hub: &furnace_hub,
+                        world: &furnace_world,
+                        world_path: &furnace_world_path,
+                        clock: &furnace_clock,
+                        administration: &tick_administration,
+                        hardcore,
+                        dimension: tick_dimension,
+                        mobs: &tnt_mobs,
+                        ground_items: &leaf_drops,
+                        ground_path: &leaf_drops_file,
+                        root_world_path: &furnace_world_path,
+                        game_rules: &tick_game_rules,
+                        difficulty_state: &tick_difficulty_state,
+                    };
+                    let result = run_player_admin_command(&command, 2, &services, &block.name);
+                    let (success, output) = match &result {
+                        Ok(message) => (true, message.clone()),
+                        Err(error) => (false, error.to_string()),
+                    };
+                    if let Ok(mut stored) = tick_command_blocks.lock() {
+                        stored.record_execution((x, y, z), success, Some(&output));
+                        if let Err(error) = stored.save(&tick_command_blocks_file) {
+                            eprintln!("COMMAND BLOCK STORAGE ERROR: {error}");
+                        }
+                    }
+                    let announce = tick_game_rules
+                        .lock()
+                        .map(|rules| rules.command_block_output())
+                        .unwrap_or(true);
+                    if announce {
+                        if let Ok(event) = chat_event(&format!("[{}] {output}", block.name)) {
+                            furnace_hub.broadcast(event);
+                        }
+                    }
+                }
                 telemetry.record(
                     worker_started.elapsed(),
                     steps,
@@ -12620,6 +12816,8 @@ fn main() -> io::Result<()> {
         let hopper_file = Arc::clone(&hopper_path);
         let device_storage = Arc::clone(&devices);
         let device_file = Arc::clone(&device_path);
+        let command_storage = Arc::clone(&command_blocks);
+        let command_file = Arc::clone(&command_block_path);
         let brewer_storage = Arc::clone(&brewers);
         let brewer_file = Arc::clone(&brewer_path);
         let beacon_storage = Arc::clone(&beacons);
@@ -12662,6 +12860,8 @@ fn main() -> io::Result<()> {
                     hopper_path: hopper_file,
                     devices: device_storage,
                     device_path: device_file,
+                    command_blocks: command_storage,
+                    command_block_path: command_file,
                     brewers: brewer_storage,
                     brewer_path: brewer_file,
                     beacons: beacon_storage,

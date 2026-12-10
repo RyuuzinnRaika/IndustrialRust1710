@@ -26,6 +26,9 @@ pub struct GameRules {
     // Absent in older saves: match the vanilla 1.7.10 default.
     #[serde(rename = "showDeathMessages", default = "default_enabled")]
     show_death_messages: bool,
+    // A1/A3: gates command block result broadcast, like vanilla 1.7.10.
+    #[serde(rename = "commandBlockOutput", default = "default_enabled")]
+    command_block_output: bool,
 }
 
 impl Default for GameRules {
@@ -36,6 +39,7 @@ impl Default for GameRules {
             keep_inventory: false,
             mob_spawning: true,
             show_death_messages: true,
+            command_block_output: true,
         }
     }
 }
@@ -74,6 +78,7 @@ impl GameRules {
             "keepInventory" => Some(self.keep_inventory),
             "doMobSpawning" => Some(self.mob_spawning),
             "showDeathMessages" => Some(self.show_death_messages),
+            "commandBlockOutput" => Some(self.command_block_output),
             _ => None,
         }
     }
@@ -90,6 +95,9 @@ impl GameRules {
     pub fn show_death_messages(self) -> bool {
         self.show_death_messages
     }
+    pub fn command_block_output(self) -> bool {
+        self.command_block_output
+    }
 
     pub fn set(&mut self, key: &str, value: bool) -> io::Result<()> {
         match key {
@@ -97,6 +105,7 @@ impl GameRules {
             "keepInventory" => self.keep_inventory = value,
             "doMobSpawning" => self.mob_spawning = value,
             "showDeathMessages" => self.show_death_messages = value,
+            "commandBlockOutput" => self.command_block_output = value,
             _ => {
                 return Err(io::Error::new(
                     ErrorKind::InvalidInput,
@@ -148,11 +157,13 @@ mod tests {
         assert_eq!(rules.get("doDaylightCycle"), Some(true));
         assert_eq!(rules.get("doMobSpawning"), Some(true));
         assert_eq!(rules.get("showDeathMessages"), Some(true));
+        assert_eq!(rules.get("commandBlockOutput"), Some(true));
         assert!(rules.set("missing", true).is_err());
         rules.set("keepInventory", true).unwrap();
         rules.set("doDaylightCycle", false).unwrap();
         rules.set("doMobSpawning", false).unwrap();
         rules.set("showDeathMessages", false).unwrap();
+        rules.set("commandBlockOutput", false).unwrap();
         rules.save(&path).unwrap();
         assert_eq!(GameRules::load(&path).unwrap(), rules);
         // Migration: old version-1 worlds must retain vanilla natural spawning.
@@ -163,6 +174,7 @@ mod tests {
         .unwrap();
         assert!(GameRules::load(&path).unwrap().mob_spawning());
         assert!(GameRules::load(&path).unwrap().show_death_messages());
+        assert!(GameRules::load(&path).unwrap().command_block_output());
         fs::write(
             &path,
             br#"{"version":1,"doDaylightCycle":"false","keepInventory":true}"#,

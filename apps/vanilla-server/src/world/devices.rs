@@ -835,6 +835,15 @@ impl World {
                         changes.insert((x, y as u8, z), current ^ 8);
                     }
                 }
+                137 => {
+                    // Vanilla BlockCommandBlock keeps the previous power level
+                    // in metadata bit 0 and triggers only on a rising edge.
+                    // block_tick turns that edge into a queued execution.
+                    let powered = self.powered_near(x, y, z);
+                    if powered != (current & 1 != 0) {
+                        changes.insert((x, y as u8, z), current ^ 1);
+                    }
+                }
                 27 | 157 => {
                     let powered = self.rail_powered(x, y, z, current >> 4);
                     if powered != (current & 8 != 0) {

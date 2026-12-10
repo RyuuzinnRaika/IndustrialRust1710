@@ -243,6 +243,7 @@ pub fn complete(text: &str, op_level: u8, online: &[String]) -> Vec<String> {
                     "doDaylightCycle",
                     "doMobSpawning",
                     "showDeathMessages",
+                    "commandBlockOutput",
                 ],
             ),
             ("/gamerule", 2) => add(&mut found, prefix, &["true", "false"]),

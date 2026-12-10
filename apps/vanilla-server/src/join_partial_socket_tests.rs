@@ -44,6 +44,8 @@ fn context(root: &Path) -> ServerContext {
         hopper_path: Arc::new(root.join("hoppers.json")),
         devices: Arc::new(Mutex::new(Devices::default())),
         device_path: Arc::new(root.join("devices.json")),
+        command_blocks: Arc::new(Mutex::new(CommandBlocks::default())),
+        command_block_path: Arc::new(root.join("command-blocks.json")),
         brewers: Arc::new(Mutex::new(Brewers::default())),
         brewer_path: Arc::new(root.join("brewers.json")),
         beacons: Arc::new(Mutex::new(Beacons::default())),

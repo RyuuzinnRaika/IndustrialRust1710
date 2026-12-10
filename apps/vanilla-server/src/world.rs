@@ -1280,6 +1280,7 @@ impl World {
                     | 93
                     | 94
                     | 131
+                    | 137
                     | 147
                     | 148
                     | 149
@@ -2015,10 +2016,11 @@ impl World {
                 .iter()
                 .filter_map(|(&(x, y, z), &new)| {
                     let old = self.get(x, i32::from(y), z);
-                    (matches!(new >> 4, 23 | 158)
+                    ((matches!(new >> 4, 23 | 158)
                         && new >> 4 == old >> 4
                         && old & 8 == 0
                         && new & 8 != 0)
+                        || (new >> 4 == 137 && old >> 4 == 137 && old & 1 == 0 && new & 1 != 0))
                         .then_some((x, i32::from(y), z))
                 })
                 .collect();
@@ -3076,7 +3078,21 @@ impl World {
             }
             if matches!(
                 block >> 4,
-                23 | 27 | 29 | 33 | 46 | 93 | 94 | 131 | 147 | 148 | 149 | 150 | 151 | 157 | 158
+                23 | 27
+                    | 29
+                    | 33
+                    | 46
+                    | 93
+                    | 94
+                    | 131
+                    | 137
+                    | 147
+                    | 148
+                    | 149
+                    | 150
+                    | 151
+                    | 157
+                    | 158
             ) {
                 world.pending_devices.insert((x, y, z));
             }
@@ -7226,6 +7242,36 @@ mod tests {
         world.update_and_save(&path, -1, 65, 0, 0).unwrap();
         world.block_tick(&path, 64).unwrap();
         assert_eq!(world.get(0, 65, 0) & 8, 0);
+        world.update_and_save(&path, -1, 65, 0, 152 << 4).unwrap();
+        world.block_tick(&path, 64).unwrap();
+        assert_eq!(world.drain_device_activations(), vec![(0, 65, 0)]);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn command_block_fires_once_per_rising_edge() {
+        // Vanilla 1.7.10 BlockCommandBlock: triggered bit 0, execution only
+        // on the rising edge of isBlockIndirectlyGettingPowered.
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-command-block-trigger-{}.irw",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut world = World::new();
+        world.update_and_save(&path, 0, 65, 0, 137 << 4).unwrap();
+        world.block_tick(&path, 64).unwrap();
+        assert!(world.drain_device_activations().is_empty());
+        world.update_and_save(&path, -1, 65, 0, 152 << 4).unwrap();
+        world.block_tick(&path, 64).unwrap();
+        assert_eq!(world.drain_device_activations(), vec![(0, 65, 0)]);
+        for _ in 0..4 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        assert!(world.drain_device_activations().is_empty());
+        assert_eq!(World::load(&path).unwrap().get(0, 65, 0) & 1, 1);
+        world.update_and_save(&path, -1, 65, 0, 0).unwrap();
+        world.block_tick(&path, 64).unwrap();
+        assert_eq!(world.get(0, 65, 0) & 1, 0);
         world.update_and_save(&path, -1, 65, 0, 152 << 4).unwrap();
         world.block_tick(&path, 64).unwrap();
         assert_eq!(world.drain_device_activations(), vec![(0, 65, 0)]);
