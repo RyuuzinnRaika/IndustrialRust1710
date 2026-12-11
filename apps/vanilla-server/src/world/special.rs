@@ -6,6 +6,18 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 
+/// Whether a registered vanilla 1.7.10 block has zero light opacity.
+/// Values were measured from the official JAR's block registry. IDs outside
+/// the known zero-opacity set block the beam. Modded replacements of vanilla
+/// IDs cannot be distinguished and their custom opacity is not modeled.
+fn beacon_sky_transparent(id: u16) -> bool {
+    matches!(id,
+        0 | 6 | 10 | 11 | 20 | 26..=29 | 31..=34 | 36..=40 | 50..=52 | 54 | 55
+        | 59 | 63..=66 | 68..=72 | 75..=78 | 81 | 83 | 85 | 90 | 92..=96
+        | 101 | 102 | 104..=107 | 111 | 113 | 115..=120 | 122 | 127
+        | 130..=132 | 138..=151 | 154 | 157 | 160 | 171 | 175)
+}
+
 /// Primed TNT is an entity and can no longer be mined as a TNT block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PrimedTnt {
@@ -480,16 +492,15 @@ impl World {
 
     /// Returns the number of complete beacon layers (0..=4). Only vanilla
     /// pyramid minerals count as base material (see
-    /// [`crate::beacon::pyramid_level`]) and, like 1.7.10, the beam column
-    /// above the beacon must be transparent: air, glass, stained glass,
-    /// glass panes and stained glass panes only. Any opaque block above
-    /// drops the power to zero without touching the stored selection.
+    /// [`crate::beacon::pyramid_level`]); each vanilla block above must have
+    /// zero light opacity. Modded opacity is not modeled; IDs outside the
+    /// known vanilla zero-opacity set conservatively block it.
     pub fn beacon_level(&self, x: i32, y: i32, z: i32) -> u8 {
         if self.get(x, y, z) >> 4 != 138 {
             return 0;
         }
         for sy in y + 1..=255 {
-            if !matches!(self.get(x, sy, z) >> 4, 0 | 20 | 95 | 102 | 160) {
+            if !beacon_sky_transparent(self.get(x, sy, z) >> 4) {
                 return 0;
             }
         }
@@ -1158,6 +1169,51 @@ mod tests {
         w.update_and_save(&path, 1, 64, 1, state).unwrap();
         assert_eq!(World::load(&path).unwrap().get(1, 64, 1) & 15, 3);
         fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn beacon_sky_access_uses_light_opacity_not_glass_only() {
+        // Official 1.7.10 constructs torch (ID 50) with light opacity 0.
+        let mut w = World::new();
+        w.import_block(0, 70, 0, 138 << 4).unwrap();
+        for x in -1..=1 {
+            for z in -1..=1 {
+                w.import_block(x, 69, z, 42 << 4).unwrap();
+            }
+        }
+        w.import_block(0, 71, 0, 50 << 4).unwrap();
+        assert_eq!(w.beacon_level(0, 70, 0), 1, "torch does not block sky");
+        // Official water block ID 9 has light opacity 3.
+        w.import_block(0, 71, 0, 9 << 4).unwrap();
+        assert_eq!(w.beacon_level(0, 70, 0), 0, "water blocks sky");
+    }
+
+    #[test]
+    fn beacon_zero_opacity_examples_match_official_registry() {
+        // Independent values measured by calling aji.e(id).k() in the
+        // unmodified official 1.7.10 client JAR. Nonzero opacity blocks sky.
+        for (id, transparent) in [
+            (0, true),
+            (6, true),
+            (8, false),
+            (9, false),
+            (10, true),
+            (18, false),
+            (20, true),
+            (30, false),
+            (50, true),
+            (95, true),
+            (102, true),
+            (160, true),
+            (161, false),
+            (171, true),
+            (175, true),
+        ] {
+            assert_eq!(beacon_sky_transparent(id), transparent, "block {id}");
+        }
+        // The JAR registry falls back for unregistered IDs; do not infer mod
+        // behavior from those values.
+        assert!(!beacon_sky_transparent(253));
     }
 
     #[test]
