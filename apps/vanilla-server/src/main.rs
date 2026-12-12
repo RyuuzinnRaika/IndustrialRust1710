@@ -7408,6 +7408,10 @@ fn play(
                                     5 => 1,
                                     _ => 0,
                                 }
+                            } else if block_id == 144 {
+                                // BlockSkull#onBlockPlaced: floor(yaw*4/360 + 0.5) & 3
+                                // body rotation; the type lives in the tile entity.
+                                ((yaw.rem_euclid(360.0) * 4.0 / 360.0).round() as u16) & 3
                             } else if matches!(
                                 block_id,
                                 53 | 67 | 108 | 109 | 114 | 128 | 134 | 135 | 136 | 156 | 163 | 164

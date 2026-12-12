@@ -225,6 +225,10 @@ fn rule(block: u16) -> Option<BlockRule> {
         116 => (5.0, Some(ToolKind::Pickaxe), 0, false, item(116, 0)),
         117 => (0.5, Some(ToolKind::Pickaxe), 0, false, item(379, 0)), // brewing stand
         140 => (0.0, None, 0, false, item(390, 0)),                    // flower pot
+        // Jar anl: hardness 1.0, no tool. Vanilla reads the drop's skull
+        // type from TileEntitySkull; IRW flat has no tile entity, so the
+        // drop is the default skeleton skull (damage 0).
+        144 => (1.0, None, 0, false, item(144, 0)),
         145 => (
             5.0,
             Some(ToolKind::Pickaxe),

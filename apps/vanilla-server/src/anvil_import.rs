@@ -407,6 +407,12 @@ mod tests {
             (60, 78, -42, 5 << 4),
             // A valid 1.7.10 trapped chest must survive the strict self-export roundtrip.
             (1, 64, 1, (146 << 4) | 3),
+            // Track C: the 141-160 window blocks newly admitted to the
+            // registry must round-trip through export and re-import intact.
+            (2, 64, 1, (144 << 4) | 2),
+            (3, 64, 1, 152 << 4),
+            (4, 64, 1, 153 << 4),
+            (5, 64, 1, (160 << 4) | 6),
         ] {
             world.update_and_save(&src, x, y, z, b).unwrap();
         }
@@ -417,6 +423,11 @@ mod tests {
         assert_eq!(import(&snap, &target).unwrap(), (27, 3));
         assert_eq!(fs::read(&target).unwrap(), source_bytes);
         assert_eq!(World::load(&target).unwrap().get(1, 64, 1), (146 << 4) | 3);
+        let recovered = World::load(&target).unwrap();
+        assert_eq!(recovered.get(2, 64, 1), (144 << 4) | 2);
+        assert_eq!(recovered.get(3, 64, 1), 152 << 4);
+        assert_eq!(recovered.get(4, 64, 1), 153 << 4);
+        assert_eq!(recovered.get(5, 64, 1), (160 << 4) | 6);
         assert_eq!(fs::read(&src).unwrap(), source_bytes);
         assert!(import(&snap, &target).is_err());
         assert_eq!(fs::read(&target).unwrap(), source_bytes);
