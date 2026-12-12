@@ -153,6 +153,8 @@ pub(super) fn piston_breakable(block: u16) -> bool {
             | 106 // vines
             | 115 // nether wart
             | 141 | 142 // carrots and potatoes
+            | 144 // skull (non-solid circuits material)
+            | 160 // stained glass pane (glass material)
             | 171 // carpet
             | 175 // double-height plants
     )

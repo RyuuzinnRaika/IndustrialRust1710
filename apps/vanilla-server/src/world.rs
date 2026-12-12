@@ -314,6 +314,10 @@ pub fn is_placeable(block_id: u16) -> bool {
             | 59 // wheat
             | 60 // farmland (via hoe)
             | 27 | 28 | 66 | 157 // rails (powered/detector/normal/activator)
+            | 160 // stained glass pane: connections render client-side; meta is the dye color
+            | 144 // skull (rotation metadata; type is not persisted by IRW)
+            | 152 // block of redstone (emits no light in 1.7.10)
+            | 153 // Nether quartz ore
             | 81 | 83 // cactus and sugar cane
             | 104 | 105 // pumpkin/melon stems
             | 115 // Nether wart
@@ -6806,6 +6810,19 @@ mod tests {
         assert!(is_placeable(8) && is_placeable(10));
         w.import_block(0, 67, 0, 10 << 4).unwrap();
         assert_eq!(w.get(0, 67, 0) >> 4, 10);
+    }
+
+    /// Track C / Anvil 141-160: every block the 1.7.10 jar registers in the
+    /// window must pass the placement and Anvil import gate.
+    #[test]
+    fn anvil_window_registry_covers_every_jar_block_141_to_160() {
+        for id in 141u16..=160 {
+            assert!(is_placeable(id), "jar block {id} must be placeable");
+        }
+        // Out-of-window sentinels the registry must not accidentally admit.
+        assert!(!is_placeable(137)); // command block: separate gated path
+        assert!(!is_placeable(138 + 64)); // high unregistered id stays out
+        assert!(!is_placeable(177)); // banners are tile entities, not blocks
     }
     #[test]
     fn flat_and_bounds() {

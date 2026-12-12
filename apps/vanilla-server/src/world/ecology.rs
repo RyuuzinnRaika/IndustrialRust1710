@@ -62,6 +62,10 @@ impl World {
             6 | 31 | 37 | 38 => plantable(below),
             32 => matches!(below, 12 | 159 | 172), // dead bush on sand/terracotta
             25 | 63 | 84 | 92 | 140 => solid(below),
+            // BlockSkull#canBlockStay: a skull drops when the block beneath
+            // it stops being a full cube. The skull type is a tile entity,
+            // which the strict IRW flat format does not persist.
+            144 => solid(below),
             65 | 68 => {
                 // Ladders and wall signs attach to the four horizontal
                 // faces using their legacy 1.7.10 direction metadata.

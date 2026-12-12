@@ -34,7 +34,20 @@ fn shapes(id: u16, meta: u16) -> Vec<Shape> {
     match id {
         0 | 6 | 8 | 9 | 10 | 11 | 31 | 32 | 37 | 38 | 39 | 40 | 50 | 51 | 55 | 59 | 65 | 66
         | 69 | 70 | 72 | 75 | 76 | 77 | 78 | 83 | 90 | 104 | 105 | 106 | 111 | 115 | 131 | 132
-        | 141 | 142 | 143 | 147 | 148 | 149 | 150 | 151 | 157 | 171 => Vec::new(),
+        | 141 | 142 | 143 | 144 | 147 | 148 | 149 | 150 | 151 | 157 | 171 => Vec::new(),
+        160 => {
+            // 1.7.10 BlockPane#addCollisionBoxesToList central post. The
+            // per-connection side slabs are neighbour-derived and remain
+            // unmodelled by this metadata-only collision table.
+            vec![Shape {
+                x0: 0.4375,
+                x1: 0.5625,
+                y0: 0.0,
+                y1: 1.0,
+                z0: 0.4375,
+                z1: 0.5625,
+            }]
+        }
         29 | 33 if meta & 8 != 0 => {
             // The extended base's final quarter is occupied by the rod.
             // 1.7.10 BlockPistonBase#setBlockBoundsBasedOnState.

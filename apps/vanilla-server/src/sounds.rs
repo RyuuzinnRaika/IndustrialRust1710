@@ -58,6 +58,9 @@ const LADDER: SoundType = SoundType::sample("dig.wood", 1.0, 1.0);
 const ANVIL: SoundType = SoundType::sample("random.anvil_land", 0.3, 1.0);
 /// Slime block reuses the stone sample at an elevated pitch.
 const SLIME: SoundType = SoundType::sample("dig.stone", 1.0, 1.5);
+/// 1.7.10 `soundTypePiston`: the stone sample at pitch 1.5. The jar's
+/// redstone block (152) registration passes exactly this sound field.
+const PISTON: SoundType = SoundType::sample("dig.stone", 1.0, 1.5);
 
 /// The 1.7.10 `SoundType` for a block id. Unknown blocks fall back to the
 /// stone default, matching vanilla's `Block.soundTypeStone` base assignment.
@@ -69,8 +72,9 @@ pub fn sound_type(block_id: u16) -> SoundType {
         12 | 24 => SAND,
         // SoundType.GRAVEL.
         13 | 88 => GRAVEL,
-        // SoundType.GLASS: glass, panes, ice and glowstone.
-        20 | 102 | 79 | 174 | 89 => GLASS,
+        // SoundType.GLASS: glass, panes, ice and glowstone. The 1.7.10 jar
+        // registers 102 and 160 with the same material sound field.
+        20 | 102 | 79 | 160 | 174 | 89 => GLASS,
         // SoundType.CLOTH: wool, carpet and beds. There is no `dig.wool`.
         35 | 171 | 355 => CLOTH,
         // SoundType.SNOW: the layer and the full snow block.
@@ -82,11 +86,16 @@ pub fn sound_type(block_id: u16) -> SoundType {
         // SoundType.SLIME (slime block).
         165 => SLIME,
         // SoundType.WOOD: planks, logs and every wooden fixture, including
-        // the zero-collision torches, signs, buttons and levers, the
+        // the zero-collision torches, signs, levers, the wooden button 143
+        // (the 1.7.10 jar registers `aon`/wooden_button with the wood sound
+        // field while `anx`/stone_button 77 keeps the stone default), the
         // wooden-base repeater and comparator, and the trap chest. The
         // wooden door is 71; 64 is the iron door (stone by default).
-        5 | 17 | 25 | 47 | 50 | 53 | 54 | 58 | 63 | 68 | 69 | 71 | 72 | 75 | 76 | 77 | 84 | 85
-        | 93 | 96 | 107 | 125 | 126 | 146 | 149 => WOOD,
+        5 | 17 | 25 | 47 | 50 | 53 | 54 | 58 | 63 | 68 | 69 | 71 | 72 | 75 | 76 | 84 | 85 | 93
+        | 96 | 107 | 125 | 126 | 143 | 146 | 149 => WOOD,
+        // soundTypePiston ("stone", volume 1.0, pitch 1.5): the redstone
+        // block's registration passes the jar's pitch-elevated stone field.
+        152 => PISTON,
         // SoundType.STONE: stone, ores, bricks, dirt-like, and all metals
         // (Material.IRON reuses SoundType.STONE in 1.7.10).
         _ => STONE,
@@ -199,8 +208,11 @@ mod tests {
         assert_eq!(placement_sound(63), "dig.wood"); // sign post
         assert_eq!(placement_sound(50), "dig.wood"); // torch is wooden
         assert_eq!(placement_sound(93), "dig.wood"); // repeater wooden base
-        assert_eq!(placement_sound(77), "dig.wood"); // wooden button
-        assert_eq!(placement_sound(143), "dig.stone"); // stone button stays stone
+        // The 1.7.10 jar registers `anx` (stone_button 77) with the stone
+        // sound field and `aon` (wooden_button 143) with the wood field.
+        assert_eq!(placement_sound(77), "dig.stone"); // stone button (jar anx)
+        assert_eq!(placement_sound(143), "dig.wood"); // wooden button (jar aon)
+        assert_eq!(placement_sound(160), "step.stone"); // stained glass pane
         assert_eq!(placement_sound(70), "dig.stone"); // stone pressure plate
         assert_eq!(placement_sound(65), "dig.wood"); // ladder
         assert_eq!(placement_sound(145), "random.anvil_land"); // anvil
@@ -219,5 +231,8 @@ mod tests {
         // Slime block: default volume, elevated pitch 1.5 * 0.8 = 1.2.
         assert_eq!(placement_volume(165), 1.0);
         assert_eq!(placement_pitch(165), 1.2);
+        // Redstone block uses the jar's pitch-elevated piston sound field.
+        assert_eq!(placement_volume(152), 1.0);
+        assert_eq!(placement_pitch(152), 1.2);
     }
 }
