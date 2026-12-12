@@ -8,13 +8,23 @@
 #[allow(dead_code)]
 mod add_island;
 #[allow(dead_code)]
+mod add_mushroom_island;
+#[allow(dead_code)]
 mod add_snow;
 #[allow(dead_code)]
 mod biome;
 #[allow(dead_code)]
+mod biome_edge;
+#[allow(dead_code)]
+mod biomes;
+#[allow(dead_code)]
+mod chain;
+#[allow(dead_code)]
 mod deep_ocean;
 #[allow(dead_code)]
 mod edge;
+#[allow(dead_code)]
+mod hills;
 #[allow(dead_code)]
 mod island_zoom;
 #[allow(dead_code)]
@@ -26,7 +36,11 @@ mod river;
 #[allow(dead_code)]
 mod river_mix;
 #[allow(dead_code)]
+mod shore;
+#[allow(dead_code)]
 mod smooth;
+#[allow(dead_code)]
+mod voronoi;
 
 const MULTIPLIER: i64 = 6_364_136_223_846_793_005;
 const ADDEND: i64 = 1_442_695_040_888_963_407;
