@@ -2,11 +2,17 @@
 //! exporter. Arbitrary Minecraft/Forge worlds are *not* supported: importing
 //! them as sparse flat worlds could silently destroy terrain or tile entities.
 //! All bytes are validated before a new IRW1 save can be published.
+use crate::brewing::{Brewer, Brewers};
+use crate::chests::{Chests, CHEST_SLOTS};
+use crate::furnaces::{Furnace, Furnaces};
+use crate::hoppers::{Hoppers, HOPPER_SLOTS};
+use crate::inventory::Stack;
+use crate::legacy_inventory_nbt::{self, SlotItem, TileEntity};
 use crate::world::{self, World};
 use fastnbt::ByteArray;
 use flate2::{read::GzDecoder, read::ZlibDecoder};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
@@ -70,6 +76,192 @@ struct ChunkSection {
     add: Option<ByteArray>,
 }
 
+type Position = (i32, i32, i32);
+
+/// TileEntity contents restored from the snapshot, keyed by absolute block
+/// position. The IRW world file itself has no container storage; these maps
+/// become the native sidecar stores at publish time, so a snapshot written by
+/// `--export-anvil` (which projects sidecars and spawner blocks into chunk
+/// TileEntities) round-trips without silently dropping stored items.
+#[derive(Default)]
+struct Restored {
+    seen: BTreeSet<Position>,
+    chests: BTreeMap<Position, [Option<Stack>; CHEST_SLOTS]>,
+    furnaces: BTreeMap<Position, Furnace>,
+    hoppers: BTreeMap<Position, [Option<Stack>; HOPPER_SLOTS]>,
+    brewers: BTreeMap<Position, Brewer>,
+}
+
+fn reject(reason: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
+}
+
+fn item_to_stack(item: &SlotItem) -> io::Result<Stack> {
+    // The exporter never emits per-item extras; anything unknown here was not
+    // produced by this server and cannot be represented as an IRW stack.
+    if !item.extra.is_empty() {
+        return Err(invalid("unknown item fields cannot be imported"));
+    }
+    let count = u8::try_from(item.count).map_err(|_| invalid("negative tile item count"))?;
+    Ok(Stack {
+        id: item.id,
+        count,
+        damage: item.damage,
+        nbt: item
+            .tag
+            .as_ref()
+            .map(crate::item_nbt::from_value)
+            .transpose()?,
+    })
+}
+
+/// `validate_tiles` already bounds `Slot` per known container capacity and
+/// rejects duplicates; the checks here are defense in depth for this fixed
+/// array conversion.
+fn slots_to_array<const N: usize>(tile: &TileEntity) -> io::Result<[Option<Stack>; N]> {
+    let mut slots: [Option<Stack>; N] = [None; N];
+    let items = tile
+        .items
+        .as_ref()
+        .ok_or_else(|| invalid("container tile entity has no Items list"))?;
+    for item in items {
+        if item.slot < 0 {
+            return Err(invalid("negative tile inventory slot"));
+        }
+        let index = item.slot as usize;
+        if index >= N {
+            return Err(invalid("tile inventory slot exceeds container capacity"));
+        }
+        if slots[index].replace(item_to_stack(item)?).is_some() {
+            return Err(invalid("duplicate tile inventory slot"));
+        }
+    }
+    Ok(slots)
+}
+
+fn nonnegative_short(tile: &TileEntity, field: &str) -> io::Result<u16> {
+    match tile.extra.get(field) {
+        Some(fastnbt::Value::Short(value)) if *value >= 0 => Ok(*value as u16),
+        _ => Err(reject(format!(
+            "tile entity field {field} is missing, typed or negative"
+        ))),
+    }
+}
+
+fn reject_unknown_fields(tile: &TileEntity, allowed: &[&str]) -> io::Result<()> {
+    for field in tile.extra.keys() {
+        if !allowed.contains(&field.as_str()) {
+            return Err(reject(format!(
+                "unknown tile entity field {field} on {}",
+                tile.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Accept exactly the TileEntity kinds this server's exporter writes and
+/// attach them to the freshly imported blocks. Everything else stays rejected:
+/// a tile whose block disagrees would misattribute stored items.
+fn absorb_tile(world: &World, restored: &mut Restored, value: &fastnbt::Value) -> io::Result<()> {
+    let bytes = fastnbt::to_bytes(value).map_err(wrap)?;
+    let tile: TileEntity = fastnbt::from_bytes(&bytes).map_err(wrap)?;
+    let pos = (tile.x, tile.y, tile.z);
+    if !restored.seen.insert(pos) {
+        return Err(reject(format!(
+            "duplicate tile entity position ({}, {}, {})",
+            tile.x, tile.y, tile.z
+        )));
+    }
+    let block = world.get(pos.0, pos.1, pos.2) >> 4;
+    match tile.id.as_str() {
+        // Spawner state lives in the IRW block itself; the vanilla client
+        // needs the projected TileEntity only while the snapshot is read by
+        // other software. Validate the projection matches the block, drop it.
+        "MobSpawner" => {
+            let derived = crate::mobs::dungeon_spawner_entity_id(pos.0, pos.1, pos.2);
+            if tile.items.is_some()
+                || block != 52
+                || !matches!(tile.extra.get("EntityId"),
+                    Some(fastnbt::Value::String(id)) if id == derived)
+            {
+                return Err(invalid(
+                    "MobSpawner tile does not match an IRW spawner block",
+                ));
+            }
+            reject_unknown_fields(
+                &tile,
+                &[
+                    "EntityId",
+                    "Delay",
+                    "MinSpawnDelay",
+                    "MaxSpawnDelay",
+                    "SpawnCount",
+                    "MaxNearbyEntities",
+                    "RequiredPlayerRange",
+                    "SpawnRange",
+                ],
+            )?;
+        }
+        "Chest" => {
+            if !matches!(block, 54 | 146) {
+                return Err(invalid("chest tile does not match a chest block"));
+            }
+            reject_unknown_fields(&tile, &[])?;
+            restored.chests.insert(pos, slots_to_array(&tile)?);
+        }
+        "Furnace" => {
+            if !matches!(block, 61 | 62) {
+                return Err(invalid("furnace tile does not match a furnace block"));
+            }
+            reject_unknown_fields(&tile, &["BurnTime", "CookTime"])?;
+            let burn_left = nonnegative_short(&tile, "BurnTime")?;
+            let cook = nonnegative_short(&tile, "CookTime")?;
+            // 1.7.10 persists only the remaining burn ticks; the IRW total is
+            // set to the remainder so the staged validator keeps its
+            // burn_left <= burn_total invariant.
+            restored.furnaces.insert(
+                pos,
+                Furnace {
+                    slots: slots_to_array(&tile)?,
+                    burn_left,
+                    burn_total: burn_left,
+                    cook,
+                },
+            );
+        }
+        "Hopper" => {
+            if block != 154 {
+                return Err(invalid("hopper tile does not match a hopper block"));
+            }
+            reject_unknown_fields(&tile, &[])?;
+            restored.hoppers.insert(pos, slots_to_array(&tile)?);
+        }
+        // Vanilla 1.7.10 registers the brewing-stand TileEntity as "Cauldron".
+        "Cauldron" => {
+            if block != 117 {
+                return Err(invalid(
+                    "brewing-stand tile does not match a brewing-stand block",
+                ));
+            }
+            reject_unknown_fields(&tile, &["BrewTime"])?;
+            restored.brewers.insert(
+                pos,
+                Brewer {
+                    slots: slots_to_array(&tile)?,
+                    brew_time: nonnegative_short(&tile, "BrewTime")?,
+                },
+            );
+        }
+        other => {
+            return Err(reject(format!(
+                "tile entity type {other} was not produced by this exporter and cannot be imported"
+            )))
+        }
+    }
+    Ok(())
+}
+
 fn bounded_read(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path)?;
     if !meta.file_type().is_file() || meta.len() > max {
@@ -125,7 +317,13 @@ fn region_coords(name: &str) -> io::Result<(i32, i32)> {
     Ok((x, z))
 }
 
-fn decode_chunk(world: &mut World, nbt: &[u8], cx: i32, cz: i32) -> io::Result<()> {
+fn decode_chunk(
+    world: &mut World,
+    restored: &mut Restored,
+    nbt: &[u8],
+    cx: i32,
+    cz: i32,
+) -> io::Result<()> {
     // Shared Minecraft 1.7.10 legacy NBT validation before the strict,
     // self-export-only IRW import conversion below.
     let _ = crate::legacy_nbt::parse_chunk(nbt, cx, cz)?;
@@ -136,11 +334,8 @@ fn decode_chunk(world: &mut World, nbt: &[u8], cx: i32, cz: i32) -> io::Result<(
             "Anvil chunk NBT coordinates do not match region header",
         ));
     }
-    if !chunk.entities.is_empty() || !chunk.tile_entities.is_empty() || !chunk.tile_ticks.is_empty()
-    {
-        return Err(invalid(
-            "entities, tile entities or scheduled ticks cannot be imported",
-        ));
+    if !chunk.entities.is_empty() || !chunk.tile_ticks.is_empty() {
+        return Err(invalid("entities or scheduled ticks cannot be imported"));
     }
     if chunk.sections.len() > 16 {
         return Err(invalid("too many Anvil sections"));
@@ -164,10 +359,13 @@ fn decode_chunk(world: &mut World, nbt: &[u8], cx: i32, cz: i32) -> io::Result<(
             } else {
                 nibble >> 4
             };
-            if (id == 0 && meta != 0) || (id != 0 && !world::is_placeable(id)) {
-                return Err(invalid(
-                    "unsupported block ID or metadata in Anvil snapshot",
-                ));
+            if (id == 0 && meta != 0) || (id != 0 && !world::is_importable(id)) {
+                let y = sy * 16 + (idx / 256) as i32;
+                let z = cz * 16 + ((idx / 16) % 16) as i32;
+                let x = cx * 16 + (idx % 16) as i32;
+                return Err(reject(format!(
+                    "unsupported block ID {id} or metadata {meta} in Anvil snapshot at ({x}, {y}, {z})"
+                )));
             }
             let y = sy * 16 + (idx / 256) as i32;
             let z = cz * 16 + ((idx / 16) % 16) as i32;
@@ -183,6 +381,12 @@ fn decode_chunk(world: &mut World, nbt: &[u8], cx: i32, cz: i32) -> io::Result<(
             "Anvil chunk is missing the mandatory flat ground section",
         ));
     }
+    // Blocks are in place, so tile-to-block checks below see the same state
+    // the exporter validated when it projected sidecars into this chunk.
+    legacy_inventory_nbt::validate_tiles(&chunk.tile_entities, Some((cx, cz)))?;
+    for tile in &chunk.tile_entities {
+        absorb_tile(world, restored, tile)?;
+    }
     Ok(())
 }
 
@@ -190,6 +394,7 @@ fn decode_chunk(world: &mut World, nbt: &[u8], cx: i32, cz: i32) -> io::Result<(
 /// overlapping sectors, forged NBT coordinates and decompression bombs.
 fn read_region(
     world: &mut World,
+    restored: &mut Restored,
     path: &Path,
     rx: i32,
     rz: i32,
@@ -237,16 +442,79 @@ fn read_region(
             let nbt = bounded_decompress(ZlibDecoder::new(body), MAX_CHUNK_NBT)?;
             let cx = rx * 32 + x as i32;
             let cz = rz * 32 + z as i32;
-            decode_chunk(world, &nbt, cx, cz)?;
+            decode_chunk(world, restored, &nbt, cx, cz)?;
         }
     }
     Ok(())
 }
 
+/// Publish one container sidecar next to the destination IRW. A pre-existing
+/// file is only re-written when it holds byte-identical content (an aborted
+/// earlier attempt of this same import); anything else is refused so a fresh
+/// import can never silently replace unrelated storage.
+fn write_sidecar(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.file_type().is_file() {
+            return Err(invalid("container sidecar path is not a regular file"));
+        }
+        if fs::read(path).map_err(|error| reject(error.to_string()))? != bytes {
+            return Err(invalid(
+                "a different container sidecar already occupies the destination",
+            ));
+        }
+        return Ok(()); // identical retry artifact
+    }
+    fs::write(path, bytes).map_err(|error| reject(format!("cannot publish sidecar: {error}")))
+}
+
+/// Materialize restored TileEntity contents as the native sidecar stores.
+/// Empty stores produce no files, keeping a tile-free import byte-compatible
+/// with the previous importer output.
+fn publish_containers(destination: &Path, restored: &Restored) -> io::Result<usize> {
+    let mut published = 0;
+    if !restored.chests.is_empty() {
+        let mut store = Chests::default();
+        for (pos, slots) in &restored.chests {
+            store = store.staged_update(*pos, *slots)?;
+            // Restored contents outrank procedural loot: claim the position so
+            // dungeon/village loot initialization can never refill this chest.
+            store = store.staged_claim(*pos)?;
+        }
+        write_sidecar(&Chests::location(destination), &store.encoded()?)?;
+        published += 1;
+    }
+    if !restored.furnaces.is_empty() {
+        let mut store = Furnaces::default();
+        for (pos, furnace) in &restored.furnaces {
+            store = store.staged_update(*pos, *furnace)?;
+        }
+        write_sidecar(&Furnaces::location(destination), &store.encoded()?)?;
+        published += 1;
+    }
+    if !restored.hoppers.is_empty() {
+        let mut store = Hoppers::default();
+        for (pos, slots) in &restored.hoppers {
+            store = store.staged_update(*pos, *slots)?;
+        }
+        write_sidecar(&Hoppers::location(destination), &store.encoded()?)?;
+        published += 1;
+    }
+    if !restored.brewers.is_empty() {
+        let mut store = Brewers::default();
+        for (pos, stand) in &restored.brewers {
+            store = store.staged_update(*pos, *stand)?;
+        }
+        write_sidecar(&Brewers::location(destination), &store.encoded()?)?;
+        published += 1;
+    }
+    Ok(published)
+}
+
 /// Convert ONLY snapshots previously generated with --export-anvil.
 /// The destination is created only after the whole input validates. Existing
-/// paths are never overwritten, regardless of validation outcome.
-pub fn import(source: &Path, destination: &Path) -> io::Result<(usize, usize)> {
+/// paths are never overwritten, regardless of validation outcome. Returns
+/// (imported columns, edited columns, published container sidecars).
+pub fn import(source: &Path, destination: &Path) -> io::Result<(usize, usize, usize)> {
     if destination.exists() {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -289,23 +557,332 @@ pub fn import(source: &Path, destination: &Path) -> io::Result<(usize, usize)> {
         }
     }
     let mut world = World::new();
+    let mut restored = Restored::default();
     let mut chunks = 0usize;
     for (x, z, file) in regions {
-        read_region(&mut world, &file, x, z, &mut chunks)?;
+        read_region(&mut world, &mut restored, &file, x, z, &mut chunks)?;
     }
     // Prevent declaring an empty or partial source to be an imported world.
     if chunks < 25 {
         return Err(invalid("Anvil snapshot has fewer than 25 spawn columns"));
     }
     let edited = world.edited_chunks().len();
+    // Sidecars are derived artifacts published before the world file: an
+    // interrupted run leaves them harmless until a retry rewrites the same
+    // validated bytes, and only save_new() marks the import as committed.
+    let sidecars = publish_containers(destination, &restored)?;
     world.save_new(destination)?;
-    Ok((chunks, edited))
+    Ok((chunks, edited, sidecars))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anvil_export::export;
+    use crate::anvil_export::{export, export_with_storage};
+    use crate::brewing::Brewer;
+    use serde::Serialize;
+
+    fn stack(id: i16, count: u8) -> Stack {
+        Stack {
+            id,
+            count,
+            damage: 0,
+            nbt: None,
+        }
+    }
+
+    #[derive(Serialize)]
+    struct TSection {
+        #[serde(rename = "Y")]
+        y: i8,
+        #[serde(rename = "Blocks")]
+        blocks: ByteArray,
+        #[serde(rename = "Data")]
+        metadata: ByteArray,
+        #[serde(rename = "BlockLight")]
+        block_light: ByteArray,
+        #[serde(rename = "SkyLight")]
+        sky_light: ByteArray,
+    }
+    #[derive(Serialize)]
+    struct TLevel<'a> {
+        #[serde(rename = "xPos")]
+        x: i32,
+        #[serde(rename = "zPos")]
+        z: i32,
+        #[serde(rename = "Sections")]
+        sections: Vec<TSection>,
+        #[serde(rename = "TileEntities")]
+        tiles: &'a [fastnbt::Value],
+    }
+    #[derive(Serialize)]
+    struct TRoot<'a> {
+        #[serde(rename = "Level")]
+        level: TLevel<'a>,
+    }
+
+    /// Legacy chunk NBT in the exporter's own layout: an empty flat ground
+    /// section 3 plus section 4 with the requested block IDs placed by
+    /// (local index, block id).
+    fn synthetic_chunk(
+        cx: i32,
+        cz: i32,
+        tiles: &[fastnbt::Value],
+        raised: &[(usize, u8)],
+    ) -> Vec<u8> {
+        let mut blocks = vec![0i8; 4096];
+        for (index, id) in raised {
+            blocks[*index] = *id as i8;
+        }
+        let root = TRoot {
+            level: TLevel {
+                x: cx,
+                z: cz,
+                sections: vec![
+                    TSection {
+                        y: 3,
+                        blocks: ByteArray::new(vec![0; 4096]),
+                        metadata: ByteArray::new(vec![0; 2048]),
+                        block_light: ByteArray::new(vec![0; 2048]),
+                        sky_light: ByteArray::new(vec![-1; 2048]),
+                    },
+                    TSection {
+                        y: 4,
+                        blocks: ByteArray::new(blocks),
+                        metadata: ByteArray::new(vec![0; 2048]),
+                        block_light: ByteArray::new(vec![0; 2048]),
+                        sky_light: ByteArray::new(vec![-1; 2048]),
+                    },
+                ],
+                tiles,
+            },
+        };
+        fastnbt::to_bytes(&root).unwrap()
+    }
+
+    fn tile_value(tile: &TileEntity) -> fastnbt::Value {
+        let bytes = fastnbt::to_bytes(tile).unwrap();
+        fastnbt::from_bytes(&bytes).unwrap()
+    }
+
+    fn tile(id: &str, x: i32, y: i32, z: i32, items: Option<Vec<(i8, i16, u8)>>) -> TileEntity {
+        TileEntity {
+            id: id.to_owned(),
+            x,
+            y,
+            z,
+            items: items.map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|(slot, item, count)| SlotItem {
+                        slot,
+                        id: item,
+                        count: count as i8,
+                        damage: 0,
+                        tag: None,
+                        extra: BTreeMap::new(),
+                    })
+                    .collect()
+            }),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// C2 / docs/46 follow-up: a snapshot exported with storage must import
+    /// back into the native sidecar stores, with loot claims so restored
+    /// chests can never be refilled by procedural generation.
+    #[test]
+    fn container_and_spawner_tiles_roundtrip_into_native_sidecars() {
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-tiles-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.irw");
+        let mut world = World::new();
+        for (x, y, z, b) in [
+            (1, 64, 1, 54 << 4),
+            (2, 64, 1, (146 << 4) | 3),
+            (3, 64, 1, 61 << 4),
+            (4, 64, 1, 154 << 4),
+            (5, 64, 1, 117 << 4),
+            (6, 64, 1, 52),
+        ] {
+            world.update_and_save(&src, x, y, z, b).unwrap();
+        }
+        let mut chest_slots = [None; CHEST_SLOTS];
+        chest_slots[7] = Some(stack(264, 3));
+        let mut trapped = [None; CHEST_SLOTS];
+        trapped[0] = Some(stack(280, 5));
+        let mut chests = Chests::default();
+        chests = chests.staged_update((1, 64, 1), chest_slots).unwrap();
+        chests = chests.staged_update((2, 64, 1), trapped).unwrap();
+        fs::write(Chests::location(&src), chests.encoded().unwrap()).unwrap();
+        let furnaces = Furnaces::default()
+            .staged_update(
+                (3, 64, 1),
+                Furnace {
+                    slots: [Some(stack(263, 1)), None, None],
+                    burn_left: 100,
+                    burn_total: 200,
+                    cook: 50,
+                },
+            )
+            .unwrap();
+        fs::write(Furnaces::location(&src), furnaces.encoded().unwrap()).unwrap();
+        let mut hopper_slots = [None; HOPPER_SLOTS];
+        hopper_slots[2] = Some(stack(4, 64));
+        let hoppers = Hoppers::default()
+            .staged_update((4, 64, 1), hopper_slots)
+            .unwrap();
+        fs::write(Hoppers::location(&src), hoppers.encoded().unwrap()).unwrap();
+        let mut brew_slots = [None; 4];
+        brew_slots[0] = Some(stack(373, 1));
+        let brewers = Brewers::default()
+            .staged_update(
+                (5, 64, 1),
+                Brewer {
+                    slots: brew_slots,
+                    brew_time: 100,
+                },
+            )
+            .unwrap();
+        fs::write(Brewers::location(&src), brewers.encoded().unwrap()).unwrap();
+
+        let snap = root.join("snapshot");
+        // Every edited tile column is inside the export's flat view: 25 chunks.
+        assert_eq!(export_with_storage(&world, &snap, &src).unwrap(), 25);
+        let target = root.join("recovered.irw");
+        assert_eq!(import(&snap, &target).unwrap(), (25, 1, 4));
+
+        let back = World::load(&target).unwrap();
+        assert_eq!(back.get(6, 64, 1), 52);
+        assert_eq!(back.get(1, 64, 1), 54 << 4);
+        let recovered = Chests::load(&Chests::location(&target)).unwrap();
+        assert_eq!(recovered.slots((1, 64, 1))[7], Some(stack(264, 3)));
+        assert_eq!(recovered.slots((2, 64, 1))[0], Some(stack(280, 5)));
+        let claimed: serde_json::Value =
+            serde_json::from_slice(&fs::read(Chests::location(&target)).unwrap()).unwrap();
+        let claims = claimed["generated_claimed"].as_array().unwrap().clone();
+        assert!(claims.contains(&serde_json::json!("1,64,1")), "{claims:?}");
+        assert!(claims.contains(&serde_json::json!("2,64,1")), "{claims:?}");
+        let furnace = Furnaces::load(&Furnaces::location(&target))
+            .unwrap()
+            .get((3, 64, 1));
+        assert_eq!(furnace.slots[0], Some(stack(263, 1)));
+        // 1.7.10 persists only the remaining burn ticks: the total resets to
+        // the remainder so the store's burn_left <= burn_total invariant holds.
+        assert_eq!(
+            (furnace.burn_left, furnace.burn_total, furnace.cook),
+            (100, 100, 50)
+        );
+        assert_eq!(
+            Hoppers::load(&Hoppers::location(&target))
+                .unwrap()
+                .slots((4, 64, 1))[2],
+            Some(stack(4, 64))
+        );
+        let brewer = Brewers::load(&Brewers::location(&target))
+            .unwrap()
+            .get((5, 64, 1));
+        assert_eq!(brewer.slots[0], Some(stack(373, 1)));
+        assert_eq!(brewer.brew_time, 100);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_or_mismatched_tile_entities_are_rejected() {
+        // (raised blocks in section 4, tile, expected rejection)
+        let cases = vec![
+            (
+                vec![],
+                tile("Sign", 1, 64, 1, None),
+                "was not produced by this exporter",
+            ),
+            (
+                vec![],
+                tile("Chest", 1, 64, 1, Some(vec![(0, 264, 1)])),
+                "chest tile does not match a chest block",
+            ),
+            (
+                vec![],
+                tile("Chest", 1, 64, 1, Some(vec![(30, 264, 1)])),
+                "tile entity inventory slot out of range",
+            ),
+            (
+                vec![],
+                tile("MobSpawner", 1, 64, 1, None),
+                "does not match an IRW spawner block",
+            ),
+            (
+                vec![(17, 54)],
+                {
+                    let mut t = tile("Chest", 1, 64, 1, Some(vec![(0, 264, 1)]));
+                    t.extra.insert("Sneaky".into(), fastnbt::Value::Byte(1));
+                    t
+                },
+                "unknown tile entity field Sneaky on Chest",
+            ),
+        ];
+        for (raised, bad, expect) in cases {
+            let mut world = World::new();
+            let mut restored = Restored::default();
+            let nbt = synthetic_chunk(0, 0, &[tile_value(&bad)], &raised);
+            let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+            assert!(err.to_string().contains(expect), "{bad:?}: {err}");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        }
+    }
+
+    #[test]
+    fn matching_tiles_decode_into_the_restored_maps() {
+        let mut spawner = tile("MobSpawner", 6, 64, 1, None);
+        spawner.extra.insert(
+            "EntityId".into(),
+            fastnbt::Value::String(crate::mobs::dungeon_spawner_entity_id(6, 64, 1).to_owned()),
+        );
+        let chest = tile("Chest", 2, 64, 1, Some(vec![(3, 264, 2)]));
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let nbt = synthetic_chunk(
+            0,
+            0,
+            &[tile_value(&spawner), tile_value(&chest)],
+            // Section 4 index is YZX: (6, 64, 1) -> 0*256 + 1*16 + 6 = 22,
+            // (2, 64, 1) -> 0*256 + 1*16 + 2 = 18.
+            &[(22, 52), (18, 54)],
+        );
+        decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap();
+        // The spawner projection is consumed by the block itself.
+        assert_eq!(restored.seen.len(), 2);
+        assert_eq!(restored.chests[&(2, 64, 1)][3], Some(stack(264, 2)));
+        assert!(restored.furnaces.is_empty());
+    }
+
+    #[test]
+    fn sidecar_publishing_only_repeats_identical_retries() {
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-sidecar-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let sidecar = root.join("w.chests.json");
+        write_sidecar(&sidecar, b"same").unwrap();
+        write_sidecar(&sidecar, b"same").unwrap();
+        let err = write_sidecar(&sidecar, b"different").unwrap_err();
+        assert!(
+            err.to_string().contains("different container sidecar"),
+            "{err}"
+        );
+        let directory = root.join("w.furnaces.json");
+        fs::create_dir(&directory).unwrap();
+        assert!(write_sidecar(&directory, b"x").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// ADD-097 / #522: an Anvil snapshot declaring a version this reader
     /// cannot certify (anything but the exact 1.7.10 DataVersion 19133)
@@ -420,7 +997,7 @@ mod tests {
         let snap = root.join("snapshot");
         assert_eq!(export(&world, &snap).unwrap(), 27);
         let target = root.join("recovered.irw");
-        assert_eq!(import(&snap, &target).unwrap(), (27, 3));
+        assert_eq!(import(&snap, &target).unwrap(), (27, 3, 0));
         assert_eq!(fs::read(&target).unwrap(), source_bytes);
         assert_eq!(World::load(&target).unwrap().get(1, 64, 1), (146 << 4) | 3);
         let recovered = World::load(&target).unwrap();

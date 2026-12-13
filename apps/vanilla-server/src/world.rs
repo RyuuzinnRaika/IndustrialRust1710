@@ -299,6 +299,15 @@ pub fn in_bounds(x: i32, y: i32, z: i32) -> bool {
         && (0..=255).contains(&y)
         && (-WORLD_LIMIT..WORLD_LIMIT).contains(&z)
 }
+/// Blocks that a snapshot produced by this server's own Anvil exporter may
+/// contain: every placeable block plus state the server itself creates
+/// without a placement event — IRW4 dungeon spawner blocks (52, written by
+/// world generation) and furnace blocks (61/62, whose burn/cook progress the
+/// native sidecar persists). Live block placement keeps using `is_placeable`,
+/// so widening the import whitelist never grants new in-game placements.
+pub fn is_importable(block_id: u16) -> bool {
+    matches!(block_id, 52 | 61 | 62) || is_placeable(block_id)
+}
 pub fn is_placeable(block_id: u16) -> bool {
     // Ordinary renderable 1.7.10 blocks only; limited sand/gravel gravity.
     matches!(
@@ -6823,6 +6832,22 @@ mod tests {
         assert!(!is_placeable(137)); // command block: separate gated path
         assert!(!is_placeable(138 + 64)); // high unregistered id stays out
         assert!(!is_placeable(177)); // banners are tile entities, not blocks
+    }
+
+    /// C2 / Anvil TileEntity roundtrip: the snapshot whitelist may cover state
+    /// the server generates itself, but that must never widen live placement.
+    #[test]
+    fn import_whitelist_adds_generated_state_without_granting_placement() {
+        assert!(is_importable(52) && is_importable(61) && is_importable(62));
+        assert!(!is_placeable(52)); // dungeon spawners come from worldgen only
+        assert!(!is_placeable(61) && !is_placeable(62)); // furnace state is sidecar-owned
+        for id in 1..=160u16 {
+            if is_placeable(id) {
+                assert!(is_importable(id), "placeable {id} must stay importable");
+            }
+        }
+        assert!(!is_importable(137));
+        assert!(!is_importable(177));
     }
     #[test]
     fn flat_and_bounds() {

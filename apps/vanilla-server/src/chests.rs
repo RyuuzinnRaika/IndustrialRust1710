@@ -128,6 +128,20 @@ impl Chests {
     pub fn revision(&self) -> u64 {
         self.revision
     }
+    /// Stage a claim for a chest position without inventing contents. Used by
+    /// the Anvil importer: a restored chest already carries saved contents,
+    /// so procedural dungeon/village loot initialization must never refill it
+    /// afterwards. Claims for non-generated positions stay inert.
+    pub(crate) fn staged_claim(&self, pos: Position) -> io::Result<Self> {
+        if !world::in_bounds(pos.0, pos.1, pos.2) {
+            return Err(invalid("claimed chest outside world"));
+        }
+        let mut candidate = self.clone();
+        candidate.generated_claimed.insert(key(pos));
+        candidate.encoded()?;
+        candidate.revision = self.revision.wrapping_add(1);
+        Ok(candidate)
+    }
     /// Persist a previously validated, fully staged window without exposing
     /// half-updated storage to other players.
     pub fn commit_staged(&mut self, path: &Path, candidate: Self) -> io::Result<()> {

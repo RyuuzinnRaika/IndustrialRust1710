@@ -11283,9 +11283,10 @@ fn main() -> io::Result<()> {
     if let Some(source) = anvil_import_path {
         // Only import our own exported flat-world snapshots; never overwrite
         // an existing IRW1 world. This mode does not open a listening socket.
-        let (columns, changed_columns) = anvil_import::import(&source, &world_path)?;
+        let (columns, changed_columns, sidecars) = anvil_import::import(&source, &world_path)?;
         println!(
-            "Imported {columns} Anvil columns ({changed_columns} edited columns) into {}",
+            "Imported {columns} Anvil columns ({changed_columns} edited columns, \
+             {sidecars} container sidecars) into {}",
             world_path.display()
         );
         println!("This is a strict IRW1 conversion, not arbitrary Minecraft world compatibility.");
