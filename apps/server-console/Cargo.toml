@@ -1,0 +1,13 @@
+[package]
+name = "server-console"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Cross-platform administrator console for the vanilla server (#635). The
+# WinForms tools/ServerGui.cs is the behavioural contract; crossterm is the
+# only presentational dependency (raw mode, key events, terminal size on
+# Windows ConHost/Windows Terminal and Linux terminals).
+[dependencies]
+crossterm = "=0.28.1"
+ctrlc = "3.5"
