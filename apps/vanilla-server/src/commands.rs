@@ -898,8 +898,8 @@ pub fn summon_coordinates(
 /// Parse the /summon dataTag with the full SNBT grammar (compounds,
 /// lists, typed suffixes, quoted or bare strings — see `snbt`), then
 /// apply the command's key schema: CustomName (string 1..=64 bytes),
-/// CustomNameVisible, NoAI and Tamed (0/1 integer), and Variant (horse type
-/// 0..=2). Unknown keys are refused,
+/// CustomNameVisible, NoAI and Tamed (0/1 integer), Variant (horse type
+/// 0..=2) and Profession (villager 0..=4). Unknown keys are refused,
 /// never ignored, so a typo can never silently drop a safety tag like
 /// NoAI. An absent argument yields defaults.
 fn summon_nbt(compound: Option<&str>) -> io::Result<crate::mobs::SummonOptions> {
@@ -944,6 +944,24 @@ fn summon_nbt(compound: Option<&str>) -> io::Result<crate::mobs::SummonOptions> 
                     return Err(invalid("Variant must be 0, 1 or 2 (horse, donkey, mule)"));
                 }
                 options.variant = raw as u8;
+            }
+            // 1.7.10 EntityVillager#readEntityFromNBT reads the `Profession`
+            // int tag (jar yv.a: dh.f("Profession")). Vanilla stores any int
+            // without clamping; this curated subset refuses out-of-range
+            // values so a typo can never silently pick a different trade
+            // table than the operator asked for.
+            "Profession" => {
+                let raw = match value {
+                    crate::snbt::Snbt::Byte(v) => i64::from(v),
+                    crate::snbt::Snbt::Short(v) => i64::from(v),
+                    crate::snbt::Snbt::Int(v) => i64::from(v),
+                    crate::snbt::Snbt::Long(v) => v,
+                    _ => return Err(invalid("Profession needs an integer")),
+                };
+                if !(0..=4).contains(&raw) {
+                    return Err(invalid("Profession must be 0..=4 (farmer..butcher)"));
+                }
+                options.profession = Some(raw as u8);
             }
             _ => return Err(invalid("unsupported /summon dataTag key")),
         }
@@ -1399,6 +1417,38 @@ mod tests {
             "{CustomName}",      // missing value
             "{a:1,a:2}",         // duplicate key
         ] {
+            assert!(
+                summon_coordinates(&["1", "64", "2", bad], Some(player)).is_err(),
+                "must reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn summon_profession_pins_the_villager_trade_table() {
+        let player = PlayerPosition {
+            x: 7.0,
+            y: 70.0,
+            z: 9.0,
+        };
+        // 1.7.10 EntityVillager#readEntityFromNBT: Profession is an int tag;
+        // any integer width parses, like the flag tags.
+        for (tag, want) in [
+            ("{Profession:0}", Some(0)),
+            ("{NoAI:1,Profession:2}", Some(2)),
+            ("{Profession:4b}", Some(4)),
+            ("{Profession:3s}", Some(3)),
+            ("{Profession:1L}", Some(1)),
+        ] {
+            let (_, options) = summon_coordinates(&["1", "64", "2", tag], Some(player))
+                .unwrap_or_else(|error| {
+                    panic!("parse {tag}: {error}");
+                });
+            assert_eq!(options.profession, want, "tag {tag}");
+        }
+        // Vanilla stores any int, but the curated subset refuses out-of-range
+        // and non-integer values instead of silently trading a wrong table.
+        for bad in ["{Profession:5}", "{Profession:-1}", "{Profession:\"x\"}"] {
             assert!(
                 summon_coordinates(&["1", "64", "2", bad], Some(player)).is_err(),
                 "must reject {bad}"

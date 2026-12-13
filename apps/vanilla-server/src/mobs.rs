@@ -427,6 +427,11 @@ pub struct SummonOptions {
     pub tamed: bool,
     /// 1.7.10 `/summon ... {Variant:n}` horse type (0..=2); horses only.
     pub variant: u8,
+    /// 1.7.10 `/summon ... {Profession:n}` villager profession (0..=4);
+    /// villagers only. Vanilla EntityVillager#readEntityFromNBT reads the
+    /// `Profession` int, so an explicit tag must pin the trade table. An
+    /// absent tag keeps vanilla's random per-spawn assignment.
+    pub profession: Option<u8>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 struct Mob {
@@ -2037,6 +2042,7 @@ impl Mobs {
             || nbt.custom_name.is_some()
             || nbt.tamed
             || nbt.variant != 0
+            || nbt.profession.is_some()
         {
             // Apply the tag before the save below and rebuild the spawn
             // packet, so the first tracker and the durable snapshot agree.
@@ -2052,6 +2058,14 @@ impl Mobs {
             if kind == Kind::Horse {
                 mob.tamed = nbt.tamed;
                 mob.variant = nbt.variant;
+            }
+            // 1.7.10 EntityVillager NBT: Profession is a villager concept,
+            // ignored on other species exactly like the horse tags. When it
+            // is absent, the random per-spawn assignment from vanilla stays.
+            if kind == Kind::Villager {
+                if let Some(profession) = nbt.profession {
+                    mob.profession = profession;
+                }
             }
             packet = mob.spawn();
         }
@@ -10407,6 +10421,74 @@ mod tests {
         let horse = reopened.entities.values().next().unwrap();
         assert!(horse.tamed);
         assert_eq!(horse.variant, HORSE_VARIANT_DONKEY);
+    }
+
+    /// The villager e2e (and #573 follow-ups) trade the farmer table, which
+    /// is only deterministic when `/summon {Profession:0}` pins it; vanilla
+    /// randomises the profession per spawn otherwise (EntityVillager ctor).
+    #[test]
+    fn summon_profession_pins_terms_wires_and_snapshot() {
+        let world = World::new();
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "ir1710-villager-profession-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut mobs = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let options = SummonOptions {
+            profession: Some(0),
+            ..SummonOptions::default()
+        };
+        let packet = mobs
+            .summon_command(&world, "Villager", at, &options)
+            .unwrap();
+        let id = mobs.next_id - 1;
+        assert_eq!(mobs.entities.get(&id).unwrap().profession, 0);
+        // The farmer entry zero is emeralds -> bread regardless of the
+        // spawn-tick hash the randomised path would have used.
+        let terms = mobs.merchant_terms(id, at, 0).unwrap();
+        assert_eq!((terms.buy1, terms.sell), ((388, 2), (297, 3)));
+        // DataWatcher int 16 (jar yv.s): the spawn packet carries the
+        // pinned profession, so the client skin matches the trade table.
+        let dw_at = packet
+            .body
+            .windows(2)
+            .position(|w| w[0] == ((2 << 5) | 16))
+            .unwrap();
+        let dw = i32::from_be_bytes(packet.body[dw_at + 1..dw_at + 5].try_into().unwrap());
+        assert_eq!(dw, 0);
+        // A butcher pin survives the durable snapshot exactly.
+        let options = SummonOptions {
+            profession: Some(4),
+            ..SummonOptions::default()
+        };
+        let at2 = PlayerPosition {
+            x: 4.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        mobs.summon_command(&world, "Villager", at2, &options)
+            .unwrap();
+        mobs.save(&world).unwrap();
+        drop(mobs);
+        let reopened = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let professions: Vec<u8> = reopened
+            .entities
+            .values()
+            .filter(|mob| mob.kind == Kind::Villager)
+            .map(|mob| mob.profession)
+            .collect();
+        assert!(
+            professions.contains(&0) && professions.contains(&4),
+            "{professions:?}"
+        );
     }
 
     #[test]
