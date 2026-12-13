@@ -208,6 +208,7 @@ mod tests {
         assert_eq!(placement_sound(63), "dig.wood"); // sign post
         assert_eq!(placement_sound(50), "dig.wood"); // torch is wooden
         assert_eq!(placement_sound(93), "dig.wood"); // repeater wooden base
+
         // The 1.7.10 jar registers `anx` (stone_button 77) with the stone
         // sound field and `aon` (wooden_button 143) with the wood field.
         assert_eq!(placement_sound(77), "dig.stone"); // stone button (jar anx)

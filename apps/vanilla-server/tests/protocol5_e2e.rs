@@ -4134,7 +4134,13 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
 
     // NoAI: the merchant must not wander out of trading and attack reach
     // while the scripted session opens windows and teleports.
-    console(&mut server, "/summon Villager 2.5 65 0.5 {NoAI:1}\n");
+    // Profession:0 (farmer): vanilla EntityVillager randomises the profession
+    // per spawn unless the NBT tag pins it, and every scripted trade below
+    // (emeralds -> bread) is the farmer table, so the summon must pin it.
+    console(
+        &mut server,
+        "/summon Villager 2.5 65 0.5 {NoAI:1,Profession:0}\n",
+    );
     // Spawn Mob (0x0F): varint entity ID, then the u8 type; 120 = Villager.
     let spawn = until_packet(&mut client, 0x0f, |p| {
         let mut raw = p;
