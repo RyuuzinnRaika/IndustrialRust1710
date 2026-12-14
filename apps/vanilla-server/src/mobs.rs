@@ -1141,6 +1141,12 @@ pub struct Mobs {
     /// so reconnecting players cannot reset a dungeon's spawn cooldown.
     #[serde(default)]
     spawner_next_tick: BTreeMap<String, u64>,
+    /// Vanilla 1.7.10 `TileEntityMobSpawner` parameters preserved losslessly
+    /// through Anvil import. Spawners without an override keep the derived
+    /// IRW4 dungeon defaults, so pre-feature `<world>.mobs.json` files and
+    /// tile-free worlds behave exactly as before.
+    #[serde(default)]
+    spawner_specs: BTreeMap<String, SpawnerSpec>,
     #[serde(skip)]
     last_leash_tick: u64,
     // Runtime-only flag. Default false (not paused) on new/load.
@@ -1195,6 +1201,56 @@ pub(crate) fn dungeon_spawner_entity_id(x: i32, y: i32, z: i32) -> &'static str 
         2 => "Skeleton",
         _ => "Spider",
     }
+}
+
+/// The mob names a spawner override may name; exactly the species this
+/// server's spawner loop knows how to create (1.7.10 dungeon set, plus the
+/// Cave Spider species already registered for Protocol 5).
+pub(crate) const SPAWNER_ENTITY_IDS: [&str; 4] = ["Zombie", "Skeleton", "Spider", "CaveSpider"];
+
+/// Vanilla 1.7.10 `TileEntityMobSpawner` fields kept verbatim so an exported
+/// snapshot round-trips without flattening a customized spawner back to the
+/// derived dungeon default. `delay` is persistence fidelity only: the live
+/// cooldown remains in [`Mobs::spawner_next_tick`].
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct SpawnerSpec {
+    pub entity_id: String,
+    pub delay: u16,
+    pub min_spawn_delay: u16,
+    pub max_spawn_delay: u16,
+    pub spawn_count: u16,
+    pub max_nearby_entities: u16,
+    pub required_player_range: u16,
+    pub spawn_range: u16,
+}
+
+impl Default for SpawnerSpec {
+    /// The defaults vanilla 1.7.10 writes into a fresh spawner, and the same
+    /// values this server's exporter projects for a derived dungeon spawner.
+    fn default() -> Self {
+        Self {
+            entity_id: "Zombie".to_owned(),
+            delay: 20,
+            min_spawn_delay: 200,
+            max_spawn_delay: 800,
+            spawn_count: 4,
+            max_nearby_entities: 6,
+            required_player_range: 16,
+            spawn_range: 4,
+        }
+    }
+}
+
+/// Canonical `x,y,z` spawner key inside the world's block bounds.
+fn spawner_key_ok(key: &str) -> bool {
+    let coords: Vec<_> = key.split(',').map(str::parse::<i32>).collect();
+    coords.len() == 3
+        && coords.iter().all(Result::is_ok)
+        && crate::world::in_bounds(
+            coords[0].as_ref().copied().unwrap_or(0),
+            coords[1].as_ref().copied().unwrap_or(-1),
+            coords[2].as_ref().copied().unwrap_or(0),
+        )
 }
 /// Vanilla yaw zero faces positive Z and positive yaw turns towards negative X.
 fn facing_angles(from: PlayerPosition, to: PlayerPosition) -> (f32, f32) {
@@ -1803,15 +1859,21 @@ impl Mobs {
                 || value.arrows.len() > ARROW_CAP
                 || value.orbs.len() > 256
                 || value.spawner_next_tick.len() > 512
-                || value.spawner_next_tick.keys().any(|key| {
-                    let coords: Vec<_> = key.split(',').map(str::parse::<i32>).collect();
-                    coords.len() != 3
-                        || coords.iter().any(Result::is_err)
-                        || !crate::world::in_bounds(
-                            coords[0].as_ref().copied().unwrap_or(0),
-                            coords[1].as_ref().copied().unwrap_or(-1),
-                            coords[2].as_ref().copied().unwrap_or(0),
-                        )
+                || value.spawner_next_tick.keys().any(|key| !spawner_key_ok(key))
+                || value.spawner_specs.len() > 512
+                || value.spawner_specs.iter().any(|(key, spec)| {
+                    !spawner_key_ok(key)
+                        || !SPAWNER_ENTITY_IDS.contains(&spec.entity_id.as_str())
+                        || spec.min_spawn_delay == 0
+                        || spec.min_spawn_delay > spec.max_spawn_delay
+                        || spec.spawn_count == 0
+                        || spec.spawn_count > 4096
+                        || spec.max_nearby_entities == 0
+                        || spec.max_nearby_entities > 4096
+                        || spec.required_player_range == 0
+                        || spec.required_player_range > 128
+                        || spec.spawn_range == 0
+                        || spec.spawn_range > 32
                 })
                 || value.entities.iter().any(|(&id, mob)| {
                     id < BASE_ID
@@ -1877,6 +1939,50 @@ impl Mobs {
         file.sync_all()?;
         fs::rename(tmp, path)?;
         Ok(())
+    }
+    /// Attach a lossless vanilla spawner parameter override at a block
+    /// position. Only Anvil import calls this: 1.7.10 survival offers no way
+    /// to re-point a live spawner, so the table stays read-only at runtime.
+    pub(crate) fn set_spawner_spec(
+        &mut self,
+        pos: (i32, i32, i32),
+        spec: SpawnerSpec,
+    ) -> io::Result<()> {
+        let key = format!("{},{},{}", pos.0, pos.1, pos.2);
+        if !spawner_key_ok(&key) {
+            return Err(invalid("spawner override outside world bounds"));
+        }
+        if !SPAWNER_ENTITY_IDS.contains(&spec.entity_id.as_str()) {
+            return Err(invalid("spawner override entity is not spawnable here"));
+        }
+        if spec.min_spawn_delay == 0 || spec.min_spawn_delay > spec.max_spawn_delay {
+            return Err(invalid("spawner override delay range is invalid"));
+        }
+        if spec.spawn_count == 0
+            || spec.spawn_count > 4096
+            || spec.max_nearby_entities == 0
+            || spec.max_nearby_entities > 4096
+        {
+            return Err(invalid("spawner override counts are out of range"));
+        }
+        if spec.required_player_range == 0
+            || spec.required_player_range > 128
+            || spec.spawn_range == 0
+            || spec.spawn_range > 32
+        {
+            return Err(invalid("spawner override ranges are out of range"));
+        }
+        if self.spawner_specs.len() >= 512 && !self.spawner_specs.contains_key(&key) {
+            return Err(invalid("too many spawner overrides"));
+        }
+        self.spawner_specs.insert(key, spec);
+        Ok(())
+    }
+    /// The preserved vanilla parameters for one spawner, if an import set
+    /// any. Shared by the live spawn loop and the Anvil export projection.
+    pub(crate) fn spawner_spec(&self, pos: (i32, i32, i32)) -> Option<&SpawnerSpec> {
+        self.spawner_specs
+            .get(&format!("{},{},{}", pos.0, pos.1, pos.2))
     }
     fn insert(&mut self, kind: Kind, position: PlayerPosition, baby: bool) -> Event {
         self.insert_sized(kind, position, baby, 1)
@@ -3819,10 +3925,33 @@ impl Mobs {
             let salt = (x as i64 as u64).wrapping_mul(0x9e3779b185ebca87)
                 ^ (y as i64 as u64).wrapping_mul(0xc2b2ae3d27d4eb4f)
                 ^ (z as i64 as u64).wrapping_mul(0x165667b19e3779f9);
+            // An imported vanilla spawner overrides species, activation range,
+            // crowd cap, placement box and cooldown window. A spawner without
+            // an override follows the byte-identical derived default path.
+            let spec = self.spawner_specs.get(&key).cloned();
+            if let Some(spec) = &spec {
+                let range = f64::from(spec.required_player_range);
+                let center_x = f64::from(x) + 0.5;
+                let center_z = f64::from(z) + 0.5;
+                let near = players.iter().any(|player| {
+                    player.is_valid()
+                        && (player.x - center_x).powi(2)
+                            + (player.y - f64::from(y)).powi(2)
+                            + (player.z - center_z).powi(2)
+                            <= range * range
+                });
+                if !near {
+                    continue;
+                }
+            }
             // Use the same stable entity ID as offline Anvil TileEntity NBT.
-            let kind = match dungeon_spawner_entity_id(x, y, z) {
+            let kind = match spec.as_ref().map_or_else(
+                || dungeon_spawner_entity_id(x, y, z),
+                |s| s.entity_id.as_str(),
+            ) {
                 "Zombie" => Kind::Zombie,
                 "Skeleton" => Kind::Skeleton,
+                "CaveSpider" => Kind::CaveSpider,
                 _ => Kind::Spider,
             };
             let nearby_mobs = self
@@ -3835,11 +3964,27 @@ impl Mobs {
                         && (mob.position.z - (f64::from(z) + 0.5)).abs() <= 8.0
                 })
                 .count();
-            if nearby_mobs < 6 {
-                for attempt in 0..4 {
+            let crowd_cap = spec
+                .as_ref()
+                .map_or(6, |spec| usize::from(spec.max_nearby_entities));
+            if nearby_mobs < crowd_cap {
+                let range = i64::from(
+                    spec.as_ref()
+                        .map_or(4, |spec| spec.spawn_range.clamp(1, 16)),
+                );
+                let width = range * 2 + 1;
+                let attempts = i64::from(
+                    spec.as_ref()
+                        .map_or(4, |spec| spec.spawn_count.clamp(1, 16)),
+                );
+                let mut spawned = 0usize;
+                for attempt in 0..attempts {
+                    if nearby_mobs + spawned >= crowd_cap {
+                        break;
+                    }
                     let roll = hash(salt ^ now ^ (attempt as u64).wrapping_mul(0x94d049bb133111eb));
-                    let sx = x + (roll % 9) as i32 - 4;
-                    let sz = z + ((roll >> 8) % 9) as i32 - 4;
+                    let sx = x + (roll % width as u64) as i32 - range as i32;
+                    let sz = z + ((roll >> 8) % width as u64) as i32 - range as i32;
                     let sy = y + ((roll >> 16) % 3) as i32 - 1;
                     let position = PlayerPosition {
                         x: f64::from(sx) + 0.5,
@@ -3858,13 +4003,21 @@ impl Mobs {
                         continue;
                     }
                     events.push(self.insert(kind, position, false));
-                    break; // One new mob per spawner/second, bounded packet fan-out.
+                    spawned += 1;
+                    if spec.is_none() {
+                        break; // One new mob per spawner/second, bounded packet fan-out.
+                    }
                 }
             }
-            self.spawner_next_tick.insert(
-                key,
-                now.saturating_add(200 + hash(salt ^ now ^ 0x5a0f) % 600),
-            );
+            let cooldown = match spec {
+                Some(spec) => {
+                    let span = u64::from(spec.max_spawn_delay - spec.min_spawn_delay) + 1;
+                    u64::from(spec.min_spawn_delay) + hash(salt ^ now ^ 0x5a0f) % span
+                }
+                None => 200 + hash(salt ^ now ^ 0x5a0f) % 600,
+            };
+            self.spawner_next_tick
+                .insert(key, now.saturating_add(cooldown));
         }
     }
     /// Natural Iron Golem village spawning: a documented deterministic
@@ -7635,6 +7788,111 @@ mod tests {
         world.import_block(x, y, z, 0).unwrap();
         mobs.spawn_from_spawners(10_000, &world, &[player], &mut second);
         assert!(second.is_empty());
+    }
+
+    fn flat_spawner_platform(world: &mut World, x: i32, y: i32, z: i32) {
+        for dx in -4..=4 {
+            for dz in -4..=4 {
+                for (height, block) in [(y - 1, 1 << 4), (y, 0), (y + 1, 0)] {
+                    world.import_block(x + dx, height, z + dz, block).unwrap();
+                }
+            }
+        }
+        world.import_block(x, y, z, 52 << 4).unwrap();
+    }
+
+    #[test]
+    fn imported_spawner_override_spawns_saved_species_and_parameters() {
+        let seed = 42;
+        let mut world = World::expanded(seed, crate::dimensions::Dimension::Overworld);
+        let (x, y, z) = crate::worldgen::dungeon_spawner_in_cell(seed, 0, 0);
+        flat_spawner_platform(&mut world, x, y, z);
+        let player = PlayerPosition {
+            x: f64::from(x) + 0.5,
+            y: f64::from(y) + 2.0,
+            z: f64::from(z) + 0.5,
+        };
+        // Flip the species away from the derived dungeon default so the
+        // override is observable in the spawned mob.
+        let species = if dungeon_spawner_entity_id(x, y, z) == "CaveSpider" {
+            "Zombie"
+        } else {
+            "CaveSpider"
+        };
+        let expected = match species {
+            "Zombie" => Kind::Zombie,
+            _ => Kind::CaveSpider,
+        };
+        let spec = SpawnerSpec {
+            entity_id: species.to_owned(),
+            delay: 7,
+            min_spawn_delay: 100,
+            max_spawn_delay: 400,
+            spawn_count: 1,
+            max_nearby_entities: 3,
+            required_player_range: 8,
+            spawn_range: 2,
+        };
+        let mut mobs = Mobs::new_with_difficulty(&world, true, 2);
+        mobs.set_spawner_spec((x, y, z), spec.clone()).unwrap();
+        let mut events = Vec::new();
+        mobs.spawn_from_spawners(20, &world, &[player], &mut events);
+        assert_eq!(events.len(), 1);
+        assert_eq!(mobs.entities.values().next().unwrap().kind, expected);
+        let cooldown = mobs.spawner_next_tick[&format!("{x},{y},{z}")];
+        assert!(
+            (120..=420).contains(&cooldown),
+            "override delay window applies"
+        );
+
+        // The preserved RequiredPlayerRange tightens activation: a player the
+        // engine would still see (12 blocks) no longer trips this spawner.
+        let far = PlayerPosition {
+            x: f64::from(x) + 12.0,
+            y: f64::from(y),
+            z: f64::from(z) + 0.5,
+        };
+        let mut idle = Mobs::new_with_difficulty(&world, true, 2);
+        idle.set_spawner_spec((x, y, z), spec.clone()).unwrap();
+        let mut far_events = Vec::new();
+        idle.spawn_from_spawners(20, &world, &[far], &mut far_events);
+        assert!(far_events.is_empty());
+        assert!(idle.spawner_next_tick.is_empty());
+
+        // Vanilla SpawnCount is honoured per activation.
+        let mut swarm = Mobs::new_with_difficulty(&world, true, 2);
+        swarm
+            .set_spawner_spec(
+                (x, y, z),
+                SpawnerSpec {
+                    spawn_count: 16,
+                    max_nearby_entities: 6,
+                    ..spec.clone()
+                },
+            )
+            .unwrap();
+        let mut many = Vec::new();
+        swarm.spawn_from_spawners(20, &world, &[player], &mut many);
+        // Deterministic rolls at this fixed seed: an override may release more
+        // than one mob per activation, unlike the derived one-per-second path.
+        assert!(
+            (2..=6).contains(&many.len()),
+            "spawn count 16 with cap 6 gave {}",
+            many.len()
+        );
+
+        // Snapshot round-trip keeps the override, and a pre-feature snapshot
+        // without the field still loads.
+        let restored: Mobs = serde_json::from_slice(&serde_json::to_vec(&mobs).unwrap()).unwrap();
+        assert_eq!(restored.spawner_spec((x, y, z)), Some(&spec));
+        let mut legacy = serde_json::to_value(&mobs).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("spawner_specs")
+            .unwrap();
+        let legacy: Mobs = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.spawner_specs.is_empty());
     }
     #[test]
     fn dungeon_spawner_catches_up_twenty_tick_boundary_without_duplicate_spawn() {

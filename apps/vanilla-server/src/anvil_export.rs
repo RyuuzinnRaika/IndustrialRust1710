@@ -107,9 +107,19 @@ struct LevelInfo {
 /// Project IRW4 spawner blocks to vanilla 1.7.10 "MobSpawner"
 /// TileEntities. The native IRW world remains authoritative; this is an
 /// offline snapshot, not live TileEntity persistence or a saved cooldown.
-fn spawner_tile_entities(world: &World, cx: i32, cz: i32) -> io::Result<Vec<fastnbt::Value>> {
+/// Coordinates whose projection already exists as a preserved-override tile
+/// (loaded from the mob snapshot) are skipped so no duplicate is emitted.
+fn spawner_tile_entities(
+    world: &World,
+    cx: i32,
+    cz: i32,
+    overridden: &BTreeSet<(i32, i32, i32)>,
+) -> io::Result<Vec<fastnbt::Value>> {
     let mut output = Vec::new();
     for (x, y, z) in world.spawners_in_chunk(cx, cz) {
+        if overridden.contains(&(x, y, z)) {
+            continue;
+        }
         let mut extra = BTreeMap::new();
         extra.insert(
             "EntityId".to_owned(),
@@ -138,6 +148,27 @@ fn spawner_tile_entities(world: &World, cx: i32, cz: i32) -> io::Result<Vec<fast
         output.push(fastnbt::from_bytes(&encoded).map_err(wrap)?);
     }
     Ok(output)
+}
+
+/// Positions of `MobSpawner` tiles that came from a preserved override, so
+/// the derived projection does not duplicate them.
+fn spawner_override_positions(tiles: &[fastnbt::Value]) -> BTreeSet<(i32, i32, i32)> {
+    tiles
+        .iter()
+        .filter_map(|value| {
+            let fastnbt::Value::Compound(fields) = value else {
+                return None;
+            };
+            if !matches!(fields.get("id"), Some(fastnbt::Value::String(id)) if id == "MobSpawner") {
+                return None;
+            }
+            let coord = |name: &str| match fields.get(name) {
+                Some(fastnbt::Value::Int(value)) => Some(*value),
+                _ => None,
+            };
+            Some((coord("x")?, coord("y")?, coord("z")?))
+        })
+        .collect()
 }
 
 pub(crate) fn nbt_for_chunk(
@@ -198,7 +229,8 @@ pub(crate) fn nbt_for_chunk(
             entities: Vec::new(),
             tile_entities: {
                 let mut collected = tiles.to_vec();
-                collected.extend(spawner_tile_entities(world, cx, cz)?);
+                let overridden = spawner_override_positions(&collected);
+                collected.extend(spawner_tile_entities(world, cx, cz, &overridden)?);
                 crate::legacy_inventory_nbt::validate_tiles(&collected, Some((cx, cz)))?;
                 collected
             },
@@ -415,7 +447,7 @@ mod tests {
         let mut world = World::expanded(seed, Dimension::Overworld);
         let (x, y, z) = crate::worldgen::dungeon_spawner_in_cell(seed, -1, 0);
         let (cx, cz) = (x.div_euclid(16), z.div_euclid(16));
-        let tiles = spawner_tile_entities(&world, cx, cz).unwrap();
+        let tiles = spawner_tile_entities(&world, cx, cz, &BTreeSet::new()).unwrap();
         assert_eq!(tiles.len(), 1);
         crate::legacy_inventory_nbt::validate_tiles(&tiles, Some((cx, cz))).unwrap();
         let tile: TileEntity = fastnbt::from_bytes(&fastnbt::to_bytes(&tiles[0]).unwrap()).unwrap();
@@ -431,13 +463,22 @@ mod tests {
         // A player breaking a generated dungeon spawner must not resurrect
         // its tile entity when the Anvil snapshot is created.
         world.import_block(x, y, z, 0).unwrap();
-        assert!(spawner_tile_entities(&world, cx, cz).unwrap().is_empty());
+        assert!(spawner_tile_entities(&world, cx, cz, &BTreeSet::new())
+            .unwrap()
+            .is_empty());
 
         // Explicitly placed spawners work for old flat worlds as well.
         let mut flat = World::new();
         flat.import_block(-1, 81, -1, 52 << 4).unwrap();
-        assert_eq!(spawner_tile_entities(&flat, -1, -1).unwrap().len(), 1);
-        assert!(spawner_tile_entities(&flat, 0, 0).unwrap().is_empty());
+        assert_eq!(
+            spawner_tile_entities(&flat, -1, -1, &BTreeSet::new())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(spawner_tile_entities(&flat, 0, 0, &BTreeSet::new())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

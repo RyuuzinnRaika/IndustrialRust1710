@@ -90,6 +90,7 @@ struct Restored {
     furnaces: BTreeMap<Position, Furnace>,
     hoppers: BTreeMap<Position, [Option<Stack>; HOPPER_SLOTS]>,
     brewers: BTreeMap<Position, Brewer>,
+    spawners: BTreeMap<Position, crate::mobs::SpawnerSpec>,
 }
 
 fn reject(reason: impl std::fmt::Display) -> io::Error {
@@ -175,16 +176,13 @@ fn absorb_tile(world: &World, restored: &mut Restored, value: &fastnbt::Value) -
     }
     let block = world.get(pos.0, pos.1, pos.2) >> 4;
     match tile.id.as_str() {
-        // Spawner state lives in the IRW block itself; the vanilla client
-        // needs the projected TileEntity only while the snapshot is read by
-        // other software. Validate the projection matches the block, drop it.
+        // The live spawner cooldown lives in the mob snapshot. A tile that
+        // merely re-states the derived dungeon default needs no further
+        // storage; a tile carrying custom parameters (EntityId or any spawn
+        // field) is preserved losslessly as a spawner override and published
+        // with the destination's mob snapshot sidecar.
         "MobSpawner" => {
-            let derived = crate::mobs::dungeon_spawner_entity_id(pos.0, pos.1, pos.2);
-            if tile.items.is_some()
-                || block != 52
-                || !matches!(tile.extra.get("EntityId"),
-                    Some(fastnbt::Value::String(id)) if id == derived)
-            {
+            if tile.items.is_some() || block != 52 {
                 return Err(invalid(
                     "MobSpawner tile does not match an IRW spawner block",
                 ));
@@ -202,6 +200,48 @@ fn absorb_tile(world: &World, restored: &mut Restored, value: &fastnbt::Value) -
                     "SpawnRange",
                 ],
             )?;
+            let entity_id = match tile.extra.get("EntityId") {
+                Some(fastnbt::Value::String(id)) => id.clone(),
+                _ => return Err(invalid("MobSpawner tile has no EntityId")),
+            };
+            let defaults = crate::mobs::SpawnerSpec::default();
+            let mut spec = defaults.clone();
+            spec.entity_id = entity_id.clone();
+            let short = |field: &str, default: &mut u16| -> io::Result<()> {
+                match tile.extra.get(field) {
+                    None => Ok(()),
+                    Some(fastnbt::Value::Short(value)) if *value >= 0 => {
+                        *default = *value as u16;
+                        Ok(())
+                    }
+                    _ => Err(reject(format!(
+                        "MobSpawner field {field} is typed or negative"
+                    ))),
+                }
+            };
+            short("Delay", &mut spec.delay)?;
+            short("MinSpawnDelay", &mut spec.min_spawn_delay)?;
+            short("MaxSpawnDelay", &mut spec.max_spawn_delay)?;
+            short("SpawnCount", &mut spec.spawn_count)?;
+            short("MaxNearbyEntities", &mut spec.max_nearby_entities)?;
+            short("RequiredPlayerRange", &mut spec.required_player_range)?;
+            short("SpawnRange", &mut spec.spawn_range)?;
+            let derived = crate::mobs::dungeon_spawner_entity_id(pos.0, pos.1, pos.2);
+            let plain = entity_id == derived
+                && spec.delay == defaults.delay
+                && spec.min_spawn_delay == defaults.min_spawn_delay
+                && spec.max_spawn_delay == defaults.max_spawn_delay
+                && spec.spawn_count == defaults.spawn_count
+                && spec.max_nearby_entities == defaults.max_nearby_entities
+                && spec.required_player_range == defaults.required_player_range
+                && spec.spawn_range == defaults.spawn_range;
+            if !plain {
+                let mut holder = crate::mobs::Mobs::default();
+                holder.set_spawner_spec(pos, spec)?;
+                if let Some(spec) = holder.spawner_spec(pos) {
+                    restored.spawners.insert(pos, spec.clone());
+                }
+            }
         }
         "Chest" => {
             if !matches!(block, 54 | 146) {
@@ -470,7 +510,7 @@ fn write_sidecar(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Materialize restored TileEntity contents as the native sidecar stores.
 /// Empty stores produce no files, keeping a tile-free import byte-compatible
 /// with the previous importer output.
-fn publish_containers(destination: &Path, restored: &Restored) -> io::Result<usize> {
+fn publish_containers(destination: &Path, restored: &Restored, world: &World) -> io::Result<usize> {
     let mut published = 0;
     if !restored.chests.is_empty() {
         let mut store = Chests::default();
@@ -505,6 +545,18 @@ fn publish_containers(destination: &Path, restored: &Restored) -> io::Result<usi
             store = store.staged_update(*pos, *stand)?;
         }
         write_sidecar(&Brewers::location(destination), &store.encoded()?)?;
+        published += 1;
+    }
+    if !restored.spawners.is_empty() {
+        // Spawner overrides ride the mob snapshot: the server loads them at
+        // startup and the exporter projects them back verbatim. A foreign
+        // snapshot fails closed inside load_or_new (seed/dimension check).
+        let path = destination.with_extension("mobs.json");
+        let mut mobs = crate::mobs::Mobs::load_or_new(world, true, 1, &path)?;
+        for (pos, spec) in &restored.spawners {
+            mobs.set_spawner_spec(*pos, spec.clone())?;
+        }
+        mobs.save(world)?;
         published += 1;
     }
     Ok(published)
@@ -570,7 +622,7 @@ pub fn import(source: &Path, destination: &Path) -> io::Result<(usize, usize, us
     // Sidecars are derived artifacts published before the world file: an
     // interrupted run leaves them harmless until a retry rewrites the same
     // validated bytes, and only save_new() marks the import as committed.
-    let sidecars = publish_containers(destination, &restored)?;
+    let sidecars = publish_containers(destination, &restored, &world)?;
     world.save_new(destination)?;
     Ok((chunks, edited, sidecars))
 }
@@ -859,6 +911,131 @@ mod tests {
         assert_eq!(restored.seen.len(), 2);
         assert_eq!(restored.chests[&(2, 64, 1)][3], Some(stack(264, 2)));
         assert!(restored.furnaces.is_empty());
+        // The derived default projection is not stored as an override.
+        assert!(restored.spawners.is_empty());
+    }
+
+    #[test]
+    fn custom_spawner_parameters_are_preserved_and_validated() {
+        let mut spawner = tile("MobSpawner", 6, 64, 1, None);
+        for (field, value) in [
+            ("EntityId", fastnbt::Value::String("CaveSpider".to_owned())),
+            ("Delay", fastnbt::Value::Short(7)),
+            ("MinSpawnDelay", fastnbt::Value::Short(100)),
+            ("MaxSpawnDelay", fastnbt::Value::Short(400)),
+            ("SpawnCount", fastnbt::Value::Short(3)),
+            ("MaxNearbyEntities", fastnbt::Value::Short(5)),
+            ("RequiredPlayerRange", fastnbt::Value::Short(8)),
+            ("SpawnRange", fastnbt::Value::Short(2)),
+        ] {
+            spawner.extra.insert(field.to_owned(), value);
+        }
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let nbt = synthetic_chunk(0, 0, &[tile_value(&spawner)], &[(22, 52)]);
+        decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap();
+        let spec = &restored.spawners[&(6, 64, 1)];
+        assert_eq!(spec.entity_id, "CaveSpider");
+        assert_eq!(
+            (spec.delay, spec.min_spawn_delay, spec.max_spawn_delay),
+            (7, 100, 400)
+        );
+        assert_eq!((spec.spawn_count, spec.max_nearby_entities), (3, 5));
+        assert_eq!((spec.required_player_range, spec.spawn_range), (8, 2));
+
+        // Derived species with all-default fields stays an override-free path.
+        let mut plain = tile("MobSpawner", 6, 64, 1, None);
+        plain.extra.insert(
+            "EntityId".into(),
+            fastnbt::Value::String(crate::mobs::dungeon_spawner_entity_id(6, 64, 1).to_owned()),
+        );
+        plain
+            .extra
+            .insert("Delay".to_owned(), fastnbt::Value::Short(20));
+        plain
+            .extra
+            .insert("MinSpawnDelay".to_owned(), fastnbt::Value::Short(200));
+        plain
+            .extra
+            .insert("MaxSpawnDelay".to_owned(), fastnbt::Value::Short(800));
+        plain
+            .extra
+            .insert("SpawnCount".to_owned(), fastnbt::Value::Short(4));
+        plain
+            .extra
+            .insert("MaxNearbyEntities".to_owned(), fastnbt::Value::Short(6));
+        plain
+            .extra
+            .insert("RequiredPlayerRange".to_owned(), fastnbt::Value::Short(16));
+        plain
+            .extra
+            .insert("SpawnRange".to_owned(), fastnbt::Value::Short(4));
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let nbt = synthetic_chunk(0, 0, &[tile_value(&plain)], &[(22, 52)]);
+        decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap();
+        assert!(restored.spawners.is_empty());
+
+        // A species this server cannot spawn from a spawner is rejected.
+        let mut foreign = tile("MobSpawner", 6, 64, 1, None);
+        foreign
+            .extra
+            .insert("EntityId".into(), fastnbt::Value::String("Cow".to_owned()));
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let nbt = synthetic_chunk(0, 0, &[tile_value(&foreign)], &[(22, 52)]);
+        let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+        assert!(err.to_string().contains("not spawnable"), "{err}");
+
+        // A negative spawn field fails closed before any state is kept.
+        let mut negative = tile("MobSpawner", 6, 64, 1, None);
+        negative.extra.insert(
+            "EntityId".into(),
+            fastnbt::Value::String(crate::mobs::dungeon_spawner_entity_id(6, 64, 1).to_owned()),
+        );
+        negative
+            .extra
+            .insert("Delay".to_owned(), fastnbt::Value::Short(-1));
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let nbt = synthetic_chunk(0, 0, &[tile_value(&negative)], &[(22, 52)]);
+        let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+        assert!(err.to_string().contains("Delay"), "{err}");
+    }
+
+    #[test]
+    fn imported_spawner_overrides_publish_into_the_mob_snapshot() {
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-spawner-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("w.irw");
+        let mut world = World::new();
+        world.import_block(6, 64, 1, 52 << 4).unwrap();
+        let spec = crate::mobs::SpawnerSpec {
+            entity_id: "Skeleton".to_owned(),
+            delay: 9,
+            ..crate::mobs::SpawnerSpec::default()
+        };
+        let mut restored = Restored::default();
+        restored.spawners.insert((6, 64, 1), spec.clone());
+        let published = publish_containers(&destination, &restored, &world).unwrap();
+        assert_eq!(published, 1);
+        let mobs_path = destination.with_extension("mobs.json");
+        assert!(mobs_path.exists());
+        let loaded = crate::mobs::Mobs::load_or_new(&world, true, 1, &mobs_path).unwrap();
+        assert_eq!(loaded.spawner_spec((6, 64, 1)), Some(&spec));
+
+        // Spawner-free imports still publish no mob snapshot at all, keeping
+        // the previous importer output byte-compatible.
+        let empty = Restored::default();
+        let other = root.join("v.irw");
+        assert_eq!(publish_containers(&other, &empty, &world).unwrap(), 0);
+        assert!(!root.join("v.mobs.json").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

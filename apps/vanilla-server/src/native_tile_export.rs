@@ -7,6 +7,7 @@ use crate::furnaces::{Furnace, Furnaces};
 use crate::hoppers::{Hoppers, HOPPER_SLOTS};
 use crate::inventory::Stack;
 use crate::legacy_inventory_nbt::{self, SlotItem, TileEntity};
+use crate::mobs::SpawnerSpec;
 use crate::world::World;
 use fastnbt::Value;
 use serde::de::DeserializeOwned;
@@ -26,6 +27,23 @@ fn invalid(message: &'static str) -> io::Error {
 #[derive(Deserialize)]
 struct NativeEntries<T> {
     entries: BTreeMap<String, T>,
+}
+
+/// The subset of the mob snapshot needed for the spawner projection. The
+/// snapshot's identity fields are verified against the exporting world so a
+/// foreign file can never project spawner tiles into this snapshot.
+#[derive(Deserialize)]
+struct MobSnapshot {
+    format: u8,
+    seed: Option<u64>,
+    dimension: crate::dimensions::Dimension,
+    state: MobState,
+}
+
+#[derive(Deserialize)]
+struct MobState {
+    #[serde(default)]
+    spawner_specs: BTreeMap<String, SpawnerSpec>,
 }
 
 /// Reuse the source store's own load/validate/encode path before decoding its
@@ -180,8 +198,166 @@ pub(crate) fn load(world: &World, world_path: &Path) -> io::Result<TileColumns> 
         )?;
     }
 
+    // Import-preserved MobSpawner parameters ride in the mob snapshot. An
+    // absent snapshot simply means every spawner keeps its derived dungeon
+    // projection. A foreign or corrupt snapshot fails the export closed.
+    let mobs_path = world_path.with_extension("mobs.json");
+    if mobs_path.exists() {
+        let bytes = std::fs::read(&mobs_path)?;
+        if bytes.len() > 2 * 1024 * 1024 {
+            return Err(invalid("mob snapshot too large for export"));
+        }
+        let snapshot: MobSnapshot = serde_json::from_slice(&bytes)
+            .map_err(|_| invalid("native mob snapshot schema changed"))?;
+        if snapshot.format != 1
+            || snapshot.seed != world.natural_seed()
+            || snapshot.dimension != world.dimension()
+        {
+            return Err(invalid("mob snapshot belongs to a different world"));
+        }
+        for (key, spec) in snapshot.state.spawner_specs {
+            let pos = position(&key)?;
+            if world.get(pos.0, pos.1, pos.2) >> 4 != 52 {
+                // Never project a spawner tile onto a block that is not a
+                // spawner: the override would misattribute live state.
+                return Err(invalid(
+                    "native spawner override does not match a spawner block",
+                ));
+            }
+            let mut extra = BTreeMap::new();
+            extra.insert("EntityId".into(), Value::String(spec.entity_id));
+            for (field, value) in [
+                ("Delay", spec.delay),
+                ("MinSpawnDelay", spec.min_spawn_delay),
+                ("MaxSpawnDelay", spec.max_spawn_delay),
+                ("SpawnCount", spec.spawn_count),
+                ("MaxNearbyEntities", spec.max_nearby_entities),
+                ("RequiredPlayerRange", spec.required_player_range),
+                ("SpawnRange", spec.spawn_range),
+            ] {
+                let value = i16::try_from(value)
+                    .map_err(|_| invalid("spawner override exceeds 1.7.10 short range"))?;
+                extra.insert(field.into(), Value::Short(value));
+            }
+            // Spawner tiles carry no Items list, unlike containers.
+            let tile = TileEntity {
+                id: "MobSpawner".to_owned(),
+                x: pos.0,
+                y: pos.1,
+                z: pos.2,
+                items: None,
+                extra,
+            };
+            let nbt = fastnbt::to_bytes(&tile).map_err(|_| invalid("cannot encode spawner NBT"))?;
+            let value = fastnbt::from_bytes::<Value>(&nbt)
+                .map_err(|_| invalid("cannot decode spawner NBT"))?;
+            columns
+                .entry((pos.0.div_euclid(16), pos.2.div_euclid(16)))
+                .or_default()
+                .push(value);
+        }
+    }
+
     for (&chunk, values) in &columns {
         legacy_inventory_nbt::validate_tiles(values, Some(chunk))?;
     }
     Ok(columns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::legacy_inventory_nbt::TileEntity;
+
+    fn spec_json(entity_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "entity_id": entity_id,
+            "delay": 7,
+            "min_spawn_delay": 100,
+            "max_spawn_delay": 400,
+            "spawn_count": 3,
+            "max_nearby_entities": 5,
+            "required_player_range": 8,
+            "spawn_range": 2,
+        })
+    }
+
+    fn snapshot(world: &World, specs: serde_json::Value) -> String {
+        serde_json::json!({
+            "format": 1,
+            "seed": world.natural_seed(),
+            "dimension": world.dimension(),
+            "state": { "spawner_specs": specs },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn preserved_spawner_overrides_project_once_with_saved_parameters() {
+        let seed = 42;
+        let world = World::expanded(seed, crate::dimensions::Dimension::Overworld);
+        let (x, y, z) = crate::worldgen::dungeon_spawner_in_cell(seed, 0, 0);
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-spawner-export-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let world_path = root.join("over.irw");
+        let specs = serde_json::json!({ format!("{x},{y},{z}"): spec_json("CaveSpider") });
+        std::fs::write(
+            world_path.with_extension("mobs.json"),
+            snapshot(&world, specs),
+        )
+        .unwrap();
+
+        let columns = load(&world, &world_path).unwrap();
+        let tiles = columns
+            .get(&(x.div_euclid(16), z.div_euclid(16)))
+            .expect("override tile column");
+        let spawners: Vec<TileEntity> = tiles
+            .iter()
+            .filter_map(|value| {
+                fastnbt::from_bytes::<TileEntity>(&fastnbt::to_bytes(value).unwrap()).ok()
+            })
+            .filter(|tile| tile.id == "MobSpawner")
+            .collect();
+        // Exactly one projection: the override tile, not a derived duplicate.
+        assert_eq!(spawners.len(), 1);
+        let tile = &spawners[0];
+        assert_eq!((tile.x, tile.y, tile.z), (x, y, z));
+        assert!(tile.items.is_none());
+        assert_eq!(
+            tile.extra["EntityId"],
+            Value::String("CaveSpider".to_owned())
+        );
+        assert_eq!(tile.extra["Delay"], Value::Short(7));
+        assert_eq!(tile.extra["MinSpawnDelay"], Value::Short(100));
+        assert_eq!(tile.extra["MaxSpawnDelay"], Value::Short(400));
+        assert_eq!(tile.extra["SpawnCount"], Value::Short(3));
+        assert_eq!(tile.extra["MaxNearbyEntities"], Value::Short(5));
+        assert_eq!(tile.extra["RequiredPlayerRange"], Value::Short(8));
+        assert_eq!(tile.extra["SpawnRange"], Value::Short(2));
+
+        // A foreign snapshot must fail the export closed, not project.
+        std::fs::write(
+            world_path.with_extension("mobs.json"),
+            "{\"format\":1,\"seed\":7,\"dimension\":\"Overworld\",\"state\":{}}",
+        )
+        .unwrap();
+        let err = load(&world, &world_path).unwrap_err();
+        assert!(err.to_string().contains("different world"), "{err}");
+
+        // An orphaned override (no spawner block beneath) also fails closed.
+        let orphans = serde_json::json!({ "100,70,100": spec_json("Zombie") });
+        std::fs::write(
+            world_path.with_extension("mobs.json"),
+            snapshot(&world, orphans),
+        )
+        .unwrap();
+        let err = load(&world, &world_path).unwrap_err();
+        assert!(err.to_string().contains("spawner block"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
