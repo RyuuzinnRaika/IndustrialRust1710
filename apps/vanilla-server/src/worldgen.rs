@@ -8,6 +8,11 @@ use crate::dimensions::Dimension;
 #[allow(dead_code)]
 mod genlayer;
 
+// A02: jar-verified 1.7.10 noise foundation (Notch octaves + simplex).
+// Not wired into IRW4 generation; existing worlds must not change.
+#[allow(dead_code)]
+mod noise;
+
 const SEA: i32 = 62;
 const AIR: u16 = 0;
 fn b(id: u16) -> u16 {
