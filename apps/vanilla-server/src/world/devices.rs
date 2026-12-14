@@ -543,6 +543,22 @@ impl World {
         false
     }
 
+    /// Java 1.7.10 quasi-connectivity sampling: pistons, dispensers and
+    /// droppers also react to anything that would activate the space directly
+    /// above them. The engine samples power arriving into that space from two
+    /// blocks above and from the four horizontal neighbours; the mechanism
+    /// itself (the space below) is never sampled. Wake scheduling mirrors the
+    /// two-block reach of `wake_block_updates`.
+    fn quasi_connected_from_above(&self, x: i32, y: i32, z: i32) -> bool {
+        (in_bounds(x, y + 2, z) && self.power_into((x, y + 2, z), (x, y + 1, z)))
+            || [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .any(|(ox, oz)| {
+                    in_bounds(x + ox, y + 1, z + oz)
+                        && self.power_into((x + ox, y + 1, z + oz), (x, y + 1, z))
+                })
+    }
+
     fn push_piston(
         &self,
         x: i32,
@@ -561,26 +577,11 @@ impl World {
         // Pistons in 1.7.10 are also quasi-connected by power at the
         // block directly above them (BUD behavior).
         // Front-face power does not directly energize the piston itself.
-        // Above-block indirect power remains valid for Java QC/BUD.
         let on = NEIGHBORS
             .iter()
             .filter(|&&(ox, oy, oz)| (ox, oy, oz) != (dx, dy, dz))
             .any(|&(ox, oy, oz)| self.power_into((x + ox, y + oy, z + oz), (x, y, z)))
-            // Java 1.7.10 QC/BUD checks the block two above and the
-            // four horizontal neighbours of the block immediately above.
-            // It does NOT include the piston itself or another below-block
-            // input when testing the above-block neighbourhood.
-            || (in_bounds(x, y + 2, z)
-                && self.power_into((x, y + 2, z), (x, y + 1, z)))
-            || [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                .into_iter()
-                .any(|(ox, oz)| {
-                    in_bounds(x + ox, y + 1, z + oz)
-                        && self.power_into(
-                            (x + ox, y + 1, z + oz),
-                            (x, y + 1, z),
-                        )
-                });
+            || self.quasi_connected_from_above(x, y, z);
         if extended == on {
             return;
         }
@@ -831,8 +832,11 @@ impl World {
                 }
                 23 | 158 => {
                     // The 1.7.10 dispenser/dropper triggered bit is metadata
-                    // bit 3. Fire only on a rising edge, never every tick.
-                    let powered = self.powered_near(x, y, z);
+                    // bit 3. These are quasi-connectivity blocks: anything
+                    // that would activate the space above also fires them.
+                    // Fire only on a rising edge, never every tick.
+                    let powered =
+                        self.powered_near(x, y, z) || self.quasi_connected_from_above(x, y, z);
                     if powered != (current & 8 != 0) {
                         changes.insert((x, y as u8, z), current ^ 8);
                     }
@@ -2914,5 +2918,309 @@ mod connected_rail_regressions {
     #[test]
     fn rising_track_connects_to_upper_track() {
         assert!(rails_connected((0, 64, 0), 2, (1, 65, 0), 1));
+    }
+}
+
+/// Golden behaviour tests for the Java 1.7.10 redstone engine. Each test
+/// pins one wiki-documented parity rule with absolute block states, tick
+/// windows or signal levels; regressions in `wake_block_updates`,
+/// `device_changes` or the circuit evaluator fail here loudly.
+#[cfg(test)]
+mod redstone_golden_1710 {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ir1710-golden-{}-{}.irw", name, std::process::id()))
+    }
+
+    /// Wiki: dispensers and droppers share piston quasi-connectivity —
+    /// anything that would activate the space above also fires them, while
+    /// this geometry keeps every direct-adjacency path powered-off.
+    #[test]
+    fn dispensers_and_droppers_are_quasi_connected_from_the_space_above() {
+        for id in [23u16, 158] {
+            let path = scratch(&format!("qc-{id}"));
+            let _ = std::fs::remove_file(&path);
+            let mut world = World::new();
+            world.update_and_save(&path, 0, 63, 0, 1 << 4).unwrap();
+            world.update_and_save(&path, 1, 63, 0, 1 << 4).unwrap();
+            world.update_and_save(&path, 1, 64, 0, 1 << 4).unwrap();
+            world.update_and_save(&path, 0, 64, 0, id << 4).unwrap();
+            // Diagonal torch: adjacent to the space above the mechanism,
+            // never adjacent to the mechanism itself.
+            world
+                .update_and_save(&path, 1, 65, 0, (76 << 4) | 5)
+                .unwrap();
+            let mut fired = false;
+            for _ in 0..8 {
+                world.block_tick(&path, 64).unwrap();
+                if world.get(0, 64, 0) == (id << 4) | 8 {
+                    fired = true;
+                    break;
+                }
+            }
+            assert!(fired, "{id} must fire via quasi-connectivity");
+            // Removing the quasi source must retract the trigger bit.
+            world.update_and_save(&path, 1, 65, 0, 0).unwrap();
+            let mut cleared = false;
+            for _ in 0..8 {
+                world.block_tick(&path, 64).unwrap();
+                if world.get(0, 64, 0) == id << 4 {
+                    cleared = true;
+                    break;
+                }
+            }
+            assert!(cleared, "{id} trigger bit must clear");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Wiki: dust decays one strength per block and dies after fifteen.
+    #[test]
+    fn dust_line_decays_one_level_per_block_and_dies_after_fifteen() {
+        let path = scratch("decay");
+        let _ = std::fs::remove_file(&path);
+        let mut world = World::new();
+        for x in 0..=17 {
+            world.import_block(x, 64, 0, 1 << 4).unwrap();
+        }
+        for x in 1..=16 {
+            world.import_block(x, 65, 0, 55 << 4).unwrap();
+        }
+        // The torch is the last durable change, seeding the pending circuit.
+        world
+            .update_and_save(&path, 0, 65, 0, (76 << 4) | 5)
+            .unwrap();
+        for _ in 0..80 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        for (x, level) in [(1u16, 15u16), (8, 8), (15, 1)] {
+            assert_eq!(
+                world.get(i32::from(x), 65, 0),
+                (55 << 4) | level,
+                "dust at x={x}"
+            );
+        }
+        assert_eq!(
+            world.get(16, 65, 0),
+            55 << 4,
+            "sixteenth dust from the torch stays dark"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Wiki: a redstone torch inverts with one redstone tick (two game
+    /// ticks) of delay, in both directions.
+    #[test]
+    fn redstone_torch_inverts_after_two_game_ticks() {
+        let path = scratch("torch-delay");
+        let _ = std::fs::remove_file(&path);
+        let mut world = World::new();
+        world.import_block(0, 64, 0, 1 << 4).unwrap();
+        world.import_block(1, 64, 0, 1 << 4).unwrap();
+        world.import_block(0, 65, 0, (76 << 4) | 5).unwrap();
+        world.import_block(1, 65, 0, (55 << 4) | 15).unwrap();
+        // Strongly powering the torch's support must drop the torch two
+        // game ticks later.
+        world.update_and_save(&path, 0, 63, 0, 152 << 4).unwrap();
+        world.block_tick(&path, 64).unwrap();
+        world.block_tick(&path, 64).unwrap();
+        assert_eq!(world.get(0, 65, 0) >> 4, 76, "torch holds during delay");
+        world.block_tick(&path, 64).unwrap();
+        assert_eq!(world.get(0, 65, 0) >> 4, 75, "torch drops on tick three");
+        for _ in 0..3 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        assert_eq!(world.get(1, 65, 0), 55 << 4, "output dust drops");
+        // Removing the power relights the torch after the same two ticks.
+        world.update_and_save(&path, 0, 63, 0, 0).unwrap();
+        for _ in 0..4 {
+            world.block_tick(&path, 64).unwrap();
+            if world.get(0, 65, 0) >> 4 == 76 {
+                break;
+            }
+        }
+        assert_eq!(world.get(0, 65, 0) >> 4, 76, "torch relights");
+        for _ in 0..3 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        assert_eq!(world.get(1, 65, 0), (55 << 4) | 15);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Wiki: each repeater delay step adds one redstone tick (two game
+    /// ticks) on top of the previous setting.
+    #[test]
+    fn repeater_delay_steps_in_two_game_ticks() {
+        let mut flip = [0u64; 5];
+        for setting in 1u16..=4 {
+            let path = scratch(&format!("repeater-{setting}"));
+            let _ = std::fs::remove_file(&path);
+            let mut world = World::new();
+            world.import_block(0, 64, 0, 1 << 4).unwrap();
+            world.import_block(2, 64, 0, 1 << 4).unwrap();
+            world.import_block(2, 65, 0, 55 << 4).unwrap();
+            // Repeater facing east with the tested delay.
+            world
+                .import_block(1, 65, 0, (93 << 4) | 1 | ((setting - 1) << 2))
+                .unwrap();
+            world.import_block(0, 65, 0, (76 << 4) | 5).unwrap();
+            // The support stone under the repeater is the only wake source.
+            world.update_and_save(&path, 1, 64, 0, 1 << 4).unwrap();
+            for tick in 1..=24u64 {
+                world.block_tick(&path, 64).unwrap();
+                if world.get(2, 65, 0) & 15 != 0 {
+                    flip[usize::from(setting)] = tick;
+                    break;
+                }
+            }
+            assert_ne!(flip[usize::from(setting)], 0, "setting {setting}");
+            std::fs::remove_file(path).unwrap();
+        }
+        for setting in 2..=4 {
+            assert_eq!(
+                flip[setting] - flip[setting - 1],
+                2,
+                "one delay step must equal one redstone tick"
+            );
+        }
+    }
+
+    /// Wiki: comparators resolve two game ticks late, carry the container
+    /// strength unchanged in compare mode, and subtract the side strength.
+    #[test]
+    fn comparator_carries_container_strength_and_subtracts_side() {
+        let path = scratch("comparator");
+        let _ = std::fs::remove_file(&path);
+        let mut world = World::new();
+        world.import_block(4, 64, 0, 1 << 4).unwrap();
+        world.import_block(4, 65, 0, 54 << 4).unwrap(); // chest behind
+        world.import_block(6, 64, 0, 1 << 4).unwrap();
+        world.import_block(6, 65, 0, 55 << 4).unwrap(); // front dust
+        world
+            .update_and_save(&path, 5, 65, 0, 149 << 4 | 1)
+            .unwrap(); // facing east
+        world.set_device_comparator_inputs([((4, 65, 0), 12u8)].into_iter().collect());
+        world.block_tick(&path, 64).unwrap();
+        world.block_tick(&path, 64).unwrap();
+        assert_eq!(world.get(5, 65, 0) >> 4, 149, "comparator holds delay");
+        for _ in 0..4 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        assert_eq!(world.get(5, 65, 0) >> 4, 150);
+        assert_eq!(world.comparator_outputs[&(5, 65, 0)], 12);
+        // Side line: a redstone block eight blocks away delivers level 8
+        // to the side input at (5, 65, 1). Every dust sits on stone so the
+        // support sweep keeps the circuit intact.
+        for z in 1..=9 {
+            world.import_block(5, 64, z, 1 << 4).unwrap();
+        }
+        for z in 1..=8 {
+            world.import_block(5, 65, z, 55 << 4).unwrap();
+        }
+        world.update_and_save(&path, 5, 65, 9, 152 << 4).unwrap();
+        for _ in 0..24 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        assert_eq!(world.get(5, 65, 1), (55 << 4) | 8, "side strength 8");
+        assert_eq!(
+            world.comparator_outputs[&(5, 65, 0)],
+            12,
+            "compare mode keeps the stronger rear input"
+        );
+        // Toggle to subtract mode: 12 - 8 = 4.
+        world.interact_device(&path, 5, 65, 0).unwrap();
+        for _ in 0..8 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        assert_eq!(world.comparator_outputs[&(5, 65, 0)], 4);
+        assert_eq!(world.get(6, 65, 0), (55 << 4) | 4);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Dust circuits must cross chunk borders (x = 16 and x = -16) without
+    /// any special casing: the wake path is coordinate-agnostic.
+    #[test]
+    fn dust_lines_cross_chunk_boundaries() {
+        for (sign, z) in [(1, 0), (-1, 6)] {
+            let path = scratch(&format!("chunk-{sign}"));
+            let _ = std::fs::remove_file(&path);
+            let mut world = World::new();
+            for x in 13..=19 {
+                world.import_block(sign * x, 64, z, 1 << 4).unwrap();
+            }
+            for x in 15..=19 {
+                world.import_block(sign * x, 65, z, 55 << 4).unwrap();
+            }
+            world
+                .update_and_save(&path, sign * 14, 65, z, (76 << 4) | 5)
+                .unwrap();
+            for _ in 0..60 {
+                world.block_tick(&path, 64).unwrap();
+            }
+            for (x, level) in [(15u16, 15u16), (16, 14), (18, 12)] {
+                assert_eq!(
+                    world.get(sign * i32::from(x), 65, z),
+                    (55 << 4) | level,
+                    "sign {sign} dust at |x|={x}"
+                );
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Wiki: stone buttons stay on for 20 game ticks, wooden for 30.
+    #[test]
+    fn buttons_release_after_twenty_and_thirty_game_ticks() {
+        for (id, duration) in [(77u16, 20usize), (143, 30)] {
+            let path = scratch(&format!("button-{id}"));
+            let _ = std::fs::remove_file(&path);
+            let mut world = World::new();
+            world.update_and_save(&path, 0, 64, 0, 1 << 4).unwrap();
+            world.update_and_save(&path, 0, 65, 0, id << 4).unwrap();
+            world.interact_device(&path, 0, 65, 0).unwrap();
+            assert_eq!(world.get(0, 65, 0), (id << 4) | 8);
+            for _ in 0..duration - 1 {
+                world.block_tick(&path, 64).unwrap();
+            }
+            assert_eq!(
+                world.get(0, 65, 0) & 8,
+                8,
+                "id {id} still pressed at tick {}",
+                duration - 1
+            );
+            for _ in 0..2 {
+                world.block_tick(&path, 64).unwrap();
+            }
+            assert_eq!(
+                world.get(0, 65, 0),
+                id << 4,
+                "id {id} must release at tick {duration}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    /// Wiki: a block of redstone powers every adjacent dust at strength 15,
+    /// and the line beyond decays normally.
+    #[test]
+    fn redstone_block_powers_dust_on_every_face() {
+        let path = scratch("rs-block");
+        let _ = std::fs::remove_file(&path);
+        let mut world = World::new();
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1), (2, 0)] {
+            world.import_block(x, 63, z, 1 << 4).unwrap();
+            world.import_block(x, 64, z, 55 << 4).unwrap();
+        }
+        world.import_block(0, 63, 0, 1 << 4).unwrap();
+        world.update_and_save(&path, 0, 64, 0, 152 << 4).unwrap();
+        for _ in 0..12 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            assert_eq!(world.get(x, 64, z), (55 << 4) | 15, "dust at ({x},0)");
+        }
+        assert_eq!(world.get(2, 64, 0), (55 << 4) | 14);
+        std::fs::remove_file(path).unwrap();
     }
 }

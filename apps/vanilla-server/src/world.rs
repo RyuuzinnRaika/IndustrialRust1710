@@ -1332,7 +1332,7 @@ impl World {
                     55 => {
                         self.pending_circuit.insert(pos);
                     }
-                    27 | 29 | 33 | 75 | 76 | 93 | 94 | 149 | 150 | 157 => {
+                    23 | 27 | 29 | 33 | 75 | 76 | 93 | 94 | 149 | 150 | 157 | 158 => {
                         self.pending_devices.insert(pos);
                     }
                     _ => {}
