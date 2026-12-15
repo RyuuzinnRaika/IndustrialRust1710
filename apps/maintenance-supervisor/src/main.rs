@@ -321,7 +321,9 @@ impl Supervisor {
                 // a restart.
                 println!("[maintenance] server exited; supervisor terminating");
                 io::stdout().flush().ok();
-                return Ok(status.code().unwrap_or(0));
+                // On Unix a child terminated by a signal has no exit code;
+                // do not report that abnormal exit as a successful shutdown.
+                return Ok(status.code().unwrap_or(1));
             }
             let remaining = next_backup.saturating_duration_since(Instant::now());
             if remaining > Duration::ZERO {
