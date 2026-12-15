@@ -4,8 +4,8 @@
 use crate::player::PlayerPosition;
 use crate::world::World;
 
-const HALF_WIDTH: f64 = 0.3;
-const HEIGHT: f64 = 1.8;
+pub(crate) const HALF_WIDTH: f64 = 0.3;
+pub(crate) const HEIGHT: f64 = 1.8;
 const EPS: f64 = 1e-7;
 /// Half-pixel foot tolerance shared by `support_top` and the farmland
 /// trample probe: farmland (60) collides at 15/16, so a supported landing

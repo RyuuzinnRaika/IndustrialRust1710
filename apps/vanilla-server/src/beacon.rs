@@ -10,8 +10,7 @@
 //! Scope boundaries (deliberately documented, not accidental):
 //!   * Pyramid level counts only valid mineral blocks (iron 42, gold 41,
 //!     diamond 57, emerald 133) in the four standard layers under the beacon
-//!     column. The 1.7.10 beam-transparency rule (the column above the
-//!     beacon must stay air/glass/pane) is enforced by
+//!     column. The 1.7.10 zero-light-opacity sky rule is enforced by
 //!     [`crate::world::World::beacon_level`] on top of this pure counter.
 //!   * The secondary effect is stored, validated and echoed exactly like the
 //!     primary one, but only the primary effect is applied to players; vanilla
@@ -100,14 +99,23 @@ pub fn radius_for(level: u8) -> i32 {
     10 + 10 * i32::from(level)
 }
 
-/// True when a player position lies inside the beacon's axis-aligned cube of
-/// `radius_for(level)` blocks around the beacon column center.
+/// Test the player-sized bounding box against the vanilla beacon search box.
+/// The beacon block's unit box expands by the level radius on every side;
+/// vanilla then sets its upper Y bound to the world height (256).
 pub fn in_range(beacon: Position, level: u8, player: (f64, f64, f64)) -> bool {
     let radius = f64::from(radius_for(level));
-    let dx = player.0 - f64::from(beacon.0);
-    let dy = player.1 - f64::from(beacon.1);
-    let dz = player.2 - f64::from(beacon.2);
-    dx.abs() <= radius && dy.abs() <= radius && dz.abs() <= radius
+    let (x, y, z) = (
+        f64::from(beacon.0),
+        f64::from(beacon.1),
+        f64::from(beacon.2),
+    );
+    let half = crate::physics::HALF_WIDTH;
+    player.0 + half > x - radius
+        && player.0 - half < x + 1.0 + radius
+        && player.1 + crate::physics::HEIGHT > y - radius
+        && player.1 < 256.0
+        && player.2 + half > z - radius
+        && player.2 - half < z + 1.0 + radius
 }
 
 /// Bounded documented pyramid rule: the level is the count of *consecutive*
@@ -472,14 +480,37 @@ mod tests {
     }
 
     #[test]
+    fn beacon_effect_search_extends_up_to_world_height() {
+        // Official 1.7.10 aoq.x expands the beacon AABB by level*10+10,
+        // then sets the upper Y bound to the world's height.
+        let beacon = (0, 70, 0);
+        assert!(in_range(beacon, 1, (0.5, 100.0, 0.5)));
+        assert!(in_range(beacon, 1, (0.5, 55.0, 0.5)));
+        assert!(!in_range(beacon, 1, (0.5, 47.0, 0.5)));
+        assert!(in_range(beacon, 1, (0.5, 255.9, 0.5)));
+        assert!(!in_range(beacon, 1, (0.5, 256.0, 0.5)));
+        assert!(in_range(beacon, 1, (0.5, 48.3, 0.5)));
+        assert!(!in_range(beacon, 1, (0.5, 48.1, 0.5)));
+        assert!(in_range(beacon, 1, (21.29, 70.0, 0.5)));
+        assert!(!in_range(beacon, 1, (21.31, 70.0, 0.5)));
+        assert!(in_range(beacon, 1, (-20.29, 70.0, 0.5)));
+        assert!(!in_range(beacon, 1, (-20.31, 70.0, 0.5)));
+        let negative = (-100, 70, -100);
+        assert!(in_range(negative, 1, (-120.29, 70.0, -99.5)));
+        assert!(!in_range(negative, 1, (-120.31, 70.0, -99.5)));
+        assert!(in_range(negative, 1, (-99.5, 70.0, -120.29)));
+        assert!(!in_range(negative, 1, (-99.5, 70.0, -120.31)));
+    }
+
+    #[test]
     fn activation_radius_is_ten_plus_ten_per_level() {
         assert_eq!(radius_for(1), 20);
         assert_eq!(radius_for(4), 50);
         let beacon = (0, 70, 0);
         assert!(in_range(beacon, 1, (20.0, 70.0, 0.0)));
-        assert!(!in_range(beacon, 1, (20.5, 70.0, 0.0)));
+        assert!(!in_range(beacon, 1, (21.5, 70.0, 0.0)));
         assert!(in_range(beacon, 4, (0.0, 70.0, -50.0)));
-        assert!(!in_range(beacon, 1, (0.0, 91.0, 0.0)));
+        assert!(!in_range(beacon, 1, (0.0, 256.0, 0.0)));
     }
 
     #[test]
