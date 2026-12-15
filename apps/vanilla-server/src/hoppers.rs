@@ -635,3 +635,58 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod issue1082_potion_nbt_probe {
+    use super::*;
+    fn potion(amplifier: i8, damage: i16) -> Stack {
+        use fastnbt::Value;
+        use std::collections::HashMap;
+        let effect = Value::Compound(HashMap::from([
+            ("Id".into(), Value::Byte(1)),
+            ("Amplifier".into(), Value::Byte(amplifier)),
+            ("Duration".into(), Value::Int(200)),
+        ]));
+        let nbt = Value::Compound(HashMap::from([(
+            "CustomPotionEffects".into(),
+            Value::List(vec![effect]),
+        )]));
+        Stack {
+            id: 373,
+            count: 1,
+            damage,
+            nbt: Some(crate::item_nbt::from_value(&nbt).unwrap()),
+        }
+    }
+
+    #[test]
+    fn tagged_potions_use_empty_hopper_slots_and_never_combine() {
+        let first = potion(0, 8194);
+        let altered_tag = potion(1, 8194);
+        let altered_damage = Stack {
+            damage: 8193,
+            ..first
+        };
+        assert!(first.is_valid() && altered_tag.is_valid() && altered_damage.is_valid());
+        assert_ne!(
+            crate::item_nbt::wire(first.nbt.unwrap()),
+            crate::item_nbt::wire(altered_tag.nbt.unwrap())
+        );
+        let mut source = [Some(altered_tag), Some(altered_damage)];
+        let mut target = [Some(first); 5];
+        assert!(!move_one(&mut source, &mut target));
+        assert_eq!(source, [Some(altered_tag), Some(altered_damage)]);
+        assert_eq!(target, [Some(first); 5]);
+        target[4] = None;
+        assert!(move_one(&mut source, &mut target));
+        assert_eq!(source, [None, Some(altered_damage)]);
+        assert_eq!(target[4], Some(altered_tag));
+        assert!(!move_one(&mut source, &mut target));
+        assert_eq!(source[1], Some(altered_damage));
+        assert_eq!(target[0], Some(first));
+        assert_eq!(
+            crate::item_nbt::wire(target[4].unwrap().nbt.unwrap()),
+            crate::item_nbt::wire(altered_tag.nbt.unwrap())
+        );
+    }
+}
