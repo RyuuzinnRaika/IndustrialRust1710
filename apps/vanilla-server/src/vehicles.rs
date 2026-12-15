@@ -14,6 +14,10 @@ const FIRST_ID: i32 = 1_400_000;
 const LIMIT: usize = 64;
 const SAVE_VERSION: u8 = 1;
 const MAX_SAVE_BYTES: u64 = 128 * 1024;
+// Vanilla 1.7.10 boat bounding box: 1.5 blocks across and 0.6 high.
+// The placement clearance is a separate rule, not a collision dimension.
+const HULL_WIDTH: f64 = 1.5;
+const HULL_HEIGHT: f64 = 0.6_f32 as f64;
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
@@ -30,6 +34,90 @@ struct Boat {
     strafe: f32,
     last_tick: u64,
 }
+// These are disposable per-tick coordinates; persistent and wire formats do not change.
+#[derive(Clone, Copy)]
+struct BoatStep {
+    center: [f64; 2],
+    y: f64,
+    delta: [f64; 2],
+    remaining: u64,
+    stopped: bool,
+}
+
+fn water_at(world: &World, p: PlayerPosition) -> bool {
+    p.is_valid()
+        && matches!(
+            world.get(
+                p.x.floor() as i32,
+                (p.y - 0.25).floor() as i32,
+                p.z.floor() as i32
+            ) >> 4,
+            8 | 9
+        )
+}
+
+impl BoatStep {
+    fn for_tick(boat: &Boat, now: u64) -> Self {
+        Self {
+            center: [boat.position.x, boat.position.z],
+            y: boat.position.y,
+            delta: [0.0; 2],
+            remaining: now.saturating_sub(boat.last_tick).min(20),
+            stopped: false,
+        }
+    }
+
+    fn position(self, delta: [f64; 2]) -> PlayerPosition {
+        PlayerPosition {
+            x: self.center[0] + delta[0],
+            y: self.y,
+            z: self.center[1] + delta[1],
+        }
+    }
+
+    fn moves(self, age: u64) -> bool {
+        self.remaining >= age && !self.stopped
+    }
+}
+
+fn clip_boat_axis(steps: &[BoatStep], motion: &mut [[f64; 2]], axis: usize) {
+    // Same-time positions in both directions; use the resolved X positions
+    // when testing Z. No pair may consume gap already reserved for its peer.
+    for (i, a) in steps.iter().enumerate() {
+        for (j, b) in steps.iter().enumerate().skip(i + 1) {
+            if (a.y - b.y).abs() >= HULL_HEIGHT {
+                continue;
+            }
+            let other = 1 - axis;
+            let offset = if axis == 1 {
+                (a.center[other] + motion[i][other]) - (b.center[other] + motion[j][other])
+            } else {
+                a.center[other] - b.center[other]
+            };
+            if offset.abs() >= HULL_WIDTH {
+                continue;
+            }
+            let separation = b.center[axis] - a.center[axis];
+            if separation == 0.0 {
+                // A legacy overlapping save may still separate along this axis.
+                continue;
+            }
+            let (left, right) = if separation > 0.0 { (i, j) } else { (j, i) };
+            let gap = (separation.abs() - HULL_WIDTH).max(0.0);
+            let a_toward = steps[left].delta[axis].max(0.0);
+            let b_toward = (-steps[right].delta[axis]).max(0.0);
+            if a_toward + b_toward > gap {
+                // Give each hull an equal share of the gap unless the peer
+                // needs less. Do not rely on a peer moving out of the way.
+                let a_room = (gap * 0.5).max(gap - b_toward);
+                let b_room = (gap * 0.5).max(gap - a_toward);
+                motion[left][axis] = motion[left][axis].min(a_room);
+                motion[right][axis] = motion[right][axis].max(-b_room);
+            }
+        }
+    }
+}
+
 impl Boat {
     fn spawn(&self) -> Event {
         let mut body = Vec::new();
@@ -282,47 +370,91 @@ impl Boats {
     /// Advances each boat at most once per server tick, independent of client packet rate.
     /// Only a valid water column can propel a boat; solid obstacles stop its motion.
     pub fn tick(&mut self, world: &World, now: u64) -> Vec<(PlayerPosition, Event)> {
-        let mut events = Vec::new();
-        for boat in self.active.values_mut() {
-            let steps = now.saturating_sub(boat.last_tick).min(20);
-            if steps == 0 {
-                continue;
-            }
-            boat.last_tick = now;
-            for _ in 0..steps {
+        let mut steps: Vec<_> = self
+            .active
+            .values()
+            .map(|boat| BoatStep::for_tick(boat, now))
+            .collect();
+        let max_steps = steps.iter().map(|step| step.remaining).max().unwrap_or(0);
+        if max_steps == 0 {
+            return Vec::new();
+        }
+        let mut motions = vec![[0.0; 2]; steps.len()];
+        // Simulate the same age before considering a later step for any boat.
+        for age in (1..=max_steps).rev() {
+            for (step, boat) in steps.iter_mut().zip(self.active.values_mut()) {
+                step.delta = [0.0; 2];
+                if !step.moves(age) {
+                    continue;
+                }
                 let rad = (boat.heading as f64).to_radians();
-                boat.velocity[0] = (boat.velocity[0] * 0.84
-                    + (-rad.sin() * f64::from(boat.forward) + rad.cos() * f64::from(boat.strafe))
-                        * 0.035)
-                    .clamp(-0.35, 0.35);
-                boat.velocity[1] = (boat.velocity[1] * 0.84
-                    + (rad.cos() * f64::from(boat.forward) + rad.sin() * f64::from(boat.strafe))
-                        * 0.035)
-                    .clamp(-0.35, 0.35);
-                let next = PlayerPosition {
-                    x: boat.position.x + boat.velocity[0],
-                    z: boat.position.z + boat.velocity[1],
-                    ..boat.position
-                };
-                let sample = (
-                    next.x.floor() as i32,
-                    (next.y - 0.25).floor() as i32,
-                    next.z.floor() as i32,
-                );
-                if !next.is_valid()
-                    || !matches!(world.get(sample.0, sample.1, sample.2) >> 4, 8 | 9)
+                let (sin, cos) = (rad.sin(), rad.cos());
+                let forward = f64::from(boat.forward);
+                let strafe = f64::from(boat.strafe);
+                step.delta = [
+                    (boat.velocity[0] * 0.84 + (-sin * forward + cos * strafe) * 0.035)
+                        .clamp(-0.35, 0.35),
+                    (boat.velocity[1] * 0.84 + (cos * forward + sin * strafe) * 0.035)
+                        .clamp(-0.35, 0.35),
+                ];
+                if !water_at(world, step.position(step.delta)) {
+                    step.stopped = true;
+                    step.delta = [0.0; 2];
+                    boat.velocity = [0.0; 2];
+                }
+            }
+            loop {
+                for (motion, step) in motions.iter_mut().zip(&steps) {
+                    *motion = step.delta;
+                }
+                clip_boat_axis(&steps, &mut motions, 0);
+                clip_boat_axis(&steps, &mut motions, 1);
+                // Clipping a diagonal can change the destination cell. Park
+                // that hull if the new cell is dry, and resolve again with its
+                // stationary bounding box. Every retry stops at least one hull.
+                let mut retry = false;
+                for ((step, motion), boat) in
+                    steps.iter_mut().zip(&motions).zip(self.active.values_mut())
                 {
-                    boat.velocity = [0.0, 0.0];
+                    if *motion != step.delta && !water_at(world, step.position(*motion)) {
+                        step.stopped = true;
+                        step.delta = [0.0; 2];
+                        boat.velocity = [0.0; 2];
+                        retry = true;
+                    }
+                }
+                if !retry {
                     break;
                 }
-                boat.position = next;
             }
-            events.push((
-                boat.position,
-                multiplayer::teleport(boat.id, &boat.position, boat.heading, 0.0),
-            ));
+            for ((step, motion), boat) in
+                steps.iter_mut().zip(&motions).zip(self.active.values_mut())
+            {
+                if step.moves(age) {
+                    boat.position = step.position(*motion);
+                    step.center = [boat.position.x, boat.position.z];
+                    boat.velocity = std::array::from_fn(|axis| {
+                        if motion[axis] == step.delta[axis] {
+                            motion[axis]
+                        } else {
+                            0.0
+                        }
+                    });
+                }
+            }
         }
-        events
+        self.active
+            .values_mut()
+            .zip(steps)
+            .filter(|(_, step)| step.remaining != 0)
+            .map(|(boat, _)| {
+                boat.last_tick = now;
+                (
+                    boat.position,
+                    multiplayer::teleport(boat.id, &boat.position, boat.heading, 0.0),
+                )
+            })
+            .collect()
     }
     pub fn snapshot(&self, observer: PlayerPosition) -> Vec<Event> {
         let mut events = Vec::new();
@@ -597,6 +729,175 @@ mod tests {
         assert_eq!(boats.boat_for(17), None);
         assert_eq!(boats.boat_for(18), Some(b));
         assert_eq!(spawned_id(&boats.snapshot(observer)[0]), b);
+    }
+
+    // Compare physical sides, not allocation order. Endpoint equality here
+    // is a scheduling guard, not proof of contact or absence of tunneling.
+    #[test]
+    fn next086_open_water_order_and_catch_up_equivalence() {
+        fn run(reverse_ids: bool, batched: bool, other_lane: bool) -> [PlayerPosition; 2] {
+            let mut world = World::new();
+            for z in [0, 8] {
+                for x in 0..=9 {
+                    world.import_block(x, 64, z, 8 << 4).unwrap();
+                }
+            }
+            let left = PlayerPosition {
+                x: 3.5,
+                y: 64.45,
+                z: 0.5,
+            };
+            let right = PlayerPosition {
+                x: 6.5,
+                z: if other_lane { 8.5 } else { 0.5 },
+                ..left
+            };
+            let mut boats = Boats::default();
+            let mut by_side = [0, 0];
+            for side in if reverse_ids { [1, 0] } else { [0, 1] } {
+                let start = [left, right][side];
+                let event = boats.place(&world, start, 0).unwrap();
+                let id = legacy_protocol::read_varint(&mut event.body.as_slice()).unwrap() as i32;
+                by_side[side] = id;
+                let rider = 17 + side as i32;
+                assert!(boats.mount(id, rider, start).is_some());
+                assert!(boats.control(rider, 0.0, 1.0, [270.0, 90.0][side]));
+            }
+            if batched {
+                boats.tick(&world, 20);
+            } else {
+                for tick in 1..=20 {
+                    boats.tick(&world, tick);
+                }
+            }
+            let positions = by_side.map(|id| boats.active[&id].position);
+            if !other_lane {
+                let gap = positions[1].x - positions[0].x;
+                assert!(
+                    (gap - HULL_WIDTH).abs() < 1e-9,
+                    "expected contact, got {gap}"
+                );
+            } else {
+                assert!(positions[0].x > left.x + 1.0);
+                assert!(positions[1].x < right.x - 1.0);
+            }
+            positions
+        }
+
+        for other_lane in [false, true] {
+            let expected = run(false, false, other_lane);
+            for (reverse, batched) in [(true, false), (false, true), (true, true)] {
+                assert_eq!(
+                    run(reverse, batched, other_lane),
+                    expected,
+                    "lane={other_lane}, reverse={reverse}, batched={batched}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn contact_caps_three_boats_without_relying_on_a_peer_to_move() {
+        fn simulate(layout: [usize; 3]) -> [[f64; 2]; 3] {
+            let steps = layout.map(|i| BoatStep {
+                center: [[0.0, 0.0], [1.6, 0.0], [3.2, 0.0]][i],
+                y: 64.45,
+                delta: [[0.30, 0.0], [0.35, 0.0], [-0.35, 0.0]][i],
+                remaining: 1,
+                stopped: false,
+            });
+            let mut motion = steps.map(|step| step.delta);
+            clip_boat_axis(&steps, &mut motion, 0);
+            clip_boat_axis(&steps, &mut motion, 1);
+            let mut by_position = [[0.0; 2]; 3];
+            for (id, &physical) in layout.iter().enumerate() {
+                by_position[physical] = motion[id];
+            }
+            by_position
+        }
+        let expected = simulate([0, 1, 2]);
+        for layout in [[0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            assert_eq!(simulate(layout), expected);
+        }
+        let x = std::array::from_fn::<_, 3, _>(|i| i as f64 * 1.6 + expected[i][0]);
+        assert!(x[1] - x[0] >= HULL_WIDTH - 1e-9);
+        assert!((x[2] - x[1] - HULL_WIDTH).abs() < 1e-9);
+    }
+
+    #[test]
+    fn contact_leaves_separate_heights_and_legacy_boats_moving_away_alone() {
+        let a = BoatStep {
+            center: [0.0, 0.0],
+            y: 64.45,
+            delta: [0.35, 0.0],
+            remaining: 1,
+            stopped: false,
+        };
+        for steps in [
+            [
+                a,
+                BoatStep {
+                    center: [1.6, 0.0],
+                    y: a.y + 1.0,
+                    delta: [-0.35, 0.0],
+                    ..a
+                },
+            ],
+            [
+                BoatStep {
+                    delta: [-0.35, 0.0],
+                    ..a
+                },
+                BoatStep {
+                    center: [0.5, 0.0],
+                    ..a
+                },
+            ],
+            [
+                a,
+                BoatStep {
+                    center: [1.55, 1.60],
+                    delta: [0.0, 0.0],
+                    ..a
+                },
+            ],
+        ] {
+            let expected = steps.map(|step| step.delta);
+            let mut motion = expected;
+            clip_boat_axis(&steps, &mut motion, 0);
+            clip_boat_axis(&steps, &mut motion, 1);
+            assert_eq!(motion, expected);
+        }
+    }
+
+    #[test]
+    fn diagonal_water_check_parks_at_last_valid_cell_after_contact() {
+        let mut world = World::new();
+        for (x, z) in [(0, 0), (1, 1), (2, 0)] {
+            world.import_block(x, 64, z, 8 << 4).unwrap();
+        }
+        let start = PlayerPosition {
+            x: 0.9,
+            y: 64.45,
+            z: 0.9,
+        };
+        let obstacle = PlayerPosition {
+            x: 2.45,
+            z: 0.5,
+            ..start
+        };
+        let mut boats = Boats::default();
+        assert!(boats.place(&world, start, 0).is_some());
+        assert!(boats.place(&world, obstacle, 0).is_some());
+        // Diagonal destination is water; clipping X leaves the diagonal
+        // destination in a dry cell. Neither axis should move the hull there.
+        boats.active.get_mut(&FIRST_ID).unwrap().velocity = [0.35, 0.35];
+        let events = boats.tick(&world, 1);
+        assert_eq!(
+            events.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+            [start, obstacle]
+        );
+        assert_eq!(boats.active[&FIRST_ID].velocity, [0.0, 0.0]);
     }
 
     #[test]
