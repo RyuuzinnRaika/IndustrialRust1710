@@ -3238,6 +3238,295 @@ impl World {
         }
         Ok(world)
     }
+
+    /// X-3 parity: `<world>.timers.json` — the mobs.json-style optional
+    /// cache for redstone timers that IRW1 deliberately does not contain.
+    /// Pending button/plate releases, torch inversions, repeater and
+    /// comparator delays and burn-out windows are stored as *remaining*
+    /// ticks relative to the saved clock, so loading them onto a freshly
+    /// started world (whose clock is zero) restores the exact countdown.
+    /// A missing sidecar leaves the historical full-length re-arm untouched;
+    /// a sidecar stamped with a different seed or dimension fails closed.
+    pub fn timers_location(path: &Path) -> PathBuf {
+        path.with_extension("timers.json")
+    }
+
+    /// True when at least one redstone timer would lose state on restart.
+    pub fn timers_active(&self) -> bool {
+        !self.pending_buttons.is_empty()
+            || !self.pending_torches.is_empty()
+            || !self.pending_repeaters.is_empty()
+            || !self.pending_comparators.is_empty()
+            || !self.pending_torch_extinguishes.is_empty()
+            || !self.torch_burnout_until.is_empty()
+    }
+
+    /// Atomically publish (or, once idle, remove) the timer sidecar.
+    /// The clock is never advanced by this write: entries keep counting
+    /// down in memory while the file mirrors their remaining ticks.
+    pub fn save_timers(&self, path: &Path) -> io::Result<()> {
+        crate::server_config::reject_parent_traversal(path)?;
+        if !self.timers_active() {
+            return match fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
+        let now = self.fluid_phase;
+        let remaining = |expiry: u64| expiry.saturating_sub(now);
+        let position = |&(x, y, z): &Position| {
+            vec![
+                serde_json::json!(x),
+                serde_json::json!(y),
+                serde_json::json!(z),
+            ]
+        };
+        let snapshot = serde_json::json!({
+            "format": 1,
+            "seed": self.natural_seed(),
+            "dimension": self.dimension(),
+            "buttons": self
+                .pending_buttons
+                .iter()
+                .map(|(pos, &expiry)| {
+                    let mut entry = position(pos);
+                    entry.push(serde_json::json!(remaining(expiry)));
+                    entry
+                })
+                .collect::<Vec<_>>(),
+            "torches": self
+                .pending_torches
+                .iter()
+                .map(|(pos, &(expiry, light))| {
+                    let mut entry = position(pos);
+                    entry.push(serde_json::json!(remaining(expiry)));
+                    entry.push(serde_json::json!(light));
+                    entry
+                })
+                .collect::<Vec<_>>(),
+            "repeaters": self
+                .pending_repeaters
+                .iter()
+                .map(|(pos, &(expiry, pending))| {
+                    let mut entry = position(pos);
+                    entry.push(serde_json::json!(remaining(expiry)));
+                    entry.push(serde_json::json!(pending));
+                    entry
+                })
+                .collect::<Vec<_>>(),
+            "comparators": self
+                .pending_comparators
+                .iter()
+                .map(|(pos, &(expiry, strength))| {
+                    let mut entry = position(pos);
+                    entry.push(serde_json::json!(remaining(expiry)));
+                    entry.push(serde_json::json!(strength));
+                    entry
+                })
+                .collect::<Vec<_>>(),
+            "extinguishes": self
+                .pending_torch_extinguishes
+                .iter()
+                .map(position)
+                .collect::<Vec<_>>(),
+            "burnout": self
+                .torch_burnout_until
+                .iter()
+                .map(|(pos, &expiry)| {
+                    let mut entry = position(pos);
+                    entry.push(serde_json::json!(remaining(expiry)));
+                    entry
+                })
+                .collect::<Vec<_>>(),
+        });
+        let data = serde_json::to_vec(&snapshot)
+            .map_err(|_| invalid("timer sidecar serialization failed"))?;
+        if data.len() > 512 * 1024 {
+            return Err(invalid("timer sidecar too large"));
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(invalid("timer sidecar destination must be a regular file"));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let temp = path.with_extension("timers.json.tmp");
+        {
+            let mut file = fs::File::create(&temp)?;
+            file.write_all(&data)?;
+            file.sync_all()?;
+        }
+        let published =
+            crate::save_replace::rename_with_retry(&temp, path, |from, to| fs::rename(from, to));
+        if published.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        published
+    }
+
+    /// Merge a previously saved countdown into a freshly loaded world.
+    /// Validation is exhaustive and fail-closed: nothing is mutated unless
+    /// the whole document parses, matches this world's stamp and stays
+    /// inside the tick/position bounds a 1.7.10 timer can ever reach.
+    pub fn load_timers(&mut self, path: &Path) -> io::Result<bool> {
+        crate::server_config::reject_parent_traversal(path)?;
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if bytes.len() > 512 * 1024 {
+            return Err(invalid("timer sidecar too large"));
+        }
+        let saved: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("invalid timer sidecar"))?;
+        let expected_seed = serde_json::to_value(self.natural_seed())
+            .map_err(|_| invalid("seed serialization failed"))?;
+        let expected_dimension = serde_json::to_value(self.dimension())
+            .map_err(|_| invalid("dimension serialization failed"))?;
+        if saved.get("format").and_then(serde_json::Value::as_u64) != Some(1)
+            || saved.get("seed") != Some(&expected_seed)
+            || saved.get("dimension") != Some(&expected_dimension)
+        {
+            return Err(invalid("timer sidecar belongs to a different world"));
+        }
+        let position = |entry: &serde_json::Value| -> Option<Position> {
+            let x = i32::try_from(entry.get(0)?.as_i64()?).ok()?;
+            let y = u8::try_from(entry.get(1)?.as_u64()?).ok()?;
+            let z = i32::try_from(entry.get(2)?.as_i64()?).ok()?;
+            in_bounds(x, i32::from(y), z).then_some((x, y, z))
+        };
+        // Each countdown must cover at least one game tick and no legacy
+        // redstone timer runs longer than the 160-tick burn-out window.
+        let ticks = |entry: &serde_json::Value| -> Option<u64> {
+            let value = entry.as_u64()?;
+            (1..=160).contains(&value).then_some(value)
+        };
+        let mut buttons = Vec::new();
+        let corrupt = || invalid("invalid timer sidecar entry");
+        for entry in saved
+            .get("buttons")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let pos = position(entry).ok_or_else(corrupt)?;
+            let remaining_ticks = entry.get(3).and_then(ticks).ok_or_else(corrupt)?;
+            buttons.push((pos, remaining_ticks));
+        }
+        let mut torches = Vec::new();
+        for entry in saved
+            .get("torches")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let pos = position(entry).ok_or_else(corrupt)?;
+            let remaining_ticks = entry.get(3).and_then(ticks).ok_or_else(corrupt)?;
+            let light = entry
+                .get(4)
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(corrupt)?;
+            torches.push((pos, (remaining_ticks, light)));
+        }
+        let mut repeaters = Vec::new();
+        for entry in saved
+            .get("repeaters")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let pos = position(entry).ok_or_else(corrupt)?;
+            let remaining_ticks = entry.get(3).and_then(ticks).ok_or_else(corrupt)?;
+            let pending = entry
+                .get(4)
+                .and_then(serde_json::Value::as_bool)
+                .ok_or_else(corrupt)?;
+            repeaters.push((pos, (remaining_ticks, pending)));
+        }
+        let mut comparators = Vec::new();
+        for entry in saved
+            .get("comparators")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let pos = position(entry).ok_or_else(corrupt)?;
+            let remaining_ticks = entry.get(3).and_then(ticks).ok_or_else(corrupt)?;
+            let raw = entry.get(4).and_then(serde_json::Value::as_u64);
+            let strength = raw
+                .and_then(|value| u8::try_from(value).ok())
+                .filter(|strength| *strength <= 15)
+                .ok_or_else(corrupt)?;
+            comparators.push((pos, (remaining_ticks, strength)));
+        }
+        let mut extinguishes = Vec::new();
+        for entry in saved
+            .get("extinguishes")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            extinguishes.push(position(entry).ok_or_else(corrupt)?);
+        }
+        let mut burnout = Vec::new();
+        for entry in saved
+            .get("burnout")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let pos = position(entry).ok_or_else(corrupt)?;
+            let remaining_ticks = entry.get(3).and_then(ticks).ok_or_else(corrupt)?;
+            burnout.push((pos, remaining_ticks));
+        }
+        if buttons.len() > 4096
+            || torches.len() > 4096
+            || repeaters.len() > 4096
+            || comparators.len() > 4096
+            || burnout.len() > 4096
+            || extinguishes.len() > 4096
+        {
+            return Err(invalid("timer sidecar exceeds the entry budget"));
+        }
+        // The loaded clock is zero, so the stored remaining ticks are the
+        // absolute expiries. Existing metadata re-arms are overwritten by
+        // the exact countdown; re-arms absent from the sidecar (timers the
+        // file never saw) keep their conservative release valve.
+        for (pos, value) in buttons {
+            self.pending_buttons.insert(pos, value);
+        }
+        for (pos, value) in torches {
+            self.pending_torches.insert(pos, value);
+        }
+        for (pos, value) in repeaters {
+            self.pending_repeaters.insert(pos, value);
+        }
+        for (pos, value) in comparators {
+            self.pending_comparators.insert(pos, value);
+        }
+        for pos in extinguishes {
+            self.pending_torch_extinguishes.insert(pos);
+        }
+        for (pos, value) in burnout {
+            self.torch_burnout_until.insert(pos, value);
+        }
+        Ok(true)
+    }
+
+    /// Monotonic world clock used by the redstone and fluid timers.
+    /// A freshly loaded world starts at zero, which is what the timer
+    /// sidecar's remaining-tick convention relies on.
+    pub fn clock_phase(&self) -> u64 {
+        self.fluid_phase
+    }
+
     fn write_to(&self, f: &mut impl Write) -> io::Result<()> {
         match self.generation {
             Generation::Flat => f.write_all(MAGIC)?,
@@ -8245,5 +8534,179 @@ mod piston_chunk_quasi_regressions {
             assert_eq!(snapshot.get(17, 64, 0), 1 << 4);
         }
         std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    fn timer_scratch(label: &str) -> (PathBuf, PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-timers-{label}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("world.irw");
+        (root, path)
+    }
+
+    #[test]
+    fn timers_sidecar_restores_the_exact_remaining_countdown() {
+        let (root, path) = timer_scratch("roundtrip");
+        let mut world = World::new();
+        world.save_new(&path).unwrap();
+        // A pressed button with 18 ticks scheduled, six of them elapsed.
+        world.fluid_phase = 6;
+        world.pending_buttons.insert((0, 64, 0), 24);
+        world.pending_torches.insert((1, 64, 0), (10, true));
+        world.pending_repeaters.insert((2, 64, 0), (9, false));
+        world.pending_comparators.insert((3, 64, 0), (8, 12));
+        world.pending_torch_extinguishes.insert((4, 64, 0));
+        world.torch_burnout_until.insert((5, 64, 0), 164);
+        world.save_timers(&World::timers_location(&path)).unwrap();
+
+        let mut reloaded = World::load(&path).unwrap();
+        assert_eq!(reloaded.clock_phase(), 0);
+        assert_eq!(reloaded.pending_buttons.len(), 0);
+        assert!(reloaded
+            .load_timers(&World::timers_location(&path))
+            .unwrap());
+        assert_eq!(reloaded.pending_buttons.get(&(0, 64, 0)), Some(&18));
+        assert_eq!(reloaded.pending_torches.get(&(1, 64, 0)), Some(&(4, true)));
+        assert_eq!(
+            reloaded.pending_repeaters.get(&(2, 64, 0)),
+            Some(&(3, false))
+        );
+        assert_eq!(
+            reloaded.pending_comparators.get(&(3, 64, 0)),
+            Some(&(2, 12))
+        );
+        assert!(reloaded.pending_torch_extinguishes.contains(&(4, 64, 0)));
+        assert_eq!(reloaded.torch_burnout_until.get(&(5, 64, 0)), Some(&158));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn timers_sidecar_disappears_once_the_world_is_idle() {
+        let (root, path) = timer_scratch("idle");
+        let mut world = World::new();
+        world.save_new(&path).unwrap();
+        let sidecar = World::timers_location(&path);
+        // Idle worlds never create the file, and idle saves are no-ops.
+        world.save_timers(&sidecar).unwrap();
+        assert!(!sidecar.exists());
+
+        world.pending_buttons.insert((0, 64, 0), 20);
+        world.save_timers(&sidecar).unwrap();
+        assert!(sidecar.exists());
+        world.pending_buttons.clear();
+        world.save_timers(&sidecar).unwrap();
+        assert!(!sidecar.exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn timers_sidecar_fails_closed_on_foreign_or_malformed_documents() {
+        let (root, path) = timer_scratch("fail-closed");
+        let mut world = World::new();
+        world.save_new(&path).unwrap();
+        let sidecar = World::timers_location(&path);
+
+        // An absent sidecar is the historical behavior, not an error.
+        assert!(!world.load_timers(&sidecar).unwrap());
+
+        let dimension = serde_json::to_value(world.dimension()).unwrap();
+        // A document stamped for another world may never bleed timers in.
+        fs::write(
+            &sidecar,
+            serde_json::json!({
+                "format": 1,
+                "seed": 1234,
+                "dimension": dimension,
+                "buttons": [[0, 64, 0, 5]],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            world
+                .load_timers(&sidecar)
+                .expect_err("foreign seed must fail")
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(world.pending_buttons.is_empty());
+
+        for corrupt in [
+            "not json".to_string(),
+            serde_json::json!({"format": 2, "seed": null, "dimension": dimension}).to_string(),
+            // A zero or absurd countdown cannot exist in 1.7.10.
+            serde_json::json!({
+                "format": 1, "seed": null, "dimension": dimension,
+                "buttons": [[0, 64, 0, 0]],
+            })
+            .to_string(),
+            serde_json::json!({
+                "format": 1, "seed": null, "dimension": dimension,
+                "buttons": [[0, 64, 0, 4_000_000]],
+            })
+            .to_string(),
+            serde_json::json!({
+                "format": 1, "seed": null, "dimension": dimension,
+                "comparators": [[0, 64, 0, 5, 16]],
+            })
+            .to_string(),
+            serde_json::json!({
+                "format": 1, "seed": null, "dimension": dimension,
+                "buttons": [[0, 300, 0, 5]],
+            })
+            .to_string(),
+        ] {
+            fs::write(&sidecar, corrupt).unwrap();
+            assert_eq!(
+                world
+                    .load_timers(&sidecar)
+                    .expect_err("corrupt sidecar must fail")
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(world.pending_buttons.is_empty());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn timers_sidecar_survives_a_real_button_press_restart() {
+        let (root, path) = timer_scratch("button-live");
+        let mut world = World::new();
+        world.import_block(0, 63, 0, 1 << 4).unwrap();
+        world
+            .update_and_save(&path, 0, 64, 0, (77 << 4) | 5)
+            .unwrap();
+        world.interact_device(&path, 0, 64, 0).unwrap();
+        world.block_tick(&path, 64).unwrap();
+        assert!(world.timers_active(), "press must schedule a release");
+        let sidecar = World::timers_location(&path);
+        world.save_timers(&sidecar).unwrap();
+
+        // Reload: metadata re-arm first (historical full 20 ticks), then
+        // the sidecar pins the strictly shorter true countdown.
+        let mut reloaded = World::load(&path).unwrap();
+        let rearmed = *reloaded
+            .pending_buttons
+            .get(&(0, 64, 0))
+            .expect("metadata re-arm must schedule the pressed button");
+        assert!(reloaded
+            .load_timers(&World::timers_location(&path))
+            .unwrap());
+        let exact = *reloaded.pending_buttons.get(&(0, 64, 0)).unwrap();
+        assert!(exact < rearmed, "{exact} must beat the {rearmed} re-arm");
+
+        // The restored timer still releases the button on schedule.
+        for _ in 0..exact {
+            reloaded.block_tick(&path, 64).unwrap();
+        }
+        assert_eq!(reloaded.get(0, 64, 0) & 8, 0, "button must release");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

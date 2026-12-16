@@ -11444,6 +11444,9 @@ fn main() -> io::Result<()> {
         initial.save_new(&world_path)?;
         initial
     };
+    // X-3: merge the exact remaining redstone countdown from the timer
+    // sidecar; an absent file keeps the metadata re-arm on load untouched.
+    loaded_world.load_timers(&World::timers_location(&world_path))?;
     let hanging_path = Arc::new(Hangings::location(&world_path));
     let hangings = Arc::new(Mutex::new(Hangings::load(&hanging_path)?));
     let map_path = Arc::new(Maps::location(&world_path));
@@ -11746,6 +11749,18 @@ fn main() -> io::Result<()> {
                     // Already committed TNT state is saved and resumed later.
                     if tick_shutdown.load(Ordering::Acquire) {
                         break;
+                    }
+                    // X-3: publish the redstone countdown sidecar at most
+                    // every five game ticks. Entries store remaining ticks,
+                    // so a restart resumes the exact countdown instead of
+                    // the metadata re-arm heuristic. Once every timer has
+                    // expired the idle write removes the file again.
+                    if gravity_world.clock_phase() % 5 == 0 {
+                        if let Err(error) =
+                            gravity_world.save_timers(&World::timers_location(&furnace_world_path))
+                        {
+                            eprintln!("TIMER SIDECAR STORAGE ERROR: {error}");
+                        }
                     }
                     match gravity_world.gravity_tick(&furnace_world_path, 64) {
                         Ok(changes) => {

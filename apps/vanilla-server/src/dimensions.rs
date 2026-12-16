@@ -119,10 +119,13 @@ impl DimensionManager {
         if !meta.file_type().is_file() || meta.len() > 1_048_576 {
             return Err(invalid("unsafe or oversized IRW4 dimension file"));
         }
-        let loaded = World::load(&path)?;
+        let mut loaded = World::load(&path)?;
         if loaded.extended_identity() != Some((self.seed, dimension)) {
             return Err(invalid("IRW4 dimension identity/seed mismatch"));
         }
+        // X-3: merge this dimension file's remaining redstone countdown;
+        // an absent timer sidecar keeps the metadata re-arm on load.
+        loaded.load_timers(&World::timers_location(&path))?;
         Ok(Some(loaded))
     }
 
