@@ -3223,4 +3223,140 @@ mod redstone_golden_1710 {
         assert_eq!(world.get(2, 64, 0), (55 << 4) | 14);
         std::fs::remove_file(path).unwrap();
     }
+
+    /// X-2 parity: wire polls the face directly above it. A redstone block
+    /// suspended over the wire energizes it at 15, and a pressed button
+    /// above the wire does the same (wiki: a button powers adjacent dust,
+    /// including the block beneath it).
+    #[test]
+    fn dust_energizes_from_a_source_directly_above() {
+        let path = scratch("above-source");
+        let _ = std::fs::remove_file(&path);
+        let mut world = World::new();
+        world.import_block(0, 63, 0, 1 << 4).unwrap();
+        world.import_block(0, 64, 0, 55 << 4).unwrap();
+        world.update_and_save(&path, 0, 65, 0, 152 << 4).unwrap();
+        for _ in 0..8 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        assert_eq!(world.get(0, 64, 0), (55 << 4) | 15, "source above");
+
+        // Wall button directly above the wire.
+        world.update_and_save(&path, 0, 65, 0, 0).unwrap();
+        world.import_block(0, 62, 0, 1 << 4).unwrap();
+        world.import_block(0, 63, 0, 55 << 4).unwrap();
+        world.import_block(1, 64, 0, 1 << 4).unwrap();
+        world
+            .update_and_save(&path, 0, 64, 0, (77 << 4) | 2)
+            .unwrap();
+        world.interact_device(&path, 0, 64, 0).unwrap();
+        for _ in 0..4 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        assert_eq!(world.get(0, 63, 0), (55 << 4) | 15, "button above wire");
+        // The press releases after 20 game ticks and the wire drops.
+        for _ in 0..18 {
+            world.block_tick(&path, 64).unwrap();
+        }
+        assert_eq!(world.get(0, 63, 0), 55 << 4, "wire drops with the button");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// X-1 parity: the wake topology follows the legacy per-class update
+    /// reach. A metadata flip of a reach-1 component stops at its own face;
+    /// wire/torch/repeater/comparator flips notify two blocks away; buttons
+    /// additionally notify the neighbourhood of their attachment block.
+    /// Placement and removal always take the `updateNearbyBlocks` reach.
+    #[test]
+    fn wake_reach_follows_legacy_update_classes() {
+        let path = scratch("wake-reach");
+        let _ = std::fs::remove_file(&path);
+        let mut world = World::new();
+        for x in -2..=4 {
+            world.import_block(x, 63, 0, 1 << 4).unwrap();
+        }
+        for x in 1..=4 {
+            world.import_block(x, 64, 0, 55 << 4).unwrap();
+        }
+        // Fence gate (107) beside the wire run.
+        world.import_block(0, 64, 0, 107 << 4).unwrap();
+
+        // --- reach-1 metadata flip: only the adjacent wire wakes.
+        world.pending_circuit.clear();
+        world.pending_devices.clear();
+        world
+            .update_and_save(&path, 0, 64, 0, (107 << 4) | 1)
+            .unwrap();
+        assert!(
+            world.pending_circuit.contains(&(1, 64, 0)),
+            "face neighbour wakes"
+        );
+        assert!(
+            !world.pending_circuit.contains(&(2, 64, 0)),
+            "taxicab-2 stays asleep"
+        );
+        assert!(
+            !world.pending_circuit.contains(&(3, 64, 0)),
+            "taxicab-3 stays asleep"
+        );
+
+        // --- wire metadata flip: two-block reach, three is out.
+        world.pending_circuit.clear();
+        world.pending_devices.clear();
+        world
+            .update_and_save(&path, 1, 64, 0, (55 << 4) | 7)
+            .unwrap();
+        assert!(world.pending_circuit.contains(&(2, 64, 0)));
+        assert!(
+            world.pending_circuit.contains(&(3, 64, 0)),
+            "wire notifies up to two blocks away"
+        );
+        assert!(
+            !world.pending_circuit.contains(&(4, 64, 0)),
+            "three blocks away receives no update"
+        );
+
+        // --- attachment class: a button wakes the neighbourhood of its
+        // support block, not merely its own faces.
+        world.update_and_save(&path, 1, 64, 0, 1 << 4).unwrap();
+        for x in -1..=1 {
+            world.import_block(x, 63, 1, 1 << 4).unwrap();
+        }
+        world.import_block(1, 64, 1, 55 << 4).unwrap(); // beside the support
+        world.import_block(-1, 64, 1, 55 << 4).unwrap(); // far from everything
+        world.import_block(0, 64, 1, 55 << 4).unwrap(); // beside the button
+        world.update_and_save(&path, 0, 64, 0, 0).unwrap();
+        world
+            .update_and_save(&path, 0, 64, 0, (77 << 4) | 2)
+            .unwrap(); // button facing +X into the support
+        world.pending_circuit.clear();
+        world.pending_devices.clear();
+        world
+            .update_and_save(&path, 0, 64, 0, (77 << 4) | 2 | 8)
+            .unwrap(); // press
+        assert!(
+            world.pending_circuit.contains(&(1, 64, 1)),
+            "support neighbourhood wakes with the button"
+        );
+        assert!(!world.pending_circuit.contains(&(-1, 64, 1)));
+
+        // --- placement/removal override: the gate flip above proves a
+        // same-ID flip is reach-1; replacing the gate with stone reaches
+        // two blocks even though the neighbours see a plain block.
+        world.pending_circuit.clear();
+        world.pending_devices.clear();
+        world.update_and_save(&path, 0, 64, 0, 1 << 4).unwrap(); // gate -> stone
+        assert!(
+            world.pending_circuit.contains(&(2, 64, 0)),
+            "a different-ID replacement runs updateNearbyBlocks"
+        );
+        world.pending_circuit.clear();
+        world.pending_devices.clear();
+        world.update_and_save(&path, 0, 64, 0, 0).unwrap(); // removal
+        assert!(
+            world.pending_circuit.contains(&(2, 64, 0)),
+            "removal runs updateNearbyBlocks"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 }

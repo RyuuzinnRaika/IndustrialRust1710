@@ -1177,7 +1177,10 @@ impl World {
             self.mark_lighting_changed(movement.to.0, movement.to.2, 0, 12 << 4);
             self.wake_gravity(movement.to.0, movement.to.1, movement.to.2);
             self.wake_gravity(movement.from.0, movement.from.1, movement.from.2);
-            self.wake_block_updates(movement.to.0, movement.to.1, movement.to.2);
+            // The landing cell received a block (placement semantics) and
+            // the source cell lost one (removal semantics, auto-detected
+            // because the cell is now air).
+            self.wake_block_updates_with_source(movement.to.0, movement.to.1, movement.to.2, 0);
             self.wake_block_updates(movement.from.0, movement.from.1, movement.from.2);
         }
         Ok(moved)
@@ -1196,6 +1199,30 @@ impl World {
     /// Wake fluids and powered dust around an edited block, without scanning
     /// every generated chunk. Source types are 1.7.10 8=water and 10=lava.
     fn wake_block_updates(&mut self, x: i32, y: i32, z: i32) {
+        let source = self.get(x, y, z);
+        self.wake_block_updates_with_source(x, y, z, source);
+    }
+
+    /// Wake pending evaluators after a change at (x, y, z). `source` is the
+    /// block that left the cell (0 when a block was placed), so the Java
+    /// reach classes survive a removal: the changed cell may already be air.
+    ///
+    /// Java 1.7.10 update topology (wiki "Tutorial:Quasi-connectivity"
+    /// update tables, plus `Block.updateNearbyBlocks` for placement and
+    /// removal):
+    ///
+    /// - Placement/removal of any block runs `updateNearbyBlocks`, which is
+    ///   the update-based QC ("BUD") path reaching two taxicab blocks.
+    /// - Wire, torch, repeater and comparator *state changes* also notify up
+    ///   to two blocks away.
+    /// - Buttons, levers, plates, hooks, detector rails and trapped chests
+    ///   notify themselves plus the neighbourhood of their attachment block.
+    /// - Every other state change only touches its immediate neighbours.
+    ///
+    /// Waking beyond those classes makes update-based QC circuits converge
+    /// too eagerly: a mechanism that merely *should* be active must stay
+    /// inert until an update actually reaches it.
+    fn wake_block_updates_with_source(&mut self, x: i32, y: i32, z: i32, source: u16) {
         for (nx, ny, nz) in [
             (x, y, z),
             (x + 1, y, z),
@@ -1310,9 +1337,11 @@ impl World {
                 self.comparator_outputs.remove(&pos);
             }
         }
-        // A strong input may power a solid neighbor, then weakly feed dust
-        // or a device one additional block away. Wake only redstone at this
-        // distance, not fluid/ecology: O(36) fixed neighborhood probes.
+        // Reach-gated second stage. A strong input may power a solid
+        // neighbour and weakly feed dust or a device one block behind it, so
+        // placement/removal and the four reach-2 component classes probe the
+        // fixed O(36) taxicab-2 neighbourhood; attachment components instead
+        // wake the six neighbours of their attachment block.
         const FACES: [(i32, i32, i32); 6] = [
             (1, 0, 0),
             (-1, 0, 0),
@@ -1321,9 +1350,60 @@ impl World {
             (0, 0, 1),
             (0, 0, -1),
         ];
-        for (dx, dy, dz) in FACES {
+        let id = source >> 4;
+        let cell = self.get(x, y, z);
+        // Placement, removal or a different-ID replacement runs the Java
+        // `updateNearbyBlocks` path (two-block reach). `source == 0` marks
+        // callers that know a block appeared or vanished at this cell.
+        // Same-ID metadata flips follow the component's own reach class.
+        let changed_kind = source == 0 || cell >> 4 != id;
+        let reach_two = changed_kind || matches!(id, 55 | 75 | 76 | 93 | 94 | 149 | 150);
+        if reach_two {
+            for (dx, dy, dz) in FACES {
+                for (ex, ey, ez) in FACES {
+                    let (nx, ny, nz) = (x + dx + ex, y + dy + ey, z + dz + ez);
+                    if !in_bounds(nx, ny, nz) {
+                        continue;
+                    }
+                    let pos = (nx, ny as u8, nz);
+                    match self.get(nx, ny, nz) >> 4 {
+                        55 => {
+                            self.pending_circuit.insert(pos);
+                        }
+                        23 | 27 | 29 | 33 | 75 | 76 | 93 | 94 | 149 | 150 | 157 | 158 => {
+                            self.pending_devices.insert(pos);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        } else if matches!(id, 28 | 69 | 70 | 72 | 77 | 131 | 143 | 147 | 148) {
+            // Attachment components update the neighbourhood of the block
+            // they hang on. The legacy metadata identifies that parent:
+            // plates, chests and detector rails sit on the block below;
+            // levers and buttons use the torch orientation table (1..4
+            // wall faces, everything else the floor).
+            let parent = match id {
+                69 => match source & 7 {
+                    0 | 7 => (0, 1, 0),
+                    1 => (-1, 0, 0),
+                    2 => (1, 0, 0),
+                    3 => (0, 0, -1),
+                    4 => (0, 0, 1),
+                    _ => (0, -1, 0),
+                },
+                77 | 143 => match source & 7 {
+                    1 => (-1, 0, 0),
+                    2 => (1, 0, 0),
+                    3 => (0, 0, -1),
+                    4 => (0, 0, 1),
+                    _ => (0, -1, 0),
+                },
+                _ => (0, -1, 0),
+            };
+            let (px, py, pz) = (x + parent.0, y + parent.1, z + parent.2);
             for (ex, ey, ez) in FACES {
-                let (nx, ny, nz) = (x + dx + ex, y + dy + ey, z + dz + ez);
+                let (nx, ny, nz) = (px + ex, py + ey, pz + ez);
                 if !in_bounds(nx, ny, nz) {
                     continue;
                 }
@@ -1715,6 +1795,22 @@ impl World {
             // code inspected only horizontal neighbours and could not energize
             // dust placed directly on a powered block.
             strongest = strongest.max(u16::from(self.signal_into((x, y - 1, z), (x, y, z))));
+            // Java 1.7.10 wire polls all six faces: a source directly ABOVE
+            // the wire (redstone block, pressed button/plate, strongly powered
+            // opaque relay) feeds it. Dust is excluded from that query
+            // because `signal_into` reports a wire at full strength towards
+            // the block beneath it; a vertical wire instead carries its level
+            // with the ordinary one-strength decay.
+            let above = self.get(x, y + 1, z);
+            if above >> 4 == 55 {
+                strongest = strongest.max((above & 15).saturating_sub(1));
+            } else {
+                strongest = strongest.max(u16::from(self.signal_into((x, y + 1, z), (x, y, z))));
+            }
+            let below = self.get(x, y - 1, z);
+            if below >> 4 == 55 {
+                strongest = strongest.max((below & 15).saturating_sub(1));
+            }
             for (nx, nz) in [(x - 1, z), (x + 1, z), (x, z - 1), (x, z + 1)] {
                 // Dust climbs one block when there is air above the
                 // current dust, or descends along a block edge.
@@ -1934,6 +2030,14 @@ impl World {
             .as_ref()
             .is_some_and(|before| *before != self.pending_chain_tnt);
         let tnt_changed = primed_before.is_some();
+
+        // The pre-change block for every cell: removals must keep the
+        // removed block's reach class even though the cell is air by the
+        // time the wake runs after commit.
+        let old_blocks: BTreeMap<Position, u16> = changes
+            .keys()
+            .map(|&p| (p, self.get(p.0, i32::from(p.1), p.2)))
+            .collect();
 
         if !changes.is_empty() {
             // Decaying oak leaves may yield a sapling or apple. Stage these
@@ -2220,9 +2324,9 @@ impl World {
             self.pending_buttons.remove(&pos);
         }
         let mut changed = Vec::with_capacity(changes.len());
-        for (x, y, z) in changes.keys().copied() {
+        for (&(x, y, z), &old) in &old_blocks {
             changed.push((x, i32::from(y), z));
-            self.wake_block_updates(x, i32::from(y), z);
+            self.wake_block_updates_with_source(x, i32::from(y), z, old);
         }
         Ok((changed, committed_drops))
     }
@@ -2368,7 +2472,8 @@ impl World {
             if !in_bounds(x, y, z) || block >> 4 > 255 || !seen.insert((x, y, z)) {
                 return Err(invalid("invalid batched block update"));
             }
-            if next.get(x, y, z) == block {
+            let previous = next.get(x, y, z);
+            if previous == block {
                 continue;
             }
             let key = (x, y as u8, z);
@@ -2381,7 +2486,7 @@ impl World {
                 return Err(invalid("too many edited blocks"));
             }
             next.wake_gravity(x, y, z);
-            next.wake_block_updates(x, y, z);
+            next.wake_block_updates_with_source(x, y, z, previous);
             changed = true;
         }
         if changed {
@@ -2471,7 +2576,7 @@ impl World {
         }
         self.mark_lighting_changed(x, z, previous, block);
         self.wake_gravity(x, y, z);
-        self.wake_block_updates(x, y, z);
+        self.wake_block_updates_with_source(x, y, z, previous);
         if matches!(previous >> 4, 17 | 162) || matches!(block >> 4, 17 | 162) {
             self.wake_leaves(x, y, z);
         }
@@ -2638,7 +2743,7 @@ impl World {
         for (x, y, z, previous, block) in different {
             next.mark_lighting_changed(x, z, previous, block);
             next.wake_gravity(x, y, z);
-            next.wake_block_updates(x, y, z);
+            next.wake_block_updates_with_source(x, y, z, previous);
             if matches!(previous >> 4, 17 | 162) || matches!(block >> 4, 17 | 162) {
                 next.wake_leaves(x, y, z);
             }
@@ -2765,7 +2870,7 @@ impl World {
             let previous = self.get(x, y, z);
             next.mark_lighting_changed(x, z, previous, block);
             next.wake_gravity(x, y, z);
-            next.wake_block_updates(x, y, z);
+            next.wake_block_updates_with_source(x, y, z, previous);
             if matches!(previous >> 4, 17 | 162) || matches!(block >> 4, 17 | 162) {
                 next.wake_leaves(x, y, z);
             }
@@ -2784,7 +2889,9 @@ impl World {
         if block == self.base_block(x, y as u8, z) {
             if self.edits.remove(&key).is_some() {
                 self.wake_gravity(x, y, z);
-                self.wake_block_updates(x, y, z);
+                // Import/reset semantics follow placement reach so a whole
+                // imported circuit re-evaluates from every seeded cell.
+                self.wake_block_updates_with_source(x, y, z, 0);
             }
             return Ok(());
         }
@@ -2793,7 +2900,7 @@ impl World {
         }
         self.edits.insert(key, block);
         self.wake_gravity(x, y, z);
-        self.wake_block_updates(x, y, z);
+        self.wake_block_updates_with_source(x, y, z, 0);
         Ok(())
     }
 
