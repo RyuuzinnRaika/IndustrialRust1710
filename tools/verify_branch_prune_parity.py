@@ -16,8 +16,15 @@ never implements product behaviour). It:
   * reports set equality, per-tool-only members, and PR-label disagreements,
   * writes a dated JSON report the operator can archive for the soak window.
 
-GITHUB_TOKEN is required: the incumbent refuses without it and unauthenticated
-list endpoints are heavily rate-limited, which would skew the comparison.
+GITHUB_TOKEN is required for the live mode: the incumbent refuses without
+it and unauthenticated list endpoints are heavily rate-limited, which would
+skew the comparison.
+
+--fixture-dir switches to OFFLINE replay: the directory must hold captured
+pruner stdout as "python.out" and "rust.out" (exactly what the live mode
+parses). The same comparison and report pipeline runs with no network, no
+token and no Rust binary, so the harness logic itself is verifiable on
+machines without credentials. Fixture mode never executes anything.
 
 Usage:
   # build the Rust pruner first:
@@ -25,6 +32,7 @@ Usage:
   set GITHUB_TOKEN=ghp_...
   python tools/verify_branch_prune_parity.py
   python tools/verify_branch_prune_parity.py --json-out reports/prune-parity.json
+  python tools/verify_branch_prune_parity.py --fixture-dir path/to/captures
 """
 from __future__ import annotations
 
@@ -72,6 +80,81 @@ def parse_skips(stdout: str) -> list[str]:
     return [m.group(1) for line in stdout.splitlines() if (m := SKIP_RE.match(line.strip()))]
 
 
+def build_report(
+    repo: str,
+    py_stdout: str,
+    rs_stdout: str,
+    source: str,
+) -> tuple[dict, bool]:
+    """Shared comparison pipeline for the live and fixture replay modes."""
+    py_cands = parse_candidates(py_stdout)
+    rs_cands = parse_candidates(rs_stdout)
+    py_skips = parse_skips(py_stdout)
+    rs_skips = parse_skips(rs_stdout)
+
+    only_python = sorted(set(py_cands) - set(rs_cands))
+    only_rust = sorted(set(rs_cands) - set(py_cands))
+    common = set(py_cands) & set(rs_cands)
+    label_diffs = sorted(
+        ({"branch": n, "python": py_cands[n], "rust": rs_cands[n]}
+         for n in common if py_cands[n] != rs_cands[n]),
+        key=lambda d: d["branch"],
+    )
+    match = not only_python and not only_rust and not label_diffs
+
+    report = {
+        "verified_at": datetime.now(timezone.utc).isoformat(),
+        "repo": repo,
+        "source": source,
+        "dry_run_only": True,
+        "python_candidate_count": len(py_cands),
+        "rust_candidate_count": len(rs_cands),
+        "python_skips": py_skips,
+        "rust_skips": rs_skips,
+        "match": match,
+        "only_in_python": only_python,
+        "only_in_rust": only_rust,
+        "label_disagreements": label_diffs,
+    }
+    return report, match
+
+
+def run_fixture(args: argparse.Namespace) -> int:
+    """Replay captured pruner stdout through the comparison without any
+    network access, token or pruner execution. Never writes branch state."""
+    captures = {
+        "python": args.fixture_dir / "python.out",
+        "rust": args.fixture_dir / "rust.out",
+    }
+    for label, path in captures.items():
+        if not path.is_file():
+            print(
+                f"ERROR: {label} capture not found: {path}\n"
+                "       fixture mode expects python.out and rust.out files "
+                "holding each pruner's captured stdout.",
+                file=sys.stderr,
+            )
+            return 2
+    outputs = {
+        label: path.read_text(encoding="utf-8", errors="replace")
+        for label, path in captures.items()
+    }
+    report, match = build_report(
+        args.repo, outputs["python"], outputs["rust"], f"fixture:{args.fixture_dir}"
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    if match:
+        print("PARITY: PASS - captured outputs produced the same candidate set")
+        return 0
+    print("PARITY: FAIL - candidate sets differ (see only_in_* / label_disagreements)")
+    return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     here = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(description=__doc__)
@@ -97,7 +180,16 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="also write the parity report here (dated JSON)",
     )
+    parser.add_argument(
+        "--fixture-dir",
+        type=Path,
+        help="offline replay of captured pruner stdout (python.out, rust.out); "
+        "requires no GITHUB_TOKEN and executes nothing",
+    )
     args = parser.parse_args(argv)
+
+    if args.fixture_dir is not None:
+        return run_fixture(args)
 
     if not os.environ.get("GITHUB_TOKEN"):
         print(
@@ -138,34 +230,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 3
 
-    py_cands = parse_candidates(py.stdout)
-    rs_cands = parse_candidates(rs.stdout)
-    py_skips = parse_skips(py.stdout)
-    rs_skips = parse_skips(rs.stdout)
-
-    only_python = sorted(set(py_cands) - set(rs_cands))
-    only_rust = sorted(set(rs_cands) - set(py_cands))
-    common = set(py_cands) & set(rs_cands)
-    label_diffs = sorted(
-        ({"branch": n, "python": py_cands[n], "rust": rs_cands[n]}
-         for n in common if py_cands[n] != rs_cands[n]),
-        key=lambda d: d["branch"],
-    )
-    match = not only_python and not only_rust and not label_diffs
-
-    report = {
-        "verified_at": datetime.now(timezone.utc).isoformat(),
-        "repo": args.repo,
-        "dry_run_only": True,
-        "python_candidate_count": len(py_cands),
-        "rust_candidate_count": len(rs_cands),
-        "python_skips": py_skips,
-        "rust_skips": rs_skips,
-        "match": match,
-        "only_in_python": only_python,
-        "only_in_rust": only_rust,
-        "label_disagreements": label_diffs,
-    }
+    report, match = build_report(args.repo, py.stdout, rs.stdout, "live")
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
