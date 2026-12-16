@@ -2054,7 +2054,7 @@ impl World {
             if let Some((stored, _)) = decorations.as_ref() {
                 for (&(x, y, z), &next) in &changes {
                     let old_id = self.get(x, i32::from(y), z) >> 4;
-                    if old_id == next >> 4 || !matches!(old_id, 25 | 63 | 68 | 84 | 140) {
+                    if old_id == next >> 4 || !matches!(old_id, 25 | 63 | 68 | 84 | 140 | 144) {
                         continue;
                     }
                     let at = (x, i32::from(y), z);

@@ -1,6 +1,7 @@
 //! Protocol 5 (Minecraft Java 1.7.10) decorative block state.
 //! These sidecar records are world-owned, bounded and atomically replaced.
-//! They are not yet exported to Anvil TileEntities.
+//! Sign text and skull types are additionally projected to Anvil
+//! TileEntities by the offline exporter.
 use crate::inventory::Stack;
 use crate::world;
 use legacy_protocol::{write_string, write_varint};
@@ -52,6 +53,8 @@ pub struct Decorations {
     records: BTreeMap<String, i16>,
     #[serde(default)]
     pots: BTreeMap<String, Stack>,
+    #[serde(default)]
+    skulls: BTreeMap<String, u8>,
 }
 impl Default for Decorations {
     fn default() -> Self {
@@ -61,6 +64,7 @@ impl Default for Decorations {
             notes: BTreeMap::new(),
             records: BTreeMap::new(),
             pots: BTreeMap::new(),
+            skulls: BTreeMap::new(),
         }
     }
 }
@@ -74,6 +78,7 @@ impl Decorations {
             || self.notes.len() > MAX_RECORDS
             || self.records.len() > MAX_RECORDS
             || self.pots.len() > MAX_RECORDS
+            || self.skulls.len() > MAX_RECORDS
         {
             return Err(invalid("decoration version or capacity exceeded"));
         }
@@ -99,6 +104,14 @@ impl Decorations {
             parse_key(pos)?;
             if !pot_compatible(*stack) {
                 return Err(invalid("invalid potted item"));
+            }
+        }
+        for (pos, kind) in &self.skulls {
+            parse_key(pos)?;
+            // 1.7.10 TileEntitySkull SkullType: skeleton, wither, zombie,
+            // player, cave spider, creeper and the author skull (0..=6).
+            if *kind > 6 {
+                return Err(invalid("invalid skull type"));
             }
         }
         Ok(())
@@ -151,6 +164,12 @@ impl Decorations {
                 return Err(invalid("orphaned flower pot: no matching world block"));
             }
         }
+        for position in self.skulls.keys() {
+            let (x, y, z) = parse_key(position)?;
+            if world.get(x, y, z) >> 4 != 144 {
+                return Err(invalid("orphaned skull: no matching world block"));
+            }
+        }
         Ok(())
     }
 
@@ -196,6 +215,46 @@ impl Decorations {
         next.save(path)?;
         *self = next;
         Ok(())
+    }
+    /// Record a placed skull's type. Vanilla keeps the type only inside the
+    /// TileEntity, so losing it would silently render every skull as a
+    /// skeleton head after reload.
+    pub fn set_skull(&mut self, path: &Path, position: Position, kind: u8) -> io::Result<()> {
+        if !world::in_bounds(position.0, position.1, position.2) || kind > 6 {
+            return Err(invalid("invalid skull update"));
+        }
+        let mut next = self.clone();
+        next.skulls.insert(key(position), kind);
+        next.save(path)?;
+        *self = next;
+        Ok(())
+    }
+    /// Stage a sign text change without publishing it; the Anvil importer
+    /// composes a whole store from staged snapshots before one write.
+    pub(crate) fn staged_sign(&self, position: Position, lines: [String; 4]) -> io::Result<Self> {
+        if !world::in_bounds(position.0, position.1, position.2) || !valid_sign_lines(&lines) {
+            return Err(invalid("invalid sign update"));
+        }
+        let mut next = self.clone();
+        next.signs.insert(key(position), lines);
+        next.encoded()?;
+        Ok(next)
+    }
+    pub(crate) fn staged_skull(&self, position: Position, kind: u8) -> io::Result<Self> {
+        if !world::in_bounds(position.0, position.1, position.2) || kind > 6 {
+            return Err(invalid("invalid skull update"));
+        }
+        let mut next = self.clone();
+        next.skulls.insert(key(position), kind);
+        next.encoded()?;
+        Ok(next)
+    }
+    /// Borrowed iteration for the offline Anvil TileEntity projection.
+    pub(crate) fn signs_iter(&self) -> impl Iterator<Item = (&str, &[String; 4])> {
+        self.signs.iter().map(|(k, v)| (k.as_str(), v))
+    }
+    pub(crate) fn skulls_iter(&self) -> impl Iterator<Item = (&str, &u8)> {
+        self.skulls.iter().map(|(k, v)| (k.as_str(), v))
     }
     pub fn note(&self, position: Position) -> u8 {
         *self.notes.get(&key(position)).unwrap_or(&0)
@@ -280,6 +339,7 @@ impl Decorations {
             next.notes.remove(&position);
             next.records.remove(&position);
             next.pots.remove(&position);
+            next.skulls.remove(&position);
         }
         next.encoded()?;
         Ok(next)
@@ -291,7 +351,8 @@ impl Decorations {
         let removed = next.signs.remove(&key).is_some()
             | next.notes.remove(&key).is_some()
             | next.records.remove(&key).is_some()
-            | next.pots.remove(&key).is_some();
+            | next.pots.remove(&key).is_some()
+            | next.skulls.remove(&key).is_some();
         if removed {
             next.save(path)?;
             *self = next;
@@ -323,6 +384,19 @@ impl Decorations {
             }
         }
         Ok(packets)
+    }
+    pub(crate) fn skulls_in(
+        &self,
+        chunks: &std::collections::BTreeSet<(i32, i32)>,
+    ) -> io::Result<Vec<(Position, u8)>> {
+        let mut records = Vec::new();
+        for (key, kind) in &self.skulls {
+            let position = parse_key(key)?;
+            if chunks.contains(&(position.0.div_euclid(16), position.2.div_euclid(16))) {
+                records.push((position, *kind));
+            }
+        }
+        Ok(records)
     }
 }
 
@@ -418,6 +492,54 @@ pub fn pot_packet((x, y, z): Position, stack: Option<Stack>) -> io::Result<Vec<u
     body.extend_from_slice(&(gzip.len() as i16).to_be_bytes());
     body.extend_from_slice(&gzip);
     Ok(body)
+}
+/// S35 Update Tile Entity generic branch (action 0) for a skull block.
+/// The 1.7.10 client merges the NBT into `TileEntitySkull`, which carries
+/// the skull type; rotation is block metadata and needs no tile sync.
+pub fn skull_packet((x, y, z): Position, kind: u8, rotation: u8) -> io::Result<Vec<u8>> {
+    use flate2::{write::GzEncoder, Compression};
+    #[derive(Serialize)]
+    struct SkullNbt<'a> {
+        id: &'a str,
+        x: i32,
+        y: i32,
+        z: i32,
+        #[serde(rename = "SkullType")]
+        skull_type: i8,
+        #[serde(rename = "Rot")]
+        rot: i8,
+    }
+    if !world::in_bounds(x, y, z) || kind > 6 || rotation > 15 {
+        return Err(invalid("invalid skull tile entity"));
+    }
+    let nbt = fastnbt::to_bytes(&SkullNbt {
+        id: "Skull",
+        x,
+        y,
+        z,
+        skull_type: kind as i8,
+        rot: rotation as i8,
+    })
+    .map_err(|_| invalid("invalid skull NBT"))?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&nbt)?;
+    let gzip = encoder.finish()?;
+    if gzip.len() > i16::MAX as usize {
+        return Err(invalid("oversized skull NBT"));
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&x.to_be_bytes());
+    body.extend_from_slice(&(y as i16).to_be_bytes());
+    body.extend_from_slice(&z.to_be_bytes());
+    body.push(0);
+    body.extend_from_slice(&(gzip.len() as i16).to_be_bytes());
+    body.extend_from_slice(&gzip);
+    Ok(body)
+}
+/// True when the four lines fit the 1.7.10 sign text contract; used by the
+/// Anvil importer to reject hostile Sign tiles before publishing them.
+pub fn valid_sign_lines(lines: &[String; 4]) -> bool {
+    lines.iter().all(|line| valid_line(line))
 }
 pub fn disc_event((x, y, z): Position, disc: Option<i16>) -> Vec<u8> {
     let mut body = Vec::with_capacity(18);
@@ -805,5 +927,72 @@ mod tests {
             damage: 0,
             nbt: None,
         }));
+    }
+
+    #[test]
+    fn skull_records_roundtrip_and_reject_impossible_types() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ir1710-skulls-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("world.decorations.json");
+
+        let mut store = Decorations::default();
+        store.set_skull(&path, (9, 64, 9), 3).unwrap();
+        let reloaded = Decorations::load(&path).unwrap();
+        assert_eq!(reloaded.skulls.get("9,64,9").copied(), Some(3));
+
+        // 1.7.10 SkullType stops at the author skull (6).
+        assert!(store.set_skull(&path, (9, 64, 10), 7).is_err());
+
+        // Mining-style removal clears the record, and the packet carries
+        // the type plus the metadata rotation.
+        store.remove(&path, (9, 64, 9)).unwrap();
+        assert!(Decorations::load(&path).unwrap().skulls.is_empty());
+        let packet = skull_packet((9, 64, 9), 2, 3).unwrap();
+        assert_eq!(&packet[0..4], &9i32.to_be_bytes());
+        assert_eq!(packet[10], 0, "generic update-tile action");
+        assert!(skull_packet((9, 64, 9), 7, 0).is_err());
+        assert!(skull_packet((9, 64, 9), 1, 16).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skull_records_fail_closed_against_orphans_and_tampering() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-skull-orphan-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("world.decorations.json");
+        let mut store = Decorations::default();
+        store.set_skull(&path, (9, 64, 9), 1).unwrap();
+
+        let world = world::World::new();
+        assert_eq!(
+            store
+                .verify_world_references(&world)
+                .expect_err("skull over air must fail")
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        let mut supported = world::World::new();
+        supported.import_block(9, 64, 9, 144 << 4).unwrap();
+        store.verify_world_references(&supported).unwrap();
+
+        // A hand-edited sidecar may not smuggle an out-of-range type.
+        let text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        assert!(text.contains("\"9,64,9\":1"), "{text}");
+        let tampered = text.replace("\"9,64,9\":1", "\"9,64,9\":9");
+        fs::write(&path, tampered).unwrap();
+        assert!(Decorations::load(&path).is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }

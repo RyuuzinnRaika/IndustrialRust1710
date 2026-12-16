@@ -91,6 +91,8 @@ struct Restored {
     hoppers: BTreeMap<Position, [Option<Stack>; HOPPER_SLOTS]>,
     brewers: BTreeMap<Position, Brewer>,
     spawners: BTreeMap<Position, crate::mobs::SpawnerSpec>,
+    signs: BTreeMap<Position, [String; 4]>,
+    skulls: BTreeMap<Position, u8>,
 }
 
 fn reject(reason: impl std::fmt::Display) -> io::Error {
@@ -292,6 +294,47 @@ fn absorb_tile(world: &World, restored: &mut Restored, value: &fastnbt::Value) -
                     brew_time: nonnegative_short(&tile, "BrewTime")?,
                 },
             );
+        }
+        // Sign text rides the decoration sidecar after import; the four
+        // legacy text fields are the only payload (rotation is block meta).
+        "Sign" => {
+            if !matches!(block, 63 | 68) {
+                return Err(invalid("sign tile does not match a sign block"));
+            }
+            if tile.items.is_some() {
+                return Err(invalid("Sign tile must not carry an Items list"));
+            }
+            reject_unknown_fields(&tile, &["Text1", "Text2", "Text3", "Text4"])?;
+            let mut lines = std::array::from_fn(|_| String::new());
+            for (index, field) in ["Text1", "Text2", "Text3", "Text4"].iter().enumerate() {
+                match tile.extra.get(*field) {
+                    None => {}
+                    Some(fastnbt::Value::String(text)) => lines[index] = text.clone(),
+                    _ => {
+                        return Err(reject(format!("Sign field {field} is not a string")));
+                    }
+                }
+            }
+            if !crate::decorations::valid_sign_lines(&lines) {
+                return Err(invalid("sign text exceeds the 1.7.10 line contract"));
+            }
+            restored.signs.insert(pos, lines);
+        }
+        // TileEntitySkull keeps only the skull type; body rotation is the
+        // block metadata, which the chunk import already restores.
+        "Skull" => {
+            if block != 144 {
+                return Err(invalid("skull tile does not match a skull block"));
+            }
+            if tile.items.is_some() {
+                return Err(invalid("Skull tile must not carry an Items list"));
+            }
+            reject_unknown_fields(&tile, &["SkullType"])?;
+            let kind = match tile.extra.get("SkullType") {
+                Some(fastnbt::Value::Byte(value)) if (0..=6).contains(value) => *value as u8,
+                _ => return Err(invalid("Skull tile has an invalid SkullType")),
+            };
+            restored.skulls.insert(pos, kind);
         }
         other => {
             return Err(reject(format!(
@@ -559,6 +602,24 @@ fn publish_containers(destination: &Path, restored: &Restored, world: &World) ->
         mobs.save(world)?;
         published += 1;
     }
+    if !restored.signs.is_empty() || !restored.skulls.is_empty() {
+        // Sign text and skull types share the decoration sidecar. Each
+        // staged step re-validates the whole store, so a hostile snapshot
+        // cannot publish malformed records; write_sidecar keeps the same
+        // collision and retry rules as the container stores.
+        let mut store = crate::decorations::Decorations::default();
+        for (pos, lines) in &restored.signs {
+            store = store.staged_sign(*pos, lines.clone())?;
+        }
+        for (pos, kind) in &restored.skulls {
+            store = store.staged_skull(*pos, *kind)?;
+        }
+        write_sidecar(
+            &crate::decorations::Decorations::location(destination),
+            &store.encoded()?,
+        )?;
+        published += 1;
+    }
     Ok(published)
 }
 
@@ -761,6 +822,8 @@ mod tests {
             (4, 64, 1, 154 << 4),
             (5, 64, 1, 117 << 4),
             (6, 64, 1, 52),
+            (7, 64, 1, (63 << 4) | 3),
+            (8, 64, 1, (144 << 4) | 2),
         ] {
             world.update_and_save(&src, x, y, z, b).unwrap();
         }
@@ -802,12 +865,23 @@ mod tests {
             )
             .unwrap();
         fs::write(Brewers::location(&src), brewers.encoded().unwrap()).unwrap();
+        // U parity: sign text and skull type live in the decoration sidecar.
+        let decoration_src = crate::decorations::Decorations::location(&src);
+        let mut decos = crate::decorations::Decorations::default();
+        decos
+            .set_sign(
+                &decoration_src,
+                (7, 64, 1),
+                ["Hi".to_owned(), String::new(), String::new(), String::new()],
+            )
+            .unwrap();
+        decos.set_skull(&decoration_src, (8, 64, 1), 3).unwrap();
 
         let snap = root.join("snapshot");
         // Every edited tile column is inside the export's flat view: 25 chunks.
         assert_eq!(export_with_storage(&world, &snap, &src).unwrap(), 25);
         let target = root.join("recovered.irw");
-        assert_eq!(import(&snap, &target).unwrap(), (25, 1, 4));
+        assert_eq!(import(&snap, &target).unwrap(), (25, 1, 5));
 
         let back = World::load(&target).unwrap();
         assert_eq!(back.get(6, 64, 1), 52);
@@ -841,6 +915,24 @@ mod tests {
             .get((5, 64, 1));
         assert_eq!(brewer.slots[0], Some(stack(373, 1)));
         assert_eq!(brewer.brew_time, 100);
+        // Sign text and skull type round-trip through the Anvil snapshot.
+        let decos = crate::decorations::Decorations::load(
+            &crate::decorations::Decorations::location(&target),
+        )
+        .unwrap();
+        assert_eq!(
+            decos.signs_iter().collect::<Vec<_>>(),
+            vec![(
+                "7,64,1",
+                &["Hi".to_owned(), String::new(), String::new(), String::new()]
+            )]
+        );
+        assert_eq!(
+            decos.skulls_iter().collect::<Vec<_>>(),
+            vec![("8,64,1", &3u8)]
+        );
+        // The skull body rotation is block metadata and survives the chunk path.
+        assert_eq!(back.get(8, 64, 1), (144 << 4) | 2);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -851,7 +943,33 @@ mod tests {
             (
                 vec![],
                 tile("Sign", 1, 64, 1, None),
-                "was not produced by this exporter",
+                "sign tile does not match a sign block",
+            ),
+            (
+                vec![],
+                tile("Skull", 1, 64, 1, None),
+                "skull tile does not match a skull block",
+            ),
+            (
+                vec![(17, 63)],
+                {
+                    let mut sign = tile("Sign", 1, 64, 1, None);
+                    sign.extra
+                        .insert("Text1".into(), fastnbt::Value::String("x".repeat(16)));
+                    sign
+                },
+                "sign text exceeds the 1.7.10 line contract",
+            ),
+            (
+                vec![(17, 144)],
+                {
+                    let mut skull = tile("Skull", 1, 64, 1, None);
+                    skull
+                        .extra
+                        .insert("SkullType".into(), fastnbt::Value::Byte(9));
+                    skull
+                },
+                "invalid SkullType",
             ),
             (
                 vec![],

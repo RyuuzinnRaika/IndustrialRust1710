@@ -136,6 +136,18 @@ fn push_tile(
     Ok(())
 }
 
+/// Push one pre-built, item-less tile into its chunk column.
+fn push_value_tile(columns: &mut TileColumns, tile: TileEntity) -> io::Result<()> {
+    let nbt = fastnbt::to_bytes(&tile).map_err(|_| invalid("cannot encode decoration NBT"))?;
+    let value =
+        fastnbt::from_bytes::<Value>(&nbt).map_err(|_| invalid("cannot decode decoration NBT"))?;
+    columns
+        .entry((tile.x.div_euclid(16), tile.z.div_euclid(16)))
+        .or_default()
+        .push(value);
+    Ok(())
+}
+
 /// Load persisted stores only, never currently mutable in-memory state. The
 /// export caller must hold the world session lock and reject pending journals.
 pub(crate) fn load(world: &World, world_path: &Path) -> io::Result<TileColumns> {
@@ -256,6 +268,56 @@ pub(crate) fn load(world: &World, world_path: &Path) -> io::Result<TileColumns> 
                 .or_default()
                 .push(value);
         }
+    }
+
+    // Sign text and skull type ride the decoration sidecar. A record whose
+    // block has vanished would project orphaned text onto another block,
+    // so the projection re-checks the block id and fails closed.
+    let decorations = crate::decorations::Decorations::load(
+        &crate::decorations::Decorations::location(world_path),
+    )?;
+    for (key, lines) in decorations.signs_iter() {
+        let pos = position(key)?;
+        if !matches!(world.get(pos.0, pos.1, pos.2) >> 4, 63 | 68) {
+            return Err(invalid("sign text does not match a sign block"));
+        }
+        let mut extra = BTreeMap::new();
+        for (field, line) in ["Text1", "Text2", "Text3", "Text4"].into_iter().zip(lines) {
+            extra.insert(field.to_owned(), Value::String(line.clone()));
+        }
+        push_value_tile(
+            &mut columns,
+            TileEntity {
+                id: "Sign".to_owned(),
+                x: pos.0,
+                y: pos.1,
+                z: pos.2,
+                items: None,
+                extra,
+            },
+        )?;
+    }
+    for (key, kind) in decorations.skulls_iter() {
+        let pos = position(key)?;
+        let block = world.get(pos.0, pos.1, pos.2);
+        if block >> 4 != 144 {
+            return Err(invalid("skull type does not match a skull block"));
+        }
+        let mut extra = BTreeMap::new();
+        extra.insert("SkullType".to_owned(), Value::Byte(*kind as i8));
+        // Vanilla TileEntitySkull has no Rot field: the body rotation is
+        // the block metadata, exported as-is inside the chunk data.
+        push_value_tile(
+            &mut columns,
+            TileEntity {
+                id: "Skull".to_owned(),
+                x: pos.0,
+                y: pos.1,
+                z: pos.2,
+                items: None,
+                extra,
+            },
+        )?;
     }
 
     for (&chunk, values) in &columns {

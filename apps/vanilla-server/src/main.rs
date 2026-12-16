@@ -962,13 +962,14 @@ fn visible_decoration_events(
     decorations: &Mutex<Decorations>,
     chunks: &BTreeSet<(i32, i32)>,
 ) -> io::Result<Vec<Event>> {
-    let (signs, pots) = {
+    let (signs, pots, skulls) = {
         let storage = decorations
             .lock()
             .map_err(|_| bad("decorations lock poisoned"))?;
         (
             storage.sign_packets_in(chunks)?,
             storage.pot_packets_in(chunks)?,
+            storage.skulls_in(chunks)?,
         )
     };
     let state = world.lock().map_err(|_| bad("world mutex poisoned"))?;
@@ -983,6 +984,16 @@ fn visible_decoration_events(
     for body in pots {
         if tile_packet_position(&body).is_some_and(|(x, y, z)| state.get(x, y, z) >> 4 == 140) {
             events.push(Event { id: 0x35, body });
+        }
+    }
+    for ((x, y, z), kind) in skulls {
+        let block = state.get(x, y, z);
+        if block >> 4 == 144 {
+            // The body rotation is block metadata, the type the record.
+            events.push(Event {
+                id: 0x35,
+                body: decorations::skull_packet((x, y, z), kind, (block & 15) as u8)?,
+            });
         }
     }
     Ok(events)
@@ -7289,6 +7300,10 @@ fn play(
                     };
                     let mut w = world.lock().map_err(|_| bad("world mutex poisoned"))?;
                     let mut changed = false;
+                    // The skull type is erased the moment the held item is
+                    // consumed; capture it at the commit points below and
+                    // publish after the block-change broadcast.
+                    let mut placed_skull: Option<u8> = None;
                     // Only the selected server-held stack may place blocks.
                     if inventory.can_place(held) {
                         if let Some(stack) = inventory.held() {
@@ -7579,6 +7594,9 @@ fn play(
                                         .map_err(|_| bad("hopper lock poisoned"))?
                                         .register(hopper_path, (nx, ny, nz))?;
                                 }
+                                if changed && block_id == 144 {
+                                    placed_skull = Some(stack.damage.min(6) as u8);
+                                }
                             }
                         }
                     } else {
@@ -7623,6 +7641,23 @@ fn play(
                                     .map_err(|_| bad("decorations lock poisoned"))?
                                     .set_sign(decoration_path, pos, Default::default())?;
                                 send(s, 0x36, &decorations::sign_editor_packet(pos))?;
+                            }
+                            if let Some(kind) = placed_skull {
+                                // BlockSkull: the 1.7.10 SkullType survives
+                                // only inside the tile record; sync it so
+                                // the client renders the right head.
+                                decorations
+                                    .lock()
+                                    .map_err(|_| bad("decorations lock poisoned"))?
+                                    .set_skull(decoration_path, (nx, ny, nz), kind)?;
+                                hub.broadcast(Event {
+                                    id: 0x35,
+                                    body: decorations::skull_packet(
+                                        (nx, ny, nz),
+                                        kind,
+                                        (w.get(nx, ny, nz) & 15) as u8,
+                                    )?,
+                                });
                             }
                             if matches!(w.get(nx, ny, nz) >> 4, 64 | 71)
                                 && world::in_bounds(nx, ny + 1, nz)
