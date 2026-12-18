@@ -7667,6 +7667,12 @@ fn play(
                             // Persist only an accepted inventory mutation.
                             inventory.save(inventory_path)?;
                             send(s, 0x2f, &inventory.set_slot(slot)?)?;
+                            // A 2x2 grid mutation changes the derived craft
+                            // result slot; the server owns that result, so
+                            // resync the full window with it.
+                            if (1..=4).contains(&slot) {
+                                send(s, 0x30, &inventory.window_items())?;
+                            }
                             // A granted stack may land in the held slot or an
                             // armor slot: publish equipment immediately.
                             hub.set_equipment(entity_id, inventory.equipment());

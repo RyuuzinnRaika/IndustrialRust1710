@@ -159,6 +159,7 @@ fn relative(root: &Path, target: &Path) -> io::Result<PathBuf> {
         || name.ends_with(".minecarts.json")
         || name.ends_with(".hanging.json")
         || name.ends_with(".drops.json")
+        || name.ends_with(".experience.json")
         || name.ends_with(".irw")
         || is_player_state(rel)
         || is_anvil_region(rel))
@@ -398,6 +399,39 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), replacement);
         assert!(!preparation.exists());
         assert!(!journal.exists());
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    /// ADD-101/102 matrix follow-up: the C11 enchanting commit journals the
+    /// player inventory and `<player>.experience.json` together. The XP file
+    /// must pass the journaled target-type allowlist or every accepted
+    /// enchantment would error out mid-session.
+    #[test]
+    fn experience_file_is_a_journaled_target_type() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("ir1710-xpjournal-{}-{stamp}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let journal = directory.join("world.journal");
+        let inventory = directory.join("hero.survival.inventory.json");
+        let experience = directory.join("hero.survival.experience.json");
+        fs::write(&inventory, br#"{"version":1,"slots":[]}"#).unwrap();
+        commit(
+            &journal,
+            &[
+                (&inventory, br#"{"version":1,"slots":[1]}"#.to_vec()),
+                (&experience, br#"{"total":12}"#.to_vec()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(fs::read(&experience).unwrap(), br#"{"total":12}"#);
+        assert!(!journal.exists());
+        // An unrecognised target type still stays refused.
+        let junk = directory.join("hero.survival.experience.exe");
+        assert!(commit(&journal, &[(&junk, b"nope".to_vec())]).is_err());
         fs::remove_dir_all(&directory).unwrap();
     }
 
