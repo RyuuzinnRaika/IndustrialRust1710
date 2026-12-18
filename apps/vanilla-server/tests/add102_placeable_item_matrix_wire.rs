@@ -17,9 +17,12 @@
 //!
 //! Placement is the strict 1.7.10 registry (the docs/57 tightening): the
 //! old string 287 -> tripwire 132 mapping is gone and asserted rejected
-//! below. Raw block-item ids keep placing themselves exactly like the
-//! vanilla ItemBlock representation (/give 117 places a brewing stand
-//! block; the dedicated item 379 does the same).
+//! below, and the 9add38ab 407 -> 131 mapping is corrected out of it too:
+//! 407 is the TNT minecart and 401 the firework rocket in 1.7.10, so the
+//! hook places only as its own ItemBlock 131 (docs/58 records the
+//! misidentification). Raw block-item ids keep placing themselves exactly
+//! like the vanilla ItemBlock representation (/give 117 places a brewing
+//! stand block; the dedicated item 379 does the same).
 //!
 //! Real-client verification with an unmodified 1.7.10 client: NOT_RUN.
 
@@ -490,10 +493,13 @@ fn add102_placeable_item_matrix_over_the_wire() {
     assert_eq!(head_id, 26);
     assert_eq!(head_meta & 8, 8, "bed head must carry the 0x8 part bit");
 
-    // Tripwire hook item 407 places the tripwire source block 131 on a
-    // clicked wall face (vanilla ItemBlock semantics). The string line 132
-    // has no item at all - see the 287 reject below. The dz=+4 row is
-    // outside the popped assert grid in every direction.
+    // Tripwire hook item 131 places the tripwire source block 131 on a
+    // clicked wall face (vanilla ItemBlock semantics: the hook's item id
+    // IS its block id, so it places through the raw-id branch). 407 is
+    // the TNT minecart, not the hook — see the reject list below and
+    // docs/58. The string line 132 has no item at all - see the 287
+    // reject below. The dz=+4 row is outside the popped assert grid in
+    // every direction.
     let hx = gx - 4;
     let hz = gz + 4;
     creative_give(&mut client, 36, 4, 0);
@@ -504,11 +510,12 @@ fn add102_placeable_item_matrix_over_the_wire() {
             .0,
         4
     );
-    creative_give(&mut client, 36, 407, 0);
-    use_block(&mut client, hx, 64, hz, 5, Some((407, 0))); // east face
-    let (id, _meta) = block_at(&mut client, hx + 1, 64, hz, Duration::from_secs(5))
+    creative_give(&mut client, 36, 131, 0);
+    use_block(&mut client, hx, 64, hz, 5, Some((131, 0))); // east face
+    let (id, meta) = block_at(&mut client, hx + 1, 64, hz, Duration::from_secs(5))
         .expect("the tripwire hook must produce a Block Change");
-    assert_eq!(id, 131, "tripwire hook item 407 must place block 131");
+    assert_eq!(id, 131, "tripwire hook item 131 must place block 131");
+    assert_eq!(meta & 3, 3, "a hook on the east face carries meta 3");
 
     // Spec-mandated rejects on plain grass: seeds (wheat 295, pumpkin 361,
     // melon 362), carrot 391 and potato 392 only plant on farmland, and
@@ -529,8 +536,10 @@ fn add102_placeable_item_matrix_over_the_wire() {
     // Non-block items never place by raw id: the old string 287 -> tripwire
     // 132 mapping is gone, and tools, materials, spawn eggs or food must
     // answer with the visible air resync instead of minting stack.id as a
-    // block (vanilla has no ItemBlock for these ids).
-    for item in [287i16, 280, 256, 319, 322, 344] {
+    // block (vanilla has no ItemBlock for these ids). 407 (TNT minecart)
+    // and 401 (firework rocket) belong here too: 9add38ab briefly mapped
+    // 407 to the hook, but neither is a block item (docs/58).
+    for item in [287i16, 280, 256, 319, 322, 344, 407, 401] {
         let (cx, cz) = cells.pop_front().expect("grid");
         creative_give(&mut client, 36, item, 0);
         use_block(&mut client, cx, 63, cz, 1, Some((item, 0)));

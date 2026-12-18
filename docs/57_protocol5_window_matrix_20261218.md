@@ -88,7 +88,7 @@
 | 溶岩バケット | id **10** で配置 | `ItemBucket` は 11 | 流体エンジンが流れる溶岩を 10 でモデル化。水 (8) は vanilla 一致。add102 が現状固定 |
 | コマンドブロック | 非オペレーター配置拒否 (air resync) | アイテム所持なら配置可 | **stricter-than-vanilla ポリシー (A1/A3)**。セキュリティ優先で維持 |
 | スカル保存域 | sidecar は SkullType 0..=6 を保存 | 1.7.10 アイテムは 0..=4 | Anvil インポート忠実度の余裕。add101 は 0..=4 を検証 |
-| ブロック系アイテムの許容配置 | ~~`287→132`~~ **締約済み** (`p1-placement-gate`): 配置変換を純関数 `placement_block_for` に集約し、糸 287 の tripwire 化を除去 (air resync)、tripwire フック 407⇒131 を追加。raw ブロックアイテム ID の自己配置は vanilla ItemBlock 相当 (`/give 117` は設置可) として維持 | 非ブロックアイテムは設置不可 | follow-up PR で解消。add102 に非ブロック拒否アサートと 407 受理を検証同梱 |
+| ブロック系アイテムの許容配置 | ~~`287→132`~~ **締約済み** (`p1-placement-gate`): 配置変換を純関数 `placement_block_for` に集約し、糸 287 の tripwire 化を除去 (air resync)、~~tripwire フック 407⇒131 を追加~~ **407 は TNT トロッコの誤識別** (フックは ItemBlock 131。docs/58 で訂正済み・407/401 拒否へ)。raw ブロックアイテム ID の自己配置は vanilla ItemBlock 相当 (`/give 117` は設置可) として維持 | 非ブロックアイテムは設置不可 | follow-up PR で解消。add102 に非ブロック拒否アサートと同梱 (407 受理は docs/58 の訂正 PR で 131 受理+407/401 拒否へ差し替え) |
 | エンチャント成立経路 | 価格付き行の C11 で直接エンチャント (vanilla の結果スロット 0x31 経験値レベル属性は無し) | 0x31 結果属性 + C11 | `reject.enchant-selection` が契約固定 (空入力拒否・成功時セッション生存)。0x31 実装は別課題 |
 
 ## 6. 品質ゲート (全統合対象・ローカル — Actions Rust CI は方針上未実行)
@@ -121,6 +121,6 @@
 1. **#573 E42 実クライアント受け入れ (OPERATOR 必須)**: §5 の legacy チャネル (0x84 のみ。0x6A は 0x3F MC|TrList へ移行済み) を含む
    全窓の in-game 表示確認。プロトコル検証器の PASS は部分的証拠にすぎない。
 2. **管理者承認待ち** (不変): 自動起動有効化 / prune cron 切替 + `--apply` / TUI 既定 GUI 化。
-3. ~~**fallback 配置の締約** (§5 ブロック系アイテム)~~ — follow-up PR (`placement_block_for` 集約・287 除去・407 追加・add102 拒否アサート) で解消済み。
+3. ~~**fallback 配置の締約** (§5 ブロック系アイテム)~~ — follow-up PR (`placement_block_for` 集約・287 除去・add102 拒否アサート) で解消済み。ただし同 PR の 407 追加は誤識別で、`pr/placement-407-correction` (docs/58) で 407/401 拒否・131 受理へ訂正。
 4. ~~**商人=0x3F / ビーコン=0x31 への vanilla チャネル化**~~ — 商人側は本 PR で解消 (0x3F `MC|TrList` / C17 `MC|TrSel`)。ビーコン (0x84) のみ残存。
 5. **X-4 TileTicks 台帳** と、エンチャント 0x31 結果属性の実装可否判断。

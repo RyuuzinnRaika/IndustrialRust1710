@@ -1300,8 +1300,10 @@ fn horizontal_placement_facing(yaw: f32) -> u16 {
 /// materials, spawn egg 344, 1.8+ ids like the iron door 427 - maps to its
 /// own id, which the `world::is_placeable` gate then refuses with the
 /// visible air resync. String 287 is deliberately NOT mapped to tripwire
-/// 132: vanilla has no item that places tripwire line, and the tripwire
-/// hook is item 407 landing as block 131.
+/// 132: vanilla has no item that places tripwire line. The tripwire hook
+/// is its own automatic ItemBlock 131 and places through the raw-id
+/// branch below; 407 is the TNT minecart and 401 the firework rocket, so
+/// neither may map to the hook (docs/58 records the misidentification).
 fn placement_block_for(item: i16, damage: i16, face: i8) -> u16 {
     match item {
         331 => 55,                 // redstone dust -> wire
@@ -1318,7 +1320,6 @@ fn placement_block_for(item: i16, damage: i16, face: i8) -> u16 {
         362 => 105,                // melon seeds
         372 => 115,                // Nether wart
         397 => 144,                // skull item -> Skull block
-        407 => 131,                // tripwire hook -> tripwire source
         351 if damage == 3 => 127, // cocoa beans only (not other dyes)
         323 => {
             if face == 1 {
@@ -14234,7 +14235,6 @@ mod legacy_placement_orientation_tests {
             (372, 0, 115),
             (379, 0, 117),
             (397, 2, 144),
-            (407, 0, 131),
             (354, 0, 92),
             (390, 0, 140),
             (324, 0, 64),
@@ -14257,6 +14257,16 @@ mod legacy_placement_orientation_tests {
         // Only cocoa beans (dye damage 3) place; the other dyes must not.
         assert_eq!(placement_block_for(351, 0, 1), 351);
         assert!(!world::is_placeable(placement_block_for(351, 0, 1)));
+        // The tripwire hook IS the automatic ItemBlock 131: it places
+        // itself through the identity branch (the wall-face rule lives in
+        // the live gate, not here). 407 is the TNT minecart and 401 the
+        // firework rocket - neither may convert to the hook; both stay
+        // unplaceable raw ids (docs/58).
+        assert_eq!(placement_block_for(131, 0, 3), 131);
+        assert_eq!(placement_block_for(407, 0, 3), 407);
+        assert!(!world::is_placeable(placement_block_for(407, 0, 3)));
+        assert_eq!(placement_block_for(401, 0, 1), 401);
+        assert!(!world::is_placeable(placement_block_for(401, 0, 1)));
     }
 
     #[test]
@@ -14271,7 +14281,7 @@ mod legacy_placement_orientation_tests {
         };
         for item in [
             256i16, 257, 261, 264, 276, 280, 287, 288, 297, 319, 322, 334, 336, 344, 348, 352, 363,
-            366, 368, 377, 378, 381, 388, 400, 406, 408, 417, 427, 2256,
+            366, 368, 377, 378, 381, 388, 400, 401, 406, 407, 408, 417, 427, 2256,
         ] {
             let block = placement_block_for(item, 0, 1);
             assert!(
