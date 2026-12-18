@@ -42,21 +42,17 @@ enum Kind {
     Skeleton,
     Creeper,
     Spider,
-    #[allow(dead_code)] // Registered for the Protocol 5 species integration.
     CaveSpider,
     Enderman,
     Slime,
     Witch,
-    #[allow(dead_code)] // Registered for the Protocol 5 species integration.
     Ghast,
     Blaze,
     ZombiePigman,
     MagmaCube,
     Villager,
     IronGolem,
-    #[allow(dead_code)] // Registered for the Protocol 5 species integration.
     EnderDragon,
-    #[allow(dead_code)] // Registered for the Protocol 5 species integration.
     Wither,
     Wolf,
     Ocelot,
@@ -2090,8 +2086,11 @@ impl Mobs {
     /// packet. Reuse the same entity IDs, AI and save format as natural spawns.
     /// The curated NBT subset (CustomName, CustomNameVisible, NoAI, Tamed,
     /// Variant) arrives
-    /// already validated by `commands::summon_arguments`; full SNBT,
-    /// equipment and bosses require their own implementations.
+    /// already validated by `commands::summon_arguments`; full SNBT and
+    /// equipment require their own implementations. Bosses use the exact
+    /// 1.7.10 EntityList names (EnderDragon 63, WitherBoss 64) and share the
+    /// engine-tested boss AI, health and drops; the soul-sand/wither-skull
+    /// build still has no implementation and is tracked separately.
     pub fn summon_command(
         &mut self,
         world: &World,
@@ -2121,6 +2120,14 @@ impl Mobs {
             "LavaSlime" => Kind::MagmaCube,
             "Blaze" => Kind::Blaze,
             "Ghast" => Kind::Ghast,
+            // 1.7.10 EntityList names (minecraft-data data/pc/1.7
+            // entities.json: 63 EnderDragon, 64 WitherBoss). /summon is not
+            // the dragon's natural End-entry path; it bypasses summon_boss
+            // progression rules exactly like vanilla createEntityByName, so
+            // multiple summons are not restricted here. "Wither" is not a
+            // 1.7.10 name and stays rejected.
+            "EnderDragon" => Kind::EnderDragon,
+            "WitherBoss" => Kind::Wither,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -6493,6 +6500,84 @@ mod tests {
         assert_eq!(loaded.entities.len(), 1);
         assert!(!loaded.enabled);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn command_summon_accepts_the_vanilla_1_7_10_boss_names() {
+        let world = World::new();
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-summon-boss-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut mobs = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        // Open air high above the flat prototype floor: the dragon hull
+        // (4 x 8) and the Wither (0.9 x 3.5) must both clear terrain.
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 110.0,
+            z: 0.5,
+        };
+        for (name, kind, type_id) in [
+            ("EnderDragon", Kind::EnderDragon, 63u8),
+            ("WitherBoss", Kind::Wither, 64),
+        ] {
+            let packet = mobs
+                .summon_command(&world, name, at, &SummonOptions::default())
+                .unwrap();
+            assert_eq!(packet.id, 0x0f);
+            // Spawn Mob body is [varint entity id][u8 type][extra]. Walk the
+            // id varint, then read the type byte right behind it.
+            let mut offset = 0usize;
+            while packet.body[offset] & 0x80 != 0 {
+                offset += 1;
+                assert!(offset + 1 < packet.body.len(), "truncated id varint");
+            }
+            assert_eq!(packet.body[offset + 1], type_id, "Spawn Mob type byte");
+            let mob = &mobs.entities[&(mobs.next_id - 1)];
+            assert_eq!(mob.kind, kind);
+            assert_eq!(mob.health, kind.health());
+        }
+        assert_eq!(mobs.entities.len(), 2);
+        // 1.7.10 registers the Wither as "WitherBoss" (minecraft-data
+        // data/pc/1.7 entities.json id 64); "Wither" is not a valid 1.7.10
+        // /summon name and must stay rejected like other unknown names.
+        assert!(mobs
+            .summon_command(&world, "Wither", at, &SummonOptions::default())
+            .is_err());
+        assert_eq!(mobs.entities.len(), 2);
+
+        // Both bosses persist with the ordinary snapshot: a restart restores
+        // them with their species, so the dragon defeat / Wither kill state
+        // machine keeps working across reloads.
+        let loaded = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        assert_eq!(loaded.entities.len(), 2);
+        assert!(loaded
+            .entities
+            .values()
+            .any(|mob| mob.kind == Kind::EnderDragon));
+        assert!(loaded.entities.values().any(|mob| mob.kind == Kind::Wither));
+        std::fs::remove_file(path).unwrap();
+
+        // Peaceful keeps its documented rule for bosses too: they are not
+        // peaceful-safe, so the summon is refused before any entity exists.
+        let peaceful_path = std::env::temp_dir().join(format!(
+            "ir1710-summon-boss-peaceful-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&peaceful_path);
+        let mut peaceful = Mobs::load_or_new(&world, true, 0, &peaceful_path).unwrap();
+        assert!(peaceful
+            .summon_command(&world, "WitherBoss", at, &SummonOptions::default())
+            .is_err());
+        assert!(peaceful
+            .summon_command(&world, "EnderDragon", at, &SummonOptions::default())
+            .is_err());
+        assert!(peaceful.entities.is_empty());
+        // Every summon was refused, so no snapshot file was ever written.
+        let _ = std::fs::remove_file(peaceful_path);
     }
 
     #[test]

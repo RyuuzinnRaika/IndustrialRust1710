@@ -4657,6 +4657,42 @@ fn native_1710_ghast_fireball_reflect_flies_back_to_its_ghast() {
     server.wait_idle();
 }
 
+/// The 1.7.10 boss EntityList names (EnderDragon 63, WitherBoss 64) reach
+/// the wire as Spawn Mob types, and the summoned Wither starts firing
+/// Wither Skulls (Spawn Object type 66) at the nearby player — proving the
+/// engine-tested boss AI actually runs for a command summon.
+#[test]
+fn native_1710_command_summon_bosses_spawn_and_wither_fires_skulls() {
+    let mut server = NativeServer::start_with_mode(true);
+    let (mut client, _, _) = server.join("RustTester");
+    let console = |server: &mut NativeServer, command: &str| {
+        let stdin = server.process.stdin.as_mut().unwrap();
+        stdin.write_all(command.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    console(&mut server, "/summon EnderDragon 8.5 78 0.5\n");
+    console(&mut server, "/summon WitherBoss 8.5 68 0.5\n");
+    for type_id in [63u8, 64] {
+        until_packet(&mut client, 0x0f, |p| {
+            let mut raw = p;
+            match read_varint(&mut raw) {
+                Ok(_) => raw.first() == Some(&type_id),
+                Err(_) => false,
+            }
+        });
+    }
+    // Spawn Object 0x0e [varint id][type 66]: the Wither's first skull.
+    until_packet(&mut client, 0x0e, |p| {
+        let mut raw = p;
+        match read_varint(&mut raw) {
+            Ok(_) => raw.first() == Some(&66),
+            Err(_) => false,
+        }
+    });
+    drop(client);
+    server.wait_idle();
+}
+
 #[test]
 fn chest_minecart_opens_container_keeps_contents_and_drops_on_break() {
     let mut server = NativeServer::start();
