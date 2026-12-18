@@ -460,7 +460,7 @@ fn add029_obstructed_bed_respawns_adjacent_then_world_spawn() {
     client.collect(Duration::from_millis(500));
 
     // Place the bed at the spawn clearing (foot at (0, 64, 0), head
-    // toward -z) and sleep in it to claim it.
+    // toward +z per vanilla yaw=0 facing) and sleep in it to claim it.
     use_block(&mut client, 0, 63, 0, Some((355, 1)));
     let placed = client.until(Duration::from_secs(5), |id, payload| {
         id == 0x23 && payload.len() >= 11 && payload[9] == 26

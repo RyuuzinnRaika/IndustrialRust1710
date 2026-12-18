@@ -6665,64 +6665,12 @@ fn play(
                         continue;
                     }
                 }
-                // Two-part bed placement. The two block IDs are committed in
-                // one world save, and the held item is debited before placement.
-                if face == 1
-                    && world::in_bounds(x, y, z)
-                    && near(location, x, y, z)
-                    && inventory.can_place(held)
-                    && inventory.held().is_some_and(|stack| stack.id == 355)
-                {
-                    let foot = (x, y + 1, z);
-                    let facing = ((yaw / 90.0).floor() as i32 + 2).rem_euclid(4) as u16;
-                    let (dx, dz) = match facing {
-                        0 => (0, 1),
-                        1 => (-1, 0),
-                        2 => (0, -1),
-                        _ => (1, 0),
-                    };
-                    let head = (foot.0 + dx, foot.1, foot.2 + dz);
-                    let mut w = world.lock().map_err(|_| bad("world mutex poisoned"))?;
-                    let supported = world::in_bounds(foot.0, foot.1, foot.2)
-                        && world::in_bounds(head.0, head.1, head.2)
-                        && w.get(x, y, z) != 0
-                        && w.get(foot.0, foot.1, foot.2) == 0
-                        && w.get(head.0, head.1, head.2) == 0;
-                    if supported {
-                        let mut candidate = inventory.clone();
-                        let paid = !survival || candidate.consume_held();
-                        if paid {
-                            if survival {
-                                candidate.save(inventory_path)?;
-                            }
-                            let changed = w.update_many_and_save(
-                                world_path,
-                                &[
-                                    (foot.0, foot.1, foot.2, (26 << 4) | facing),
-                                    (head.0, head.1, head.2, (26 << 4) | facing | 8),
-                                ],
-                            )?;
-                            if changed {
-                                if survival {
-                                    *inventory = candidate;
-                                    send(s, 0x30, &inventory.window_items())?;
-                                }
-                                hub.broadcast(block_change_event(&w, foot.0, foot.1, foot.2));
-                                hub.broadcast(block_change_event(&w, head.0, head.1, head.2));
-                            } else if survival {
-                                inventory.save(inventory_path)?;
-                            }
-                        }
-                    } else {
-                        for (bx, by, bz) in [foot, head] {
-                            if world::in_bounds(bx, by, bz) {
-                                let event = block_change_event(&w, bx, by, bz);
-                                send(s, event.id, &event.body)?;
-                            }
-                        }
-                    }
-                    continue;
-                }
+                // Two-part bed placement runs through the ordinary block
+                // path below: item 355 maps to block 26, the horizontal
+                // facing follows vanilla's ItemBed#onItemUse
+                // (floor(yaw * 4 / 360 + 0.5) & 3), and World::place_bed
+                // commits the foot and head cells in one save with the
+                // survival item consumed beforehand.
                 if (0..=5).contains(&face)
                     && world::in_bounds(x, y, z)
                     && near(location, x, y, z)
@@ -7337,8 +7285,9 @@ fn play(
                                 } // standing/wall sign
                                 354 => 92,                       // cake
                                 390 => 140,                      // flower pot
-                                324 => 64,                       // wooden door
-                                330 => 71,                       // iron door
+                                324 => 64,                       // oak door item
+                                330 => 71,                       // iron door item
+                                355 => 26,                       // bed
                                 _ => stack.id as u16,
                             };
                             let invalid_chest_merge = matches!(block_id, 54 | 146)
@@ -7413,7 +7362,10 @@ fn play(
                                     5 => 2,
                                     _ => 0,
                                 }
-                            } else if matches!(block_id, 64 | 71 | 93 | 149) {
+                            } else if matches!(block_id, 64 | 71 | 93 | 149 | 26) {
+                                // Beds and doors take the horizontal facing
+                                // the player looks toward; the head half gets
+                                // the upper-bit inside place_bed.
                                 ((yaw.rem_euclid(360.0) / 90.0).round() as u16) & 3
                             } else if block_id == 127 {
                                 // Cocoa attaches to the side of a jungle log.
@@ -7527,6 +7479,8 @@ fn play(
                                         remaining.save(inventory_path)?;
                                         match if matches!(block_id, 64 | 71) {
                                             w.place_door(world_path, nx, ny, nz, block_id, metadata)
+                                        } else if block_id == 26 {
+                                            w.place_bed(world_path, nx, ny, nz, metadata)
                                         } else if let Some(partner) = chest_partner {
                                             w.update_many_and_save(
                                                 world_path,
@@ -7566,6 +7520,8 @@ fn play(
                                 } else {
                                     changed = if matches!(block_id, 64 | 71) {
                                         w.place_door(world_path, nx, ny, nz, block_id, metadata)?
+                                    } else if block_id == 26 {
+                                        w.place_bed(world_path, nx, ny, nz, metadata)?
                                     } else if let Some(partner) = chest_partner {
                                         w.update_many_and_save(
                                             world_path,
@@ -7664,6 +7620,21 @@ fn play(
                                 && world::in_bounds(nx, ny + 1, nz)
                             {
                                 hub.broadcast(block_change_event(&w, nx, ny + 1, nz));
+                            }
+                            if w.get(nx, ny, nz) >> 4 == 26 {
+                                // The bed head half is the second cell; real
+                                // clients need its Block Change too or the
+                                // bed renders as a lone foot piece. The foot
+                                // cell's own metadata carries the facing.
+                                let (dx, dz) = match w.get(nx, ny, nz) & 3 {
+                                    0 => (0, 1),
+                                    1 => (-1, 0),
+                                    2 => (0, -1),
+                                    _ => (1, 0),
+                                };
+                                if world::in_bounds(nx + dx, ny, nz + dz) {
+                                    hub.broadcast(block_change_event(&w, nx + dx, ny, nz + dz));
+                                }
                             }
                         } else {
                             send(s, event.id, &event.body)?;
@@ -14119,6 +14090,36 @@ mod legacy_placement_orientation_tests {
         }
         assert_eq!(torch_attachment_metadata(0), None);
         assert_eq!(torch_attachment_metadata(-1), None);
+    }
+
+    #[test]
+    fn bed_facing_matches_vanilla_item_bed_orientation() {
+        // Vanilla ItemBed#onItemUse: horizontal facing =
+        // floor(yaw * 4 / 360 + 0.5) & 3, so yaw=0 faces +Z (facing 0),
+        // yaw=90 faces -X (1), yaw=180 faces -Z (2), yaw=270 faces +X (3).
+        // The shared placement path rounds the yaw; the result must never be
+        // the 180-degree-flipped mapping an earlier branch produced.
+        for (yaw, expected) in [
+            (0.0f32, 0u16),
+            (90.0, 1),
+            (180.0, 2),
+            (270.0, 3),
+            (-90.0, 3),
+            (360.0, 0),
+            (45.0, 1),
+            (135.0, 2),
+        ] {
+            let facing = ((yaw.rem_euclid(360.0) / 90.0).round() as u16) & 3;
+            let vanilla = ((yaw * 4.0 / 360.0 + 0.5).floor() as i32).rem_euclid(4) as u16;
+            assert_eq!(
+                facing, expected,
+                "yaw {yaw} must map to horizontal facing {expected}"
+            );
+            assert_eq!(
+                facing, vanilla,
+                "placement path must agree with ItemBed#onItemUse at yaw {yaw}"
+            );
+        }
     }
 
     #[test]

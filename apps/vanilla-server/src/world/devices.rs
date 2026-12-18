@@ -1009,6 +1009,70 @@ impl World {
         Ok(true)
     }
 
+    /// Java 1.7.10 ItemBed/BlockBed: one bed spans two cells. The foot half
+    /// lands on the clicked cell and the head half extends toward the face
+    /// the player is looking; the upper-half bit (0x8) marks the head. Both
+    /// cells must be empty and supported (BlockBed#canPlaceBlockAt and the
+    /// two-cell check in ItemStack#onItemUse).
+    pub fn place_bed(
+        &mut self,
+        path: &Path,
+        x: i32,
+        y: i32,
+        z: i32,
+        facing: u16,
+    ) -> io::Result<bool> {
+        // 1.7.10 horizontal facing: 0 south(+z), 1 west(-x), 2 north(-z),
+        // 3 east(+x) — EnumFacing.getHorizontal front offsets.
+        let (dx, dz) = match facing & 3 {
+            0 => (0, 1),
+            1 => (-1, 0),
+            2 => (0, -1),
+            _ => (1, 0),
+        };
+        let head = (x + dx, y, z + dz);
+        if !in_bounds(x, y, z)
+            || !in_bounds(head.0, head.1, head.2)
+            || self.get(x, y, z) != 0
+            || self.get(head.0, head.1, head.2) != 0
+            || !self.can_support(x, y, z, 26 << 4)
+            || !self.can_support(head.0, head.1, head.2, 26 << 4)
+        {
+            return Ok(false);
+        }
+        let foot_cell = (x, y as u8, z);
+        let head_cell = (head.0, head.1 as u8, head.2);
+        let old_foot = self.edits.get(&foot_cell).copied();
+        let old_head = self.edits.get(&head_cell).copied();
+        self.set_gravity_cell(foot_cell, (26 << 4) | (facing & 3));
+        self.set_gravity_cell(head_cell, (26 << 4) | (facing & 3) | 8);
+        let result = if self.edits.len() > super::MAX_EDITS {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many bed edits",
+            ))
+        } else {
+            self.save(path)
+        };
+        if let Err(error) = result {
+            for (key, previous) in [(foot_cell, old_foot), (head_cell, old_head)] {
+                match previous {
+                    Some(value) => {
+                        self.edits.insert(key, value);
+                    }
+                    None => {
+                        self.edits.remove(&key);
+                    }
+                }
+            }
+            return Err(error);
+        }
+        self.mark_lighting_changed(x, z, 0, 26 << 4);
+        self.wake_block_updates(x, y, z);
+        self.wake_block_updates(head.0, head.1, head.2);
+        Ok(true)
+    }
+
     /// Pressure plates stay down for ten ticks after last player contact.
     pub fn press_plate(&mut self, path: &Path, x: i32, y: i32, z: i32) -> io::Result<bool> {
         let block = self.get(x, y, z);

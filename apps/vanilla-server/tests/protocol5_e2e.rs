@@ -2964,7 +2964,8 @@ fn survival_container_break_uses_durable_world_and_ground_drop() {
 fn survival_bed_head_mining_removes_both_halves_and_drops_one_bed() {
     let server = NativeServer::start_with_mode_and_items(true, &[(36, 355)]);
     let (mut client, _, _) = server.join("RustTester");
-    // Place a two-block bed on y63 grass; initial yaw=0 faces north (-Z).
+    // Place a two-block bed on y63 grass. Vanilla ItemBed#onItemUse maps
+    // yaw=0 to horizontal facing 0 (south): the head sits at z=+1.
     let mut place = 0i32.to_be_bytes().to_vec();
     place.push(63);
     place.extend_from_slice(&0i32.to_be_bytes());
@@ -2981,7 +2982,7 @@ fn survival_bed_head_mining_removes_both_halves_and_drops_one_bed() {
     until_packet(&mut client, 0x23, |p| {
         p.len() == 11
             && p[4] == 64
-            && i32::from_be_bytes(p[5..9].try_into().unwrap()) == -1
+            && i32::from_be_bytes(p[5..9].try_into().unwrap()) == 1
             && p[9] == 26
     });
 
@@ -2990,7 +2991,7 @@ fn survival_bed_head_mining_removes_both_halves_and_drops_one_bed() {
     let mut start = vec![0u8];
     start.extend_from_slice(&0i32.to_be_bytes());
     start.push(64);
-    start.extend_from_slice(&(-1i32).to_be_bytes());
+    start.extend_from_slice(&1i32.to_be_bytes());
     start.push(1);
     let mut finish = start.clone();
     finish[0] = 2;
@@ -3000,7 +3001,7 @@ fn survival_bed_head_mining_removes_both_halves_and_drops_one_bed() {
     until_packet(&mut client, 0x23, |p| {
         p.len() == 11
             && p[4] == 64
-            && i32::from_be_bytes(p[5..9].try_into().unwrap()) == -1
+            && i32::from_be_bytes(p[5..9].try_into().unwrap()) == 1
             && p[9] == 0
     });
     until_packet(&mut client, 0x23, |p| {
