@@ -1,8 +1,9 @@
 //! IRW4 dimension identities, disjoint files and safe coordinate conversion.
 //! Minecraft 1.7.10 dimension IDs: Nether=-1, Overworld=0, End=1.
-// This module owns independent world handles; Protocol 5 session switching is
-// intentionally separate and must not be assumed by callers.
-#![allow(dead_code)]
+// A10: the session layer routes portal travel, death respawn and login
+// admission through these handles (`DimensionWorlds` below). The durable
+// travel checkpoint is an intent journal consumed at login; player.dat is
+// always the authority and a checkpoint is never replayed as a teleport.
 use crate::world::{World, WORLD_LIMIT};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -136,6 +137,10 @@ impl DimensionManager {
         Ok(fresh)
     }
 
+    /// Single-dimension entry point for tests and offline tooling. The live
+    /// server deliberately uses `DimensionWorlds::load_all`, which preflights
+    /// all three dimensions before creating any file.
+    #[allow(dead_code)] // Intentional public convenience API; the server boots via load_all.
     pub fn load_or_create(&self, dimension: Dimension) -> io::Result<World> {
         match self.inspect_existing(dimension)? {
             Some(world) => Ok(world),
@@ -392,6 +397,96 @@ impl DimensionWorlds {
             .map_err(|_| io::Error::other("dimension world mutex poisoned"))?;
         Ok(safe_arrival(&guard, anchor))
     }
+
+    /// Per-player durable travel-intent file under `<root>/travel/`, keyed by
+    /// the validated player save file name (username or verified UUID `.dat`).
+    /// It lives beside, never inside, the three dimension worlds so journal
+    /// and world-directory checks stay scoped to world data.
+    pub fn travel_checkpoint_path(&self, player_path: &Path) -> io::Result<PathBuf> {
+        let mut name = player_path
+            .file_name()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "player save path has no file name",
+                )
+            })?
+            .to_os_string();
+        name.push(".json");
+        Ok(self.manager.root.join("travel").join(name))
+    }
+
+    /// Record the durable intent to arrive at `destination` immediately
+    /// before a cross-dimension commit (portal travel or death respawn).
+    /// A crash after this point leaves the checkpoint for login recovery.
+    pub fn begin_travel(
+        &self,
+        player_path: &Path,
+        destination: PortalDestination,
+    ) -> io::Result<()> {
+        let path = self.travel_checkpoint_path(player_path)?;
+        let checkpoint = TravelCheckpoint::new(destination).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid travel destination")
+        })?;
+        checkpoint.save(&path)
+    }
+
+    /// Clear the intent once the transition has committed and re-synced.
+    /// Failure is not fatal: login recovery treats player.dat as the sole
+    /// authority, so a leftover file can never teleport anyone twice.
+    pub fn finish_travel(&self, player_path: &Path) {
+        if let Ok(path) = self.travel_checkpoint_path(player_path) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Consume any intent left by a mid-transition crash, before the session
+    /// is admitted. `admitted` is the dimension loaded from player.dat. The
+    /// checkpoint is always deleted and never replayed, so an expired file
+    /// cannot double-forward (docs/33 acceptance case 8).
+    pub fn recover_travel_checkpoint(
+        &self,
+        player_path: &Path,
+        admitted: Dimension,
+    ) -> io::Result<TravelRecovery> {
+        let path = self.travel_checkpoint_path(player_path)?;
+        match TravelCheckpoint::load(&path) {
+            Ok(None) => Ok(TravelRecovery::Absent),
+            Ok(Some(checkpoint)) => {
+                let outcome = if checkpoint.destination.dimension == admitted {
+                    TravelRecovery::Committed
+                } else {
+                    TravelRecovery::Discarded
+                };
+                fs::remove_file(&path)?;
+                Ok(outcome)
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                // Untrusted bytes (corrupt, oversized or substituted): remove
+                // the file itself (a symlink is unlinked, never followed) and
+                // continue from player.dat.
+                let _ = fs::remove_file(&path);
+                Ok(TravelRecovery::Corrupt)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// Outcome of consuming a durable travel intent at login (docs/33 case 8).
+/// Every variant except `Absent` means the checkpoint file was consumed.
+/// No variant ever produces a teleport: player.dat is authoritative.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TravelRecovery {
+    Absent,
+    /// player.dat already records the checkpoint's destination dimension:
+    /// the transition committed before the crash; the intent is finalized.
+    Committed,
+    /// player.dat records another dimension: the commit never landed, so the
+    /// pending transfer is abandoned and the player resumes at the save site.
+    Discarded,
+    /// The file could not be parsed or was substituted; removed untrusted.
+    Corrupt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -679,9 +774,12 @@ pub fn portal_contact_ready(source: Dimension, target: Dimension, elapsed_ticks:
     }
 }
 
-/// Durable travel checkpoint for the session/router layer. The session must
-/// save player inventory/vitals and send S07 Respawn before changing worlds.
-/// The checkpoint never replaces a player.dat (it is supplemental).
+/// Durable travel intent written by the session layer before a cross-
+/// dimension commit and cleared after the transition re-syncs (A10).
+/// The session must save player inventory/vitals and send S07 Respawn
+/// before changing worlds. The checkpoint never replaces a player.dat:
+/// login recovery (`DimensionWorlds::recover_travel_checkpoint`) consumes
+/// it against player.dat and never replays it as a teleport.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TravelCheckpoint {
@@ -1814,5 +1912,129 @@ mod tests {
         assert!(destination(Dimension::End, Dimension::Nether, 0.0, 64.0, 0.0).is_none());
         assert!(destination(Dimension::Overworld, Dimension::End, 0.0, 64.0, 0.0).is_some());
         assert!(destination(Dimension::End, Dimension::Overworld, 0.0, 64.0, 0.0).is_some());
+    }
+
+    fn scratch_worlds(tag: &str) -> (DimensionWorlds, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-travel-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let worlds = DimensionWorlds::load_all(DimensionManager::new(&root, 42)).unwrap();
+        (worlds, root)
+    }
+
+    #[test]
+    fn travel_checkpoint_path_is_keyed_by_the_player_save_file_name() {
+        let (worlds, root) = scratch_worlds("path");
+        let checkpoint = worlds
+            .travel_checkpoint_path(Path::new("anywhere/players/keeper.dat"))
+            .unwrap();
+        assert_eq!(
+            checkpoint,
+            root.join("travel").join("keeper.dat.json"),
+            "the intent file must sit under <root>/travel, never inside a world directory"
+        );
+        assert!(worlds.travel_checkpoint_path(Path::new("")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn login_recovery_finalizes_committed_and_discards_stale_intents() {
+        let (worlds, root) = scratch_worlds("recovery");
+        let player = root.join("players").join("keeper.dat");
+        let nether = destination(Dimension::Overworld, Dimension::Nether, 80.0, 64.0, 0.0).unwrap();
+
+        // No file at all: nothing to recover.
+        assert_eq!(
+            worlds
+                .recover_travel_checkpoint(&player, Dimension::Overworld)
+                .unwrap(),
+            TravelRecovery::Absent
+        );
+
+        // Intent toward the Nether while player.dat still says Overworld:
+        // the commit never landed, so the transfer is abandoned, not replayed.
+        worlds.begin_travel(&player, nether).unwrap();
+        assert!(worlds.travel_checkpoint_path(&player).unwrap().is_file());
+        assert_eq!(
+            worlds
+                .recover_travel_checkpoint(&player, Dimension::Overworld)
+                .unwrap(),
+            TravelRecovery::Discarded
+        );
+        assert!(!worlds.travel_checkpoint_path(&player).unwrap().exists());
+
+        // Intent toward the dimension player.dat already records: the
+        // transition committed before the crash; the marker is finalized.
+        worlds.begin_travel(&player, nether).unwrap();
+        assert_eq!(
+            worlds
+                .recover_travel_checkpoint(&player, Dimension::Nether)
+                .unwrap(),
+            TravelRecovery::Committed
+        );
+        assert!(!worlds.travel_checkpoint_path(&player).unwrap().exists());
+
+        // An invalid arrival is refused before anything touches the disk.
+        let bogus = PortalDestination {
+            dimension: Dimension::Nether,
+            x: 0.5,
+            y: 300.0,
+            z: 0.5,
+        };
+        assert_eq!(
+            worlds.begin_travel(&player, bogus).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(!worlds.travel_checkpoint_path(&player).unwrap().exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn login_recovery_removes_untrusted_checkpoint_bytes() {
+        let (worlds, root) = scratch_worlds("corrupt");
+        let player = root.join("players").join("keeper.dat");
+        let path = worlds.travel_checkpoint_path(&player).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{ not json at all").unwrap();
+        assert_eq!(
+            worlds
+                .recover_travel_checkpoint(&player, Dimension::Overworld)
+                .unwrap(),
+            TravelRecovery::Corrupt
+        );
+        assert!(
+            !path.exists(),
+            "untrusted bytes must be removed, never parsed or trusted"
+        );
+        // A well-formed replacement can be written afterwards (no stale
+        // staging file blocks the next travel).
+        worlds
+            .begin_travel(
+                &player,
+                destination(Dimension::Overworld, Dimension::Nether, 8.0, 64.0, 8.0).unwrap(),
+            )
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finish_travel_clears_the_marker_made_by_begin_travel() {
+        let (worlds, root) = scratch_worlds("finish");
+        let player = root.join("players").join("keeper.dat");
+        worlds
+            .begin_travel(
+                &player,
+                destination(Dimension::Overworld, Dimension::End, 0.0, 64.0, 0.0).unwrap(),
+            )
+            .unwrap();
+        worlds.finish_travel(&player);
+        assert!(!worlds.travel_checkpoint_path(&player).unwrap().exists());
+        // Clearing twice is harmless (a crash may have already removed it).
+        worlds.finish_travel(&player);
+        fs::remove_dir_all(root).unwrap();
     }
 }

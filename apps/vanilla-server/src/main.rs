@@ -4874,6 +4874,11 @@ fn play(
                                         y: arrival.y,
                                         z: arrival.z,
                                     };
+                                    // A10: record the durable intent BEFORE the
+                                    // first player-file write. A crash between
+                                    // here and the re-sync below leaves exactly
+                                    // one recoverable marker for the next login.
+                                    worlds.begin_travel(player_path, arrival)?;
                                     // Persist player inventory and checkpoint first.
                                     inventory.save(inventory_path.as_path())?;
                                     experience.save(experience_path)?;
@@ -4936,6 +4941,9 @@ fn play(
                                         chunk_center(player),
                                     )?;
                                     send_player_position(s, player, yaw, pitch)?;
+                                    // Transition committed and re-synced: the
+                                    // intent has served its purpose.
+                                    worlds.finish_travel(player_path);
                                     pending_teleport =
                                         Some(TeleportGate::new(*player, Instant::now()));
                                     last_movement_broadcast = Instant::now();
@@ -8797,6 +8805,22 @@ fn play(
                         }
                     };
                     let fresh_vitals = Vitals::default();
+                    // A10: a cross-dimension death respawn is the same durable
+                    // transition as portal travel: write the intent, commit the
+                    // save, re-sync, then clear. Same-dimension deaths need no
+                    // checkpoint because no world switch follows.
+                    let crossing_dimensions = respawn_dimension != *session_dimension;
+                    if let (Some(worlds), true) = (dimension_worlds, crossing_dimensions) {
+                        worlds.begin_travel(
+                            player_path,
+                            dimensions::PortalDestination {
+                                dimension: respawn_dimension,
+                                x: origin.x,
+                                y: origin.y,
+                                z: origin.z,
+                            },
+                        )?;
+                    }
                     origin.save_state_in_dimension(
                         player_path,
                         fresh_vitals,
@@ -8887,6 +8911,9 @@ fn play(
                     // observers' stale equipment state for all five slots.
                     hub.set_equipment(entity_id, inventory.equipment());
                     send_player_position(s, player, yaw, pitch)?;
+                    if let (Some(worlds), true) = (dimension_worlds, crossing_dimensions) {
+                        worlds.finish_travel(player_path);
+                    }
                     pending_teleport = Some(TeleportGate::new(*player, Instant::now()));
                     hub.move_player(entity_id, *player, yaw, pitch);
                     last_movement_broadcast = Instant::now();
@@ -9450,6 +9477,25 @@ fn handle(
     } else {
         initial_dimension
     };
+    // A10: consume the durable travel intent a mid-transition crash may have
+    // left behind, before this session can start a new transfer. player.dat
+    // is the sole authority; the checkpoint is deleted, never replayed, so an
+    // expired file can neither teleport nor double-forward (docs/33 case 8).
+    if let Some(worlds) = dimension_worlds.as_deref() {
+        match worlds.recover_travel_checkpoint(&player_file, admission_dimension) {
+            Ok(dimensions::TravelRecovery::Committed) => {
+                println!("travel checkpoint finalized for {name}: transition committed")
+            }
+            Ok(dimensions::TravelRecovery::Discarded) => {
+                println!("travel checkpoint discarded for {name}: resuming from player.dat")
+            }
+            Ok(dimensions::TravelRecovery::Corrupt) => {
+                eprintln!("travel checkpoint for {name} was invalid and has been removed")
+            }
+            Ok(dimensions::TravelRecovery::Absent) => {}
+            Err(error) => eprintln!("travel checkpoint recovery failed for {name}: {error}"),
+        }
+    }
     let world = session_world(&world, dimension_worlds.as_deref(), admission_dimension);
     if hardcore && player_vitals.health <= 0.0 {
         login_disconnect(

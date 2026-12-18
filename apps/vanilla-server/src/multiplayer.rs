@@ -656,8 +656,7 @@ impl Hub {
     /// Legacy single-world admission. Explicit multiworld routing must call
     /// `add_in_dimension` so identical coordinates in other dimensions do
     /// not create ghost player entities.
-    #[allow(dead_code)] // Staged A10 multi-dimension API; enabled when session routing is integrated.
-    #[allow(dead_code)] // Staged API until live multiworld session routing is connected.
+    #[allow(dead_code)] // Retained for single-world tests; production joins use add_in_dimension.
     pub fn add(
         &self,
         name: String,
@@ -825,8 +824,6 @@ impl Hub {
     /// this only manages peer visibility. Global tab-list entries remain.
     /// Invalid coordinates or same-dimension transitions are rejected without
     /// mutating any player state.
-    #[allow(dead_code)] // Staged A10 multi-dimension API; enabled when session routing is integrated.
-    #[allow(dead_code)] // Staged API until live multiworld session routing is connected.
     pub fn change_dimension(
         &self,
         id: i32,
@@ -962,20 +959,8 @@ impl Hub {
         }
     }
 
-    #[allow(dead_code)] // Staged A10 multi-dimension API; enabled when session routing is integrated.
-    #[allow(dead_code)] // Staged API until live multiworld session routing is connected.
-    pub fn positions_in_dimension(&self, dimension: Dimension) -> io::Result<Vec<PlayerPosition>> {
-        let inner = self.0.lock().map_err(|_| poisoned())?;
-        Ok(inner
-            .players
-            .values()
-            .filter(|peer| peer.dimension == dimension)
-            .map(|peer| peer.position)
-            .collect())
-    }
-
-    #[allow(dead_code)] // Staged A10 multi-dimension API; enabled when session routing is integrated.
-    #[allow(dead_code)] // Staged API until live multiworld session routing is connected.
+    /// Every member of one dimension with its entity id: the loop source for
+    /// per-dimension services (mob AI, dimension-scoped broadcasts).
     pub fn participants_in_dimension(
         &self,
         dimension: Dimension,
@@ -990,8 +975,6 @@ impl Hub {
     }
 
     /// Dimension-aware packet fanout for world-owned game events.
-    #[allow(dead_code)] // Staged A10 multi-dimension API; enabled when session routing is integrated.
-    #[allow(dead_code)] // Staged API until live multiworld session routing is connected.
     pub fn broadcast_in_dimension_view(
         &self,
         dimension: Dimension,
@@ -1007,8 +990,7 @@ impl Hub {
         }
     }
 
-    #[allow(dead_code)] // Staged A10 multi-dimension API; enabled when session routing is integrated.
-    #[allow(dead_code)] // Staged API until live multiworld session routing is connected.
+    /// Unscoped fanout to every member of one dimension, regardless of view.
     pub fn broadcast_in_dimension(&self, dimension: Dimension, packet: Event) {
         if let Ok(inner) = self.0.lock() {
             for peer in inner.players.values() {
@@ -1511,7 +1493,7 @@ mod tests {
         assert!(alice_rx.try_recv().is_err());
         assert!(bob_rx.try_recv().is_err());
         assert_eq!(
-            hub.positions_in_dimension(Dimension::Overworld)
+            hub.participants_in_dimension(Dimension::Overworld)
                 .unwrap()
                 .len(),
             1
@@ -1536,13 +1518,15 @@ mod tests {
         assert_eq!(bob_rx.try_recv().unwrap().id, 0x0c);
         assert_eq!(alice_rx.try_recv().unwrap().id, 0x0c);
         assert_eq!(
-            hub.positions_in_dimension(Dimension::Overworld)
+            hub.participants_in_dimension(Dimension::Overworld)
                 .unwrap()
                 .len(),
             0
         );
         assert_eq!(
-            hub.positions_in_dimension(Dimension::Nether).unwrap().len(),
+            hub.participants_in_dimension(Dimension::Nether)
+                .unwrap()
+                .len(),
             2
         );
         assert!(hub.change_dimension(alice, Dimension::Nether, pos).is_err());
@@ -1550,7 +1534,9 @@ mod tests {
             .change_dimension(bob, Dimension::End, PlayerPosition { x: f64::NAN, ..pos })
             .is_err());
         assert_eq!(
-            hub.positions_in_dimension(Dimension::Nether).unwrap().len(),
+            hub.participants_in_dimension(Dimension::Nether)
+                .unwrap()
+                .len(),
             2
         );
         hub.remove(alice);
