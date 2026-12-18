@@ -575,9 +575,8 @@ impl World {
     /// Resolve generated village doors against the authoritative live block state.
     /// Unlike static worldgen coordinates, this excludes doors removed or
     /// replaced by players. Only IRW4 Overworld villages have this layout.
-    /// A future villager AI can consume this bounded two-door lookup without
-    /// caching stale generated blocks.
-    #[allow(dead_code)] // Villager AI integration is a separate A07 step.
+    /// The live villager AI (A07) consumes this bounded two-door lookup on
+    /// demand so it never caches stale generated blocks.
     pub fn live_village_house_doors(&self, x: i32, z: i32) -> Option<[Option<[i32; 3]>; 2]> {
         let (seed, dimension) = self.extended_identity()?;
         if dimension != crate::dimensions::Dimension::Overworld {

@@ -7150,8 +7150,9 @@ fn play(
                         == 116
                 {
                     // Enchanting table is a one-slot, non-storage window.
-                    // Enchant buttons remain fail-closed until live ItemStack
-                    // NBT can preserve enchantments and arbitrary other tags.
+                    // Offers are seeded per opening (and per input change);
+                    // the C11 handler applies them through enchanting::apply,
+                    // which preserves unknown ItemStack NBT fields.
                     let shelves = {
                         let guard = world.lock().map_err(|_| bad("world mutex poisoned"))?;
                         workstations::bookshelf_count(|dx, dy, dz| {
@@ -14195,9 +14196,7 @@ mod legacy_placement_orientation_tests {
         // The gate's explicit exceptions mirror the live condition:
         // furnace 61 and the operator-gated command block (137).
         let gate_allows = |block: u16| {
-            world::is_placeable(block)
-                || block == 61
-                || block == command_blocks::COMMAND_BLOCK_ID
+            world::is_placeable(block) || block == 61 || block == command_blocks::COMMAND_BLOCK_ID
         };
         for item in [
             256i16, 257, 261, 264, 276, 280, 287, 288, 297, 319, 322, 334, 336, 344, 348, 352, 363,
