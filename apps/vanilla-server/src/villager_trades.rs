@@ -1,12 +1,15 @@
 //! Minecraft Java 1.7.10 (Protocol 5) villager merchant trades.
 //!
-//! Wire foundation: S->C 0x6A "Trade" (legacy SPP_Shop) carries the trade
-//! list (type 2) and the trade-success acknowledgement (type 0). C->S 0x88
-//! (legacy CPP_Shop) selects a list entry by button index. The 1.7.10
-//! window is the numeric Villager type (6) with three display slots; this
-//! server treats those slots as a display mirror of the last executed trade
-//! and executes the exchange atomically against the player inventory, so a
-//! rejected trade never debits and a successful trade commits exactly once.
+//! Wire contract: S->C 0x3F custom payload "MC|TrList" carries the trade
+//! list, and C->S 0x17 custom payload "MC|TrSel" selects a list entry by
+//! index, exactly like vanilla 1.7.10 (the legacy CPP 0x6A/0x88 channels
+//! this server previously used are removed). The window is the numeric
+//! Villager type (6) with three slots: selection shows the buy stacks as
+//! ghosts in slots 0/1 and the sell item in slot 2, and taking slot 2
+//! through Click Window executes the exchange atomically against the
+//! player inventory, so a rejected trade never debits and a successful
+//! trade commits exactly once (the ghosts are display templates, never
+//! real items, mirroring vanilla ContainerMerchant).
 //!
 //! Amounts are a fixed deterministic representative subset of the 1.7.10
 //! per-profession trade pools (no per-open RNG, no price drift). Exact
@@ -195,39 +198,55 @@ pub fn villager_level(xp: u32) -> u8 {
     (1 + xp / 10).clamp(1, 5) as u8
 }
 
-/// S->C 0x6A type 2: the unlocked trade list for an open merchant window.
-/// Wire: window u8, cursor i32, type i16 (2), count i16, then per entry
-/// buy1 id/count, buy2 id/count (0/0 when absent), sell id/count,
-/// a "price has been traded" bool and the item-uses int (legacy SPP_Shop).
-pub fn encode_list(window: u8, uses: &[u8; MAX_OFFERS], profession: u8) -> Vec<u8> {
+/// One legacy ItemStack as written by vanilla 1.7.10 `ItemStack.writeToNBT`
+/// on the wire: Short id, Byte count, Short damage, Short NBT length (-1
+/// for the tag-free trade items). An absent stack is just Short -1.
+fn write_stack(body: &mut Vec<u8>, item: Option<(i16, u8)>) {
+    let Some((id, count)) = item else {
+        body.extend_from_slice(&(-1i16).to_be_bytes());
+        return;
+    };
+    body.extend_from_slice(&id.to_be_bytes());
+    body.push(count);
+    body.extend_from_slice(&0i16.to_be_bytes()); // damage
+    body.extend_from_slice(&(-1i16).to_be_bytes()); // no NBT
+}
+
+/// S->C 0x3F custom payload `MC|TrList`, the vanilla 1.7.10 merchant list.
+/// Body: String "MC|TrList" (the server's UTF-16BE string convention, as
+/// every other wire string here), Short payload length, Int window id, then
+/// per unlocked entry buy1, buy2 (Short -1 when absent), sell, a Byte the
+/// client shows as "villager wants more" and the Int use counter; a final
+/// Short -1 terminates the list. Replaces the legacy CPP 0x6A type 2 list.
+pub fn encode_tr_list(window: u8, uses: &[u8; MAX_OFFERS], profession: u8) -> Vec<u8> {
     let offers = table(profession);
     let unlocked = unlocked_count(uses);
-    let mut body = Vec::new();
-    body.push(window);
-    body.extend_from_slice(&0i32.to_be_bytes()); // cursor: list view
-    body.extend_from_slice(&2i16.to_be_bytes()); // type: trade list
-    body.extend_from_slice(&(unlocked as i16).to_be_bytes());
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&i32::from(window).to_be_bytes());
     for (index, offer) in offers.iter().take(unlocked).enumerate() {
-        body.extend_from_slice(&offer.buy1.0.to_be_bytes());
-        body.extend_from_slice(&(offer.buy1.1 as i16).to_be_bytes());
-        let (second_id, second_count) = offer.buy2.unwrap_or((0, 0));
-        body.extend_from_slice(&second_id.to_be_bytes());
-        body.extend_from_slice(&(second_count as i16).to_be_bytes());
-        body.extend_from_slice(&offer.sell.0.to_be_bytes());
-        body.extend_from_slice(&(offer.sell.1 as i16).to_be_bytes());
-        body.push(u8::from(uses[index] > 0)); // price-traded (red button)
-        body.extend_from_slice(&(uses[index] as i32).to_be_bytes()); // item uses
+        write_stack(&mut payload, Some(offer.buy1));
+        write_stack(&mut payload, offer.buy2);
+        write_stack(&mut payload, Some(offer.sell));
+        payload.push(0); // villager is not asking for a restock
+        payload.extend_from_slice(&(uses[index] as i32).to_be_bytes());
     }
+    payload.extend_from_slice(&(-1i16).to_be_bytes());
+    let channel: Vec<u8> = TR_LIST_CHANNEL
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let mut body = Vec::new();
+    body.extend_from_slice(&(channel.len() as u16).to_be_bytes());
+    body.extend_from_slice(&channel);
+    body.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    body.extend_from_slice(&payload);
     body
 }
 
-/// S->C 0x6A type 0: acknowledgement that the selected trade completed.
-pub fn encode_ack(window: u8, button: i32) -> Vec<u8> {
-    let mut body = vec![window];
-    body.extend_from_slice(&button.to_be_bytes());
-    body.extend_from_slice(&0i16.to_be_bytes()); // type: instant trade done
-    body
-}
+/// The custom payload channel name the vanilla merchant GUI listens on.
+pub const TR_LIST_CHANNEL: &str = "MC|TrList";
+/// The client->server selection channel sent when a trade row is clicked.
+pub const TR_SEL_CHANNEL: &str = "MC|TrSel";
 
 #[cfg(test)]
 mod tests {
@@ -275,37 +294,42 @@ mod tests {
     }
 
     #[test]
-    fn trade_list_wire_layout_matches_legacy_spp_shop() {
-        let list = encode_list(4, &[0; MAX_OFFERS], 0);
-        assert_eq!(&list[0..1], &[4]); // window
-        assert_eq!(&list[1..5], &0i32.to_be_bytes()); // cursor
-        assert_eq!(&list[5..7], &2i16.to_be_bytes()); // type: list
-        assert_eq!(&list[7..9], &1i16.to_be_bytes()); // one unlocked entry
-                                                      // Farmer entry zero: 2 emeralds -> 3 bread, 1 XP flag fields follow.
-        assert_eq!(&list[9..11], &388i16.to_be_bytes());
-        assert_eq!(&list[11..13], &2i16.to_be_bytes());
-        assert_eq!(&list[13..17], &[0, 0, 0, 0]); // no second input
-        assert_eq!(&list[17..19], &297i16.to_be_bytes());
-        assert_eq!(&list[19..21], &3i16.to_be_bytes());
-        assert_eq!(list[21], 0); // price not traded
-        assert_eq!(&list[22..26], &0i32.to_be_bytes());
-        assert_eq!(list.len(), 9 + 17);
+    fn trade_list_wire_layout_matches_vanilla_mc_tr_list() {
+        let list = encode_tr_list(4, &[0; MAX_OFFERS], 0);
+        // Channel "MC|TrList" in the server's UTF-16BE string convention.
+        assert_eq!(&list[0..2], &18u16.to_be_bytes());
+        let utf16: Vec<u8> = "MC|TrList"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        assert_eq!(&list[2..20], utf16.as_slice());
+        // One unlocked entry: 4-byte window + 21-byte entry + Short -1.
+        assert_eq!(&list[20..22], &27u16.to_be_bytes());
+        assert_eq!(&list[22..26], &4i32.to_be_bytes()); // window id
+                                                        // Farmer entry zero: 2 emeralds -> 3 bread.
+        assert_eq!(&list[26..28], &388i16.to_be_bytes());
+        assert_eq!(list[28], 2); // buy1 count is a byte
+        assert_eq!(&list[29..33], &[0, 0, 0xFF, 0xFF]); // damage 0, no NBT
+        assert_eq!(&list[33..35], &(-1i16).to_be_bytes()); // no second input
+        assert_eq!(&list[35..37], &297i16.to_be_bytes());
+        assert_eq!(list[37], 3);
+        assert_eq!(&list[38..42], &[0, 0, 0xFF, 0xFF]);
+        assert_eq!(list[42], 0); // villager is not asking for more
+        assert_eq!(&list[43..47], &0i32.to_be_bytes()); // uses
+        assert_eq!(&list[47..49], &(-1i16).to_be_bytes()); // list terminator
+        assert_eq!(list.len(), 49);
     }
 
     #[test]
     fn trade_list_grows_with_unlocked_entries() {
-        let one = encode_list(1, &[0; MAX_OFFERS], 0);
-        let all = encode_list(1, &[9, 9, 9, 9], 0);
-        assert_eq!(one.len(), 26);
-        assert_eq!(&all[7..9], &4i16.to_be_bytes());
-        assert_eq!(all.len(), 9 + 4 * 17);
-    }
-
-    #[test]
-    fn acknowledgement_wire_carries_the_button_as_cursor() {
-        assert_eq!(
-            encode_ack(7, 2),
-            [7, 0, 0, 0, 2, 0, 0] // window, cursor i32, type 0
-        );
+        let one = encode_tr_list(1, &[0; MAX_OFFERS], 0);
+        let all = encode_tr_list(1, &[9, 9, 9, 9], 0);
+        assert_eq!(one.len(), 20 + 2 + 4 + 21 + 2);
+        // Four entries: window + 4 * 21 + terminator.
+        assert_eq!(&all[20..22], &90u16.to_be_bytes());
+        assert_eq!(all.len(), 20 + 2 + 4 + 4 * 21 + 2);
+        // The used first entry carries its persisted use count: same
+        // 21-byte entry, uses Int at offset +17.
+        assert_eq!(&all[22 + 4 + 17..22 + 4 + 21], &9i32.to_be_bytes());
     }
 }

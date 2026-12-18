@@ -2122,6 +2122,10 @@ fn play(
     let mut active_cart: Option<i32> = None;
     // Entity ID of the villager whose merchant window is currently open.
     let mut active_merchant: Option<i32> = None;
+    // Selected trade row of the open merchant window (1.7.10 MC|TrSel).
+    // The ghost buy stacks shown in slots 0/1 derive from this row; the
+    // trade executes when the player takes the result slot.
+    let mut merchant_offer: Option<usize> = None;
     let mut active_ender_chest: Option<ChestPosition> = None;
     let mut active_furnace: Option<FurnacePosition> = None;
     let mut active_hopper: Option<HopperPosition> = None;
@@ -4015,11 +4019,12 @@ fn play(
                     }
                     // Java 1.7.10 EntityVillager: right-click opens the
                     // numeric Villager window (type 6, three display slots)
-                    // and the server answers with the trade list as 0x6A
-                    // type 2. Trading works in both game modes, so this
-                    // precedes the Creative gate on item-consuming animal
-                    // interactions. The snapshot binds to a value, so no
-                    // borrow of the registry guard escapes into this body.
+                    // and the server answers with the trade list as the
+                    // 0x3F custom payload MC|TrList. Trading works in both
+                    // game modes, so this precedes the Creative gate on
+                    // item-consuming animal interactions. The snapshot binds
+                    // to a value, so no borrow of the registry guard escapes
+                    // into this body.
                     if let Some((profession, uses, _)) =
                         creatures.merchant_snapshot(target_id, *player)
                     {
@@ -4030,6 +4035,7 @@ fn play(
                             next_window + 1
                         };
                         active_merchant = Some(target_id);
+                        merchant_offer = None;
                         active_chest = None;
                         active_chest_partner = None;
                         active_cart = None;
@@ -4057,8 +4063,8 @@ fn play(
                         send(s, 0x2f, &inventory.cursor_packet())?;
                         send(
                             s,
-                            0x6a,
-                            &villager_trades::encode_list(active_window, &uses, profession),
+                            0x3f,
+                            &villager_trades::encode_tr_list(active_window, &uses, profession),
                         )?;
                         continue;
                     }
@@ -8473,6 +8479,97 @@ fn play(
                             response_items = inventory.window_items_for(active_window);
                         }
                     }
+                } else if let Some(villager) = active_merchant {
+                    // Vanilla 1.7.10 ContainerMerchant: the MC|TrSel row
+                    // shows ghost buy stacks in slots 0/1, and taking the
+                    // result slot 2 executes exactly one trade. The real
+                    // inputs are always debited from the player inventory,
+                    // the display stacks are never real items, and a row
+                    // stays selected so the client can keep taking until
+                    // the inventory runs out. A rejected click debits
+                    // nothing and only resynchronizes the display.
+                    let mut display = vec![None, None, None];
+                    if slot == 2 && requested_window {
+                        if let Some(index) = merchant_offer {
+                            let offer = {
+                                let creatures =
+                                    mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
+                                creatures.merchant_terms(villager, *player, index)
+                            };
+                            if let Some(offer) = offer {
+                                let mut candidate = inventory.clone();
+                                let sold = Stack {
+                                    id: offer.sell.0,
+                                    count: offer.sell.1,
+                                    damage: 0,
+                                    nbt: None,
+                                };
+                                if candidate.consume_id_count(offer.buy1.0, offer.buy1.1)
+                                    && offer.buy2.is_none_or(|(id, count)| {
+                                        candidate.consume_id_count(id, count)
+                                    })
+                                    && candidate.receive_stack(sold).is_some()
+                                {
+                                    // Commit the inventory exchange first; a
+                                    // crash can then only lose a use counter,
+                                    // never duplicate or destroy items.
+                                    candidate.save(inventory_path)?;
+                                    *inventory = candidate;
+                                    {
+                                        let mut creatures =
+                                            mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
+                                        creatures.merchant_record(villager, index);
+                                        let guard = world
+                                            .lock()
+                                            .map_err(|_| bad("world mutex poisoned"))?;
+                                        creatures.save(&guard)?;
+                                    }
+                                    // The player earns the same XP the
+                                    // villager accumulates.
+                                    if experience.grant(u32::from(offer.xp)) {
+                                        experience.save(experience_path)?;
+                                    }
+                                    send(s, 0x1f, &experience.packet())?;
+                                    // Fresh use counts ride back on a new
+                                    // MC|TrList, as vanilla re-sends the
+                                    // list after a completed trade.
+                                    let list = {
+                                        let creatures =
+                                            mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
+                                        creatures.merchant_snapshot(villager, *player)
+                                    };
+                                    if let Some((profession, uses, _)) = list {
+                                        send(
+                                            s,
+                                            0x3f,
+                                            &villager_trades::encode_tr_list(
+                                                active_window,
+                                                &uses,
+                                                profession,
+                                            ),
+                                        )?;
+                                    }
+                                    display = vec![
+                                        Some(Stack {
+                                            id: offer.buy1.0,
+                                            count: offer.buy1.1,
+                                            damage: 0,
+                                            nbt: None,
+                                        }),
+                                        offer.buy2.map(|(id, count)| Stack {
+                                            id,
+                                            count,
+                                            damage: 0,
+                                            nbt: None,
+                                        }),
+                                        Some(sold),
+                                    ];
+                                    accepted = true;
+                                }
+                            }
+                        }
+                    }
+                    response_items = inventory.chest_window_items(active_window, &display);
                 } else {
                     let mut candidate = inventory.clone();
                     accepted |= requested_window
@@ -8597,6 +8694,7 @@ fn play(
                     active_chest = None;
                     active_cart = None;
                     active_merchant = None;
+                    merchant_offer = None;
                     active_ender_chest = None;
                     active_chest_partner = None;
                     active_furnace = None;
@@ -8609,84 +8707,6 @@ fn play(
                     active_horse = None;
                     send(s, 0x30, &inventory.window_items())?;
                 }
-            }
-            136 => {
-                // Protocol 5 legacy CPP_Shop: the villager trade GUI sends
-                // the window ID and the selected list button. The exchange
-                // is server-authoritative: a rejected selection debits
-                // nothing and a successful one commits exactly once (#1091).
-                // The merchant may have died or moved since the list was
-                // sent, so every request re-checks the live registry.
-                let window = input.u8()?;
-                let button = input.i32()?;
-                input.finish()?;
-                let Some(villager) = active_merchant.filter(|_| window == active_window) else {
-                    continue;
-                };
-                let Ok(button) = usize::try_from(button) else {
-                    continue;
-                };
-                let offer = {
-                    let creatures = mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
-                    creatures.merchant_terms(villager, *player, button)
-                };
-                let Some(offer) = offer else { continue };
-                let mut candidate = inventory.clone();
-                if !candidate.consume_id_count(offer.buy1.0, offer.buy1.1) {
-                    continue;
-                }
-                if let Some(second) = offer.buy2 {
-                    if !candidate.consume_id_count(second.0, second.1) {
-                        continue;
-                    }
-                }
-                let sold = Stack {
-                    id: offer.sell.0,
-                    count: offer.sell.1,
-                    damage: 0,
-                    nbt: None,
-                };
-                if candidate.receive_stack(sold).is_none() {
-                    continue;
-                }
-                // Commit the inventory exchange first; a crash can then only
-                // lose a use counter, never duplicate or destroy items.
-                candidate.save(inventory_path)?;
-                *inventory = candidate;
-                {
-                    let mut creatures = mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
-                    creatures.merchant_record(villager, button);
-                    let guard = world.lock().map_err(|_| bad("world mutex poisoned"))?;
-                    creatures.save(&guard)?;
-                }
-                // The player earns the same XP the villager accumulates.
-                if experience.grant(u32::from(offer.xp)) {
-                    experience.save(experience_path)?;
-                }
-                send(s, 0x1f, &experience.packet())?;
-                send(
-                    s,
-                    0x6a,
-                    &villager_trades::encode_ack(window, i32::try_from(button).unwrap_or(i32::MAX)),
-                )?;
-                // Mirror the executed entry into the three display slots.
-                let display = vec![
-                    Some(Stack {
-                        id: offer.buy1.0,
-                        count: offer.buy1.1,
-                        damage: 0,
-                        nbt: None,
-                    }),
-                    offer.buy2.map(|(id, count)| Stack {
-                        id,
-                        count,
-                        damage: 0,
-                        nbt: None,
-                    }),
-                    Some(sold),
-                ];
-                send(s, 0x30, &inventory.chest_window_items(window, &display))?;
-                send(s, 0x30, &inventory.window_items())?;
             }
             17 => {
                 // Protocol 5 Enchant Item (C11) contains window and selected row.
@@ -8945,6 +8965,57 @@ fn play(
                             send(s, 0x31, &inventory.anvil_cost_property(active_window))?;
                         }
                     }
+                } else if channel == villager_trades::TR_SEL_CHANNEL {
+                    // C17 MC|TrSel carries exactly one Int: the clicked
+                    // trade row; the window is implicit in the server-side
+                    // open container, like vanilla. The row is re-validated
+                    // against the live registry (reach, liveness, unlock),
+                    // then its buy stacks land in the display slots. Taking
+                    // slot 2 through Click Window executes the trade.
+                    let Some(index) = payload
+                        .try_into()
+                        .ok()
+                        .map(i32::from_be_bytes)
+                        .and_then(|raw| usize::try_from(raw).ok())
+                    else {
+                        continue;
+                    };
+                    let Some(villager) = active_merchant else {
+                        continue;
+                    };
+                    let offer = {
+                        let creatures = mobs.lock().map_err(|_| bad("mob mutex poisoned"))?;
+                        creatures.merchant_terms(villager, *player, index)
+                    };
+                    let Some(offer) = offer else {
+                        continue;
+                    };
+                    merchant_offer = Some(index);
+                    let display = vec![
+                        Some(Stack {
+                            id: offer.buy1.0,
+                            count: offer.buy1.1,
+                            damage: 0,
+                            nbt: None,
+                        }),
+                        offer.buy2.map(|(id, count)| Stack {
+                            id,
+                            count,
+                            damage: 0,
+                            nbt: None,
+                        }),
+                        Some(Stack {
+                            id: offer.sell.0,
+                            count: offer.sell.1,
+                            damage: 0,
+                            nbt: None,
+                        }),
+                    ];
+                    send(
+                        s,
+                        0x30,
+                        &inventory.chest_window_items(active_window, &display),
+                    )?;
                 } else if matches!(channel.as_str(), "MC|BEdit" | "MC|BSign")
                     && books::process(
                         &channel,

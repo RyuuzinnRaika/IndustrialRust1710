@@ -23,8 +23,8 @@ through the surfaces #573 tracks:
     command block placement for a non-operator;
   * a Beacon (type 7) opened from a built 3x3 pyramid with a payment
     deposit that survives restart;
-  * a villager trade (type 6): summon, use-entity, trade list, trade
-    execution and acknowledgement;
+  * a villager trade (type 6): summon, use-entity, 0x3F MC|TrList trade
+    list, C17 MC|TrSel row selection and result-slot execution;
   * horse family windows: a chested donkey (type 11, 17 slots) accepting a
     saddle and a chest item while refusing armour, re-verified after a full
     restart;
@@ -33,8 +33,8 @@ through the surfaces #573 tracks:
   * skull type (held-item damage -> 0x35 TileEntity SkullType) re-delivered
     at rejoin;
   * every clientbound packet id must be inside the authoritative 1.7.10
-    (protocol 5) play-state table; the two legacy CPP merchant/beacon
-    channels are reported as explicit spec deviations, never silently.
+    (protocol 5) play-state table; the remaining legacy CPP beacon channel
+    is reported as an explicit spec deviation, never silently.
 
 Frames are parsed from a growing buffer (never one blocking read per frame)
 so a poll timeout can never lose a partially received packet. Wire formats
@@ -87,9 +87,10 @@ PROTOCOL5_MAX = 0x40
 # Documented, intentional deviations from the vanilla channel choice. They
 # are reported as `spec-deviation` steps, never as silent passes, and they
 # are excluded from the range gate only through this explicit list:
-#   0x6A  legacy SPP_Shop merchant list/ack (vanilla: 0x3F "MC|TrList")
 #   0x84  beacon selection announce         (vanilla: 0x31 window props)
-KNOWN_LEGACY_CHANNELS = {0x6A, 0x84}
+# The merchant list migrated to the vanilla 0x3F "MC|TrList" payload, so
+# only the beacon channel remains on this list.
+KNOWN_LEGACY_CHANNELS = {0x84}
 
 # name, item id, item damage, expected Open Window type, expected slot count,
 # and an optional (item id, item damage, target slot) that the window must
@@ -272,26 +273,48 @@ def parse_tile_entity(payload: bytes) -> dict:
     return {"pos": (x, y, z), "action": action, "nbt": read_nbt_flat(raw)}
 
 
-def parse_trade_list(payload: bytes) -> dict:
-    """Legacy SPP_Shop type 2: window u8, cursor i32, type i16, count i16,
-    then count entries of buy1(id,count), buy2(id,count), sell(id,count),
-    price-traded bool, uses i32."""
-    window = payload[0]
-    cursor = struct.unpack(">i", payload[1:5])[0]
-    kind = struct.unpack(">h", payload[5:7])[0]
-    count = struct.unpack(">h", payload[7:9])[0]
-    pos = 9
+def parse_tr_list(payload: bytes) -> dict:
+    """0x3F custom payload MC|TrList: String channel (UTF-16BE, the server's
+    wire string convention), Short length, Int window, then entries of
+    ItemStack buy1, ItemStack buy2 (-1 when absent), ItemStack sell, Byte
+    wants-more, Int uses, terminated by a Short -1. A wire ItemStack is
+    Short id, Byte count, Short damage, Short NBT (-1)."""
+    chan_len = struct.unpack(">H", payload[0:2])[0]
+    channel = payload[2:2 + chan_len].decode("utf-16-be", "replace")
+    pos = 2 + chan_len
+    data_len = struct.unpack(">H", payload[pos:pos + 2])[0]
+    pos += 2
+    end = pos + data_len
+    window = struct.unpack(">i", payload[pos:pos + 4])[0]
+    pos += 4
+
+    def read_stack():
+        nonlocal pos
+        item_id = struct.unpack(">h", payload[pos:pos + 2])[0]
+        pos += 2
+        if item_id == -1:
+            return (-1, 0)
+        count = payload[pos]
+        pos += 1
+        pos += 2  # damage
+        nbt = struct.unpack(">h", payload[pos:pos + 2])[0]
+        pos += 2
+        assert nbt == -1, "trade items carry no NBT"
+        return (item_id, count)
+
     offers = []
-    for _ in range(count):
-        buy1 = struct.unpack(">hh", payload[pos : pos + 4])
-        buy2 = struct.unpack(">hh", payload[pos + 4 : pos + 8])
-        sell = struct.unpack(">hh", payload[pos + 8 : pos + 12])
-        traded = payload[pos + 12]
-        uses = struct.unpack(">i", payload[pos + 13 : pos + 17])[0]
-        pos += 17
+    while struct.unpack(">h", payload[pos:pos + 2])[0] != -1:
+        buy1 = read_stack()
+        buy2 = read_stack()
+        sell = read_stack()
+        wants = payload[pos]
+        pos += 1
+        uses = struct.unpack(">i", payload[pos:pos + 4])[0]
+        pos += 4
         offers.append({"buy1": buy1, "buy2": buy2, "sell": sell,
-                       "traded": traded, "uses": uses})
-    return {"window": window, "cursor": cursor, "type": kind, "offers": offers}
+                       "wants": wants, "uses": uses})
+    assert pos + 2 == end, "MC|TrList length mismatch"
+    return {"channel": channel, "window": window, "offers": offers}
 
 
 def parse_spawn_mob(payload: bytes) -> tuple[int, int]:
@@ -951,29 +974,52 @@ def main(argv: list[str] | None = None) -> int:
             title_len = struct.unpack(">H", opened[2:4])[0]
             slots = opened[4 + title_len]
             assert kind == 6 and slots == 3, f"merchant window type {kind} slots {slots}"
-            listing = client.until(lambda pid, p: pid == 0x6A, timeout=6.0)
-            assert listing is not None, "no merchant trade list (0x6A) delivered"
-            trades = parse_trade_list(listing)
+            listing = client.until(
+                lambda pid, p: pid == 0x3F and len(p) >= 20, timeout=6.0)
+            assert listing is not None, \
+                "no merchant trade list (0x3F MC|TrList) delivered"
+            trades = parse_tr_list(listing)
+            assert trades["channel"] == "MC|TrList", trades["channel"]
+            assert trades["window"] == window, "TrList window mismatch"
             assert trades["offers"], "trade list empty"
             buy_id, buy_count = trades["offers"][0]["buy1"]
             buy2_id, buy2_count = trades["offers"][0]["buy2"]
             sell_id, sell_count = trades["offers"][0]["sell"]
             client.creative_set(36, buy_id, max(buy_count, 1), 0)
-            if buy2_id and buy2_id != -1:
+            if buy2_id != -1:
                 client.creative_set(37, buy2_id, max(buy2_count, 1), 0)
-            payload = bytes([window]) + struct.pack(">i", 0)
-            client.send(136, payload)  # legacy CPP_Shop trade selection
+            # C17 MC|TrSel selects the row (ghost buy stacks land in the
+            # display slots); taking result slot 2 via Click Window executes.
+            # The channel string uses the server's UTF-16BE wire convention.
+            sel = (struct.pack(">H", 16)
+                   + "MC|TrSel".encode("utf-16-be")
+                   + struct.pack(">h", 4) + struct.pack(">i", 0))
+            client.send(0x17, sel)
+            take = (struct.pack(">Bh", window, 2) + b"\x00"
+                    + struct.pack(">h", 0) + b"\x00"
+                    + struct.pack(">h", -1))
+            client.send(0x0E, take)
             ack = client.until(
-                lambda pid, p: pid == 0x6A and len(p) >= 7 and p[0] == window
-                and struct.unpack(">i", p[1:5])[0] == 0
-                and struct.unpack(">h", p[5:7])[0] == 0,
-                timeout=6.0,
-            )
-            assert ack is not None, "trade selection not acknowledged"
+                lambda pid, p: pid == 0x32 and p[0] == window and p[3] == 1,
+                timeout=6.0)
+            assert ack is not None, "result-slot take was not accepted"
+
+            def first_uses(p):
+                try:
+                    return parse_tr_list(p)["offers"][0]["uses"]
+                except Exception:
+                    return -1
+
+            relist = client.until(
+                lambda pid, p: pid == 0x3F and first_uses(p) >= 1,
+                timeout=6.0)
+            assert relist is not None, \
+                "use count did not ride back on MC|TrList"
             client.send(0x0D, bytes([window]))
             step("window.villager", True,
-                 f"type 6 slots 3, traded {buy_id}x{buy_count} -> {sell_id}x{sell_count}, ack OK",
-                 kind="spec-deviation")
+                 f"type 6 slots 3, MC|TrList + MC|TrSel, traded "
+                 f"{buy_id}x{buy_count} -> {sell_id}x{sell_count}, "
+                 f"uses synced over vanilla 0x3F/0x17")
         except Exception as exc:
             step("window.villager", False, str(exc))
 
@@ -1224,12 +1270,9 @@ def main(argv: list[str] | None = None) -> int:
                     else ", all inside the authoritative 1.7.10 table")
                  + (f" (legacy CPP channels observed: {[hex(p) for p in legacy]})" if legacy else ""))
 
-        # ---- W4 evidence: merchant/beacon legacy channel deviations -------
-        if 0x6A in client.seen:
-            step("deviation.merchant-channel", True,
-                 "trade list/ack ride legacy 0x6A; vanilla 1.7.10 uses 0x3F MC|TrList "
-                 "with NBT offers - documented, pending E42 operator verification",
-                 kind="spec-deviation")
+        # ---- W4 evidence: remaining legacy channel deviations --------------
+        # The merchant list migrated to vanilla 0x3F MC|TrList, so only the
+        # beacon announce channel remains documented here.
         if 0x84 in client.seen:
             step("deviation.beacon-channel", True,
                  "beacon selection rides legacy 0x84; vanilla 1.7.10 uses 0x31 "

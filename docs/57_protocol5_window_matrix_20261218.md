@@ -83,7 +83,7 @@
 
 | 項目 | 現状 | vanilla 1.7.10 | 扱い |
 |---|---|---|---|
-| 交易一覧/ack チャネル | legacy CPP **0x6A** (SPP_Shop) | 0x3F custom payload `MC|TrList` | 範囲ゲートに明示例外登録 (黙殺しない)。E42 で実クライアント表示確認後に切替判断 |
+| 取引一覧/ack チャネル | ~~legacy CPP **0x6A** (SPP_Shop)~~ **移行済み** (`p1-villager-trlist`): 0x3F `MC|TrList` + C17 `MC|TrSel` に置換し、執行は結果スロットの Click Window (ContainerMerchant 相当) へ。カスタム ID 0x88/0x6A はハンドラごと除去 | 0x3F custom payload `MC|TrList` | マトリクス `window.villager` は通常 PASS ステップ (deviation 解消)。protocol5_e2e が uses 値・順次解放・死亡/到達外拒否までワイヤ検証 |
 | ビーコン選択通知 | legacy **0x84** | 0x31 window property | 同上 |
 | 溶岩バケット | id **10** で配置 | `ItemBucket` は 11 | 流体エンジンが流れる溶岩を 10 でモデル化。水 (8) は vanilla 一致。add102 が現状固定 |
 | コマンドブロック | 非オペレーター配置拒否 (air resync) | アイテム所持なら配置可 | **stricter-than-vanilla ポリシー (A1/A3)**。セキュリティ優先で維持 |
@@ -118,9 +118,9 @@
 
 ## 8. ブロッカーと次セッション目標
 
-1. **#573 E42 実クライアント受け入れ (OPERATOR 必須)**: §5 の legacy チャネル (0x6A/0x84) を含む
+1. **#573 E42 実クライアント受け入れ (OPERATOR 必須)**: §5 の legacy チャネル (0x84 のみ。0x6A は 0x3F MC|TrList へ移行済み) を含む
    全窓の in-game 表示確認。プロトコル検証器の PASS は部分的証拠にすぎない。
 2. **管理者承認待ち** (不変): 自動起動有効化 / prune cron 切替 + `--apply` / TUI 既定 GUI 化。
 3. ~~**fallback 配置の締約** (§5 ブロック系アイテム)~~ — follow-up PR (`placement_block_for` 集約・287 除去・407 追加・add102 拒否アサート) で解消済み。
-4. **交易=0x3F / ビーコン=0x31 への vanilla チャネル化**: 実機判断後に別トラックで。
+4. ~~**商人=0x3F / ビーコン=0x31 への vanilla チャネル化**~~ — 商人側は本 PR で解消 (0x3F `MC|TrList` / C17 `MC|TrSel`)。ビーコン (0x84) のみ残存。
 5. **X-4 TileTicks 台帳** と、エンチャント 0x31 結果属性の実装可否判断。

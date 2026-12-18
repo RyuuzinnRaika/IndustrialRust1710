@@ -4102,9 +4102,10 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
         stdin.write_all(command.as_bytes()).unwrap();
         stdin.flush().unwrap();
     };
-    // No 0x6A merchant packet may arrive for the next window of time: both
-    // trade-list and trade-ack are the only senders, so their absence is a
-    // complete negative check for a rejected trade.
+    // No trade payout may arrive for the next window of time: the MC|TrList
+    // custom payload and the XP packet are only ever sent by an executed
+    // trade, so their absence is a complete negative check for a rejected
+    // selection or a take on a dead or unreachable merchant.
     let expect_no_trade_packet = |client: &mut TcpStream| {
         client
             .set_read_timeout(Some(Duration::from_millis(400)))
@@ -4119,7 +4120,10 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
                     if pid == 0 && body.len() == 4 {
                         client.write_all(&frame(0, &body)).unwrap();
                     }
-                    assert!(pid != 0x6a, "rejected merchant trade acked");
+                    assert!(
+                        pid != 0x3f && pid != 0x1f,
+                        "rejected merchant trade paid out"
+                    );
                 }
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
@@ -4156,7 +4160,7 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
     };
 
     // Right-click opens the numeric Villager window (type 6, three slots)
-    // and the trade list arrives as 0x6A type 2 with one unlocked entry.
+    // and the trade list arrives as the 0x3F custom payload MC|TrList.
     let mut interact = villager.to_be_bytes().to_vec();
     interact.push(0);
     client.write_all(&frame(2, &interact)).unwrap();
@@ -4169,8 +4173,24 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
             0, b'V', 0, b'i', 0, b'l', 0, b'l', 0, b'a', 0, b'g', 0, b'e', 0, b'r', 3,
         ][..]
     );
-    let list = until_packet(&mut client, 0x6a, |p| p.len() == 26 && p[0] == window);
-    assert_eq!(&list[1..9], &[0, 0, 0, 0, 0, 2, 0, 1]);
+    // The 0x3F payload carries the channel as the server's UTF-16BE string.
+    const TR_LIST16: [u8; 18] = [
+        0, b'M', 0, b'C', 0, b'|', 0, b'T', 0, b'r', 0, b'L', 0, b'i', 0, b's', 0, b't',
+    ];
+    let list = until_packet(&mut client, 0x3f, |p| {
+        p.len() >= 49 && p[2..20] == TR_LIST16
+    });
+    assert_eq!(&list[0..2], &18u16.to_be_bytes());
+    assert_eq!(&list[2..20], &TR_LIST16);
+    // One unlocked entry: Int window + one 21-byte entry + Short -1.
+    assert_eq!(&list[20..22], &27u16.to_be_bytes());
+    assert_eq!(&list[22..26], &u32::from(window).to_be_bytes());
+    assert_eq!(&list[26..28], &388i16.to_be_bytes()); // farmer entry zero buys emeralds
+    assert_eq!(list[28], 2);
+    assert_eq!(&list[33..35], &(-1i16).to_be_bytes()); // no second input
+    assert_eq!(&list[35..37], &297i16.to_be_bytes()); // pays out bread
+    assert_eq!(list[37], 3);
+    assert_eq!(&list[47..49], &(-1i16).to_be_bytes()); // list terminator
 
     // Currency and sword: creative inventory actions on hotbar slots.
     let mut grant = (36i16).to_be_bytes().to_vec();
@@ -4188,28 +4208,66 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
     client.write_all(&frame(0x10, &grant_sword)).unwrap();
     until_packet(&mut client, 0x2f, |p| p.starts_with(&[0, 0, 37]));
 
-    // Entry zero: two emeralds for three bread, committed exactly once.
-    let mut select = vec![window];
-    select.extend_from_slice(&0i32.to_be_bytes());
-    client.write_all(&frame(136, &select)).unwrap();
-    until_packet(&mut client, 0x1f, |p| p.len() == 8); // XP update
-    let ack = until_packet(&mut client, 0x6a, |p| p.len() == 7 && p[0] == window);
-    assert_eq!(&ack[1..7], &[0, 0, 0, 0, 0, 0]); // cursor=button 0, type 0
+    // C17 MC|TrSel selects a row; the ghost buy stacks land in the display
+    // slots and only taking slot 2 through Click Window executes the trade.
+    let select = |client: &mut TcpStream, index: i32| {
+        let mut sel = mc_string("MC|TrSel");
+        sel.extend_from_slice(&4i16.to_be_bytes());
+        sel.extend_from_slice(&index.to_be_bytes());
+        client.write_all(&frame(23, &sel)).unwrap();
+    };
+    let take = |client: &mut TcpStream, window: u8| {
+        let mut click = vec![window];
+        click.extend_from_slice(&2i16.to_be_bytes()); // result slot
+        click.push(0); // button
+        click.extend_from_slice(&0i16.to_be_bytes()); // action
+        click.push(0); // normal click
+        click.extend_from_slice(&(-1i16).to_be_bytes()); // empty claim
+        client.write_all(&frame(0x0e, &click)).unwrap();
+    };
+
+    // Selection alone debits nothing: no XP, just the ghost mirror of
+    // two emeralds and three bread in the merchant window slots.
+    select(&mut client, 0);
     until_packet(&mut client, 0x30, |p| {
-        p[0] == window && p.windows(6).any(|entry| entry == [1, 41, 3, 0, 0, 0])
+        p[0] == window
+            && p.windows(6).any(|entry| entry == [1, 132, 2, 0, 0, 0])
+            && p.windows(6).any(|entry| entry == [1, 41, 3, 0, 0, 0])
     });
+
+    // Entry zero: taking the result commits two emeralds for three bread,
+    // grants XP and rides the fresh use count back on a new MC|TrList.
+    // The merchant window mirror also carries the 36 player slots.
+    take(&mut client, window);
+    // Branch wire order is XP, fresh MC|TrList, then the router's
+    // 0x32/0x30/0x2f click response; consume them in that order.
+    until_packet(&mut client, 0x1f, |p| p.len() == 8); // XP update
+    let relisted = until_packet(&mut client, 0x3f, |p| {
+        p.len() >= 20 && p[2..20] == TR_LIST16
+    });
+    assert_eq!(&relisted[43..47], &1i32.to_be_bytes()); // entry zero uses
+    until_packet(&mut client, 0x32, |p| p[0] == window && p[3] == 1);
     until_packet(&mut client, 0x30, |p| {
-        p[0] == 0
+        p[0] == window
             && p.windows(6).any(|entry| entry == [1, 132, 62, 0, 0, 0])
             && p.windows(6).any(|entry| entry == [1, 41, 3, 0, 0, 0])
     });
 
-    // A second identical trade merges into one bread stack (2+2 emeralds,
-    // 3+3 bread) and satisfies the unlock threshold of two uses.
-    client.write_all(&frame(136, &select)).unwrap();
-    until_packet(&mut client, 0x6a, |p| p.len() == 7 && p[0] == window);
+    // A second take on the still-selected row (vanilla keeps the row and
+    // its ghosts until re-selection) merges into one bread stack - 58
+    // emeralds, 3+3 bread - and satisfies the unlock threshold of two uses,
+    // so the re-sent list already carries the freshly unlocked entry two.
+    take(&mut client, window);
+    until_packet(&mut client, 0x1f, |p| p.len() == 8);
+    let relist2 = until_packet(&mut client, 0x3f, |p| {
+        p.len() >= 20 && p[2..20] == TR_LIST16
+    });
+    // Two unlocked entries: Int window + 2 * 21-byte entries + Short -1.
+    assert_eq!(&relist2[20..22], &48u16.to_be_bytes());
+    assert_eq!(&relist2[43..47], &2i32.to_be_bytes());
+    until_packet(&mut client, 0x32, |p| p[0] == window && p[3] == 1);
     until_packet(&mut client, 0x30, |p| {
-        p[0] == 0
+        p[0] == window
             && p.windows(6).any(|entry| entry == [1, 132, 60, 0, 0, 0])
             && p.windows(6).any(|entry| entry == [1, 41, 6, 0, 0, 0])
     });
@@ -4229,12 +4287,12 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
     client.write_all(&frame(2, &interact)).unwrap();
     let reopened = until_packet(&mut client, 0x2d, |p| p.len() >= 13 && p[1] == 6);
     let window2 = reopened[0];
-    let list2 = until_packet(&mut client, 0x6a, |p| {
-        p[0] == window2 && p.len() == 9 + 2 * 17
+    let list2 = until_packet(&mut client, 0x3f, |p| {
+        p.len() == 22 + 4 + 2 * 21 + 2 && p[2..20] == TR_LIST16
     });
-    assert_eq!(&list2[7..9], &[0, 2]);
-    assert_eq!(list2[21], 1); // price-traded flag on the used entry
-    assert_eq!(&list2[22..26], &[0, 0, 0, 2]); // persisted use count
+    assert_eq!(&list2[22..26], &u32::from(window2).to_be_bytes());
+    assert_eq!(&list2[20..22], &48u16.to_be_bytes()); // two unlocked entries
+    assert_eq!(&list2[43..47], &[0, 0, 0, 2]); // persisted use count
 
     // #1091 race part one: a merchant out of reach must reject the trade.
     console(&mut server, "/tp RustTester 40.5 65 0.5\n");
@@ -4243,9 +4301,8 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
     });
     let at = read_position(&moved);
     send_position(&mut client, at[0], at[1], at[2]);
-    let mut select2 = vec![window2];
-    select2.extend_from_slice(&1i32.to_be_bytes());
-    client.write_all(&frame(136, &select2)).unwrap();
+    select(&mut client, 1);
+    take(&mut client, window2);
     expect_no_trade_packet(&mut client);
 
     // #1091 race part two: kill the merchant, then retry. A dead villager
@@ -4266,7 +4323,8 @@ fn native_villager_merchant_window_trades_unlock_persist_and_reject_after_death(
     until_packet(&mut client, 0x13, |p| {
         p.len() == 5 && p[1..5] == villager.to_be_bytes()
     });
-    client.write_all(&frame(136, &select2)).unwrap();
+    select(&mut client, 0);
+    take(&mut client, window2);
     expect_no_trade_packet(&mut client);
 
     drop(client);
