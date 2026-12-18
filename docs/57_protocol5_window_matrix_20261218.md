@@ -108,7 +108,10 @@
 
 - **Track R (レッドストーン)**: X-1 (起床 reach モデル) / X-2 (6 面ダスト標本) / X-3 (タイマー
   sidecar 永続) が本サイクルで統合済み (#1386/#1387)。docs/55 の X 3 項目は「実装済み・実機待ち」へ。
-  残: X-4 (TileTicks 台帳) と §6 の依存 fallback 締約。
+  残: X-4 (TileTicks 台帳) と §6 の依存 fallback 締約。→ **両方解消**: §6 締約は
+  `placement_block_for` 集約 + docs/58 訂正で完了。X-4 は docs/59 で実装可否判断済み
+  (汎用台帳ネイティブ実装は却下 / `.irw` 形式変更不要 = H ゲート動かさず /
+  chunk NBT 往復は Track C へ引き継ぎ / 溶岩 4-tick 位相 ≤3 tick 差のみ容認・テスト固定)。
 - **Track B (ノイズ基盤)**: 変化なし。golden 95 本ビット一致は維持、noise 実接続は未接続のまま。
 - **Track C (Anvil 無損)**: C2/C3 に加え Parity U (看板・スカル) が統合 (#1388)。復元の実機確認は #573。
 - **Track D (Rust ops)**: #635 移行済み・既定化は承認待ちのまま。branch-prune ハーネスの
@@ -122,4 +125,4 @@
 2. **管理者承認待ち** (不変): 自動起動有効化 / prune cron 切替 + `--apply` / TUI 既定 GUI 化。
 3. ~~**fallback 配置の締約** (§5 ブロック系アイテム)~~ — follow-up PR (`placement_block_for` 集約・287 除去・add102 拒否アサート) で解消済み。ただし同 PR の 407 追加は誤識別で、`pr/placement-407-correction` (docs/58) で 407/401 拒否・131 受理へ訂正。
 4. ~~**商人=0x3F / ビーコン=0x31 への vanilla チャネル化**~~ — 両側解消。商人は 0x3F `MC|TrList` / C17 `MC|TrSel`、ビーコンは C17 `MC|Beacon` + 0x35 action 3 (Levels 付き全文 NBT)。当初想定の 0x31 window property は vanilla 1.7.10 のビーコン送信経路ではないことが復元ソース (GuiBeacon/NetHandlerPlayClient) で確認できたため、実測仕様どおりに実装した。
-5. **X-4 TileTicks 台帳** と、エンチャント 0x31 結果属性の実装可否判断。
+5. ~~**X-4 TileTicks 台帳**~~ — docs/59 で判断済み (却下理由・Track C 引き継ぎ仕様・容認差のテスト固定)。エンチャント 0x31 結果属性の実装可否判断は #573 (E42 実機) ゲートで残務。

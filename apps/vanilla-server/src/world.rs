@@ -8068,6 +8068,43 @@ mod group_b_regression_tests {
     }
 
     #[test]
+    fn lava_flow_resumes_on_the_next_cadence_tick_after_reload() {
+        // X-4 decision evidence (docs/59): the engine carries fluid work
+        // as wake-up positions on a global four-tick lava cadence, so a
+        // restart mid-cadence must neither lose the queued flow nor run
+        // it off-schedule. Vanilla keeps per-position remaining ticks in
+        // TileTicks; the accepted deviation here is a bounded <=3-tick
+        // phase shift onto the fresh clock's next cadence boundary.
+        let path = temp("lava-cadence-reload");
+        let _ = std::fs::remove_file(&path);
+        let mut world = World::new();
+        world.update_and_save(&path, 0, 64, 0, 10 << 4).unwrap();
+        // Phase 2 of the cadence: the source is queued but must not have
+        // spread yet, so the interruption happens mid-flight.
+        world.block_tick(&path, 64).unwrap();
+        world.block_tick(&path, 64).unwrap();
+        assert_eq!(world.get(1, 64, 0), 0);
+        let mut reloaded = World::load(&path).unwrap();
+        // The loader re-arms every saved fluid position; the fresh clock
+        // keeps the cadence, so no flow leaks before its fourth tick.
+        for _ in 0..3 {
+            reloaded.block_tick(&path, 64).unwrap();
+            assert_eq!(
+                reloaded.get(1, 64, 0),
+                0,
+                "lava must still honor the four-tick cadence after reload"
+            );
+        }
+        reloaded.block_tick(&path, 64).unwrap();
+        assert_eq!(
+            reloaded.get(1, 64, 0),
+            (10 << 4) | 2,
+            "queued lava must spread within one cadence after reload"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn comparator_uses_delayed_analog_output_and_survives_world_reload() {
         let path = temp("comparator-delay");
         let _ = std::fs::remove_file(&path);
