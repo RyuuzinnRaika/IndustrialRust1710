@@ -878,7 +878,10 @@ pub fn summon_coordinates(
             return Ok((origin, crate::mobs::SummonOptions::default()));
         }
         [x, y, z] => ([*x, *y, *z], None),
-        [x, y, z, nbt] => ([*x, *y, *z], Some(*nbt)),
+        // Vanilla CommandSummon joins every token after z back into one
+        // dataTag string, so `{NoAI:1, Tamed:1}` survives whitespace
+        // splitting. The slice pattern covers the single-token case too.
+        [x, y, z, rest @ ..] => ([*x, *y, *z], Some(rest.join(" "))),
         _ => return Err(invalid("Usage: /summon <entity> [x y z] [dataTag]")),
     };
     if origin.is_none() && coords.iter().any(|v| v.starts_with('~')) {
@@ -891,7 +894,7 @@ pub fn summon_coordinates(
     });
     Ok((
         teleport_coordinates(coords[0], coords[1], coords[2], origin)?,
-        summon_nbt(compound)?,
+        summon_nbt(compound.as_deref())?,
     ))
 }
 
@@ -932,6 +935,10 @@ fn summon_nbt(compound: Option<&str>) -> io::Result<crate::mobs::SummonOptions> 
             // (0 horse, 1 donkey, 2 mule); style-marking bits stay out of the
             // curated subset so the wire value remains `type << 8`.
             "Tamed" => options.tamed = summon_flag(value)?,
+            // 1.7.10 EntityHorse#readEntityFromNBT reads `ChestedHorse`; the
+            // storage window only exists while this flag is set, and mobs
+            // drops it again for the plain-horse variant.
+            "ChestedHorse" => options.chested = summon_flag(value)?,
             "Variant" => {
                 let raw = match value {
                     crate::snbt::Snbt::Byte(v) => i64::from(v),

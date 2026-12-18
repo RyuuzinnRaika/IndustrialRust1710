@@ -427,6 +427,11 @@ pub struct SummonOptions {
     pub tamed: bool,
     /// 1.7.10 `/summon ... {Variant:n}` horse type (0..=2); horses only.
     pub variant: u8,
+    /// 1.7.10 `/summon ... {ChestedHorse:1}`; the donkey/mule storage flag.
+    /// Vanilla EntityHorse#readEntityFromNBT reads `ChestedHorse`; a plain
+    /// horse ignores the tag because saddle and chest are mutually
+    /// exclusive. Required for the chested-storage GUI window to exist.
+    pub chested: bool,
     /// 1.7.10 `/summon ... {Profession:n}` villager profession (0..=4);
     /// villagers only. Vanilla EntityVillager#readEntityFromNBT reads the
     /// `Profession` int, so an explicit tag must pin the trade table. An
@@ -2107,7 +2112,7 @@ impl Mobs {
             "Pig" => Kind::Pig,
             "Sheep" => Kind::Sheep,
             "Chicken" => Kind::Chicken,
-            "Horse" | "EntityHorse" => Kind::Horse,
+            "Horse" | "EntityHorse" | "Donkey" | "Mule" => Kind::Horse,
             "Wolf" => Kind::Wolf,
             "Ocelot" => Kind::Ocelot,
             "Villager" => Kind::Villager,
@@ -2148,6 +2153,7 @@ impl Mobs {
             || nbt.custom_name.is_some()
             || nbt.tamed
             || nbt.variant != 0
+            || nbt.chested
             || nbt.profession.is_some()
         {
             // Apply the tag before the save below and rebuild the spawn
@@ -2163,7 +2169,19 @@ impl Mobs {
             // possible (shared subset), so a non-horse summon ignores them.
             if kind == Kind::Horse {
                 mob.tamed = nbt.tamed;
-                mob.variant = nbt.variant;
+                // 1.7.10 registers Donkey and Mule as EntityHorse names that
+                // preset the Type tag; an explicit Variant wins (vanilla
+                // createEntityFromNBT applies Type after the name default).
+                mob.variant = match entity {
+                    "Donkey" if nbt.variant == 0 => HORSE_VARIANT_DONKEY,
+                    "Mule" if nbt.variant == 0 => HORSE_VARIANT_MULE,
+                    _ => nbt.variant,
+                };
+                // ChestedHorse only exists for donkeys and mules; a plain
+                // horse with the tag stays chest-free (HorsePack::validate
+                // would otherwise reject every future click).
+                mob.pack.has_chest =
+                    nbt.chested && matches!(mob.variant, HORSE_VARIANT_DONKEY | HORSE_VARIANT_MULE);
             }
             // 1.7.10 EntityVillager NBT: Profession is a villager concept,
             // ignored on other species exactly like the horse tags. When it
