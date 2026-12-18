@@ -417,8 +417,11 @@ fn decode_chunk(
             "Anvil chunk NBT coordinates do not match region header",
         ));
     }
-    if !chunk.entities.is_empty() || !chunk.tile_ticks.is_empty() {
-        return Err(invalid("entities or scheduled ticks cannot be imported"));
+    if !chunk.entities.is_empty() {
+        // Track C4b will absorb the exporter's projected mob entities; until
+        // that lands entities stay fail-closed (docs/14). Scheduled ticks
+        // are decoded below (docs/61).
+        return Err(invalid("entities cannot be imported yet"));
     }
     if chunk.sections.len() > 16 {
         return Err(invalid("too many Anvil sections"));
@@ -470,7 +473,84 @@ fn decode_chunk(
     for tile in &chunk.tile_entities {
         absorb_tile(world, restored, tile)?;
     }
+    // Track C4a (docs/61): the snapshot's `TileTicks` list is the X-4 timer
+    // ledger written by this server's own exporter. Every entry must agree
+    // with the blocks imported above; anything else fails the whole import
+    // before a single byte is published.
+    if chunk.tile_ticks.len() > MAX_TICKS_PER_CHUNK {
+        return Err(invalid("too many Anvil TileTicks entries in one chunk"));
+    }
+    for tick in &chunk.tile_ticks {
+        let entry = decode_scheduled_tick((cx, cz), tick, world)?;
+        world.stage_scheduled_timer(entry);
+    }
     Ok(())
+}
+
+/// Per-chunk bound on snapshot `TileTicks` entries. The full timer ledger
+/// of a 65_536-edit world cannot legitimately exceed a few hundred entries
+/// per chunk; the cap fails a flood before staging can grow it.
+const MAX_TICKS_PER_CHUNK: usize = 4096;
+
+/// Decode one snapshot `TileTicks` entry (docs/61) into a ledger entry.
+/// Validation is exhaustive and fail-closed: vanilla's seven keys all
+/// present as Ints, chunk-local x/z with absolute y, the 1..=160 ledger
+/// countdown bound, a class parameter from this server's documented
+/// encoding (docs/61 `TimerClass::snapshot_param`), and agreement between
+/// the stored block id, the class family and the block imported at that
+/// position. Foreign or forged entries never reach the world.
+fn decode_scheduled_tick(
+    chunk: (i32, i32),
+    tick: &fastnbt::Value,
+    world: &World,
+) -> io::Result<world::ScheduledTimer> {
+    let fastnbt::Value::Compound(fields) = tick else {
+        return Err(invalid("Anvil TileTicks entry must be a compound"));
+    };
+    let int = |name: &str| match fields.get(name) {
+        Some(fastnbt::Value::Int(value)) => Some(*value),
+        _ => None,
+    };
+    let (Some(id), Some(lx), Some(y), Some(lz), Some(param), Some(priority), Some(remaining)) = (
+        int("i"),
+        int("x"),
+        int("y"),
+        int("z"),
+        int("p"),
+        int("pt"),
+        int("t"),
+    ) else {
+        return Err(invalid("Anvil TileTicks entry is missing keys"));
+    };
+    if !(0..16).contains(&lx) || !(0..16).contains(&lz) || !(0..256).contains(&y) {
+        return Err(invalid("Anvil TileTicks position outside the chunk column"));
+    }
+    if !(0..=15).contains(&priority) {
+        return Err(invalid(
+            "Anvil TileTicks priority outside the vanilla range",
+        ));
+    }
+    let remaining = u64::try_from(remaining)
+        .ok()
+        .filter(|value| (1..=160).contains(value))
+        .ok_or_else(|| invalid("Anvil TileTicks countdown outside the 1..=160 ledger bound"))?;
+    let id = u16::try_from(id).map_err(|_| invalid("Anvil TileTicks block id out of range"))?;
+    let class = world::TimerClass::from_snapshot_param(param)
+        .ok_or_else(|| invalid("unknown snapshot TileTicks class parameter"))?;
+    if !class.block_family_ok(id) {
+        return Err(invalid("Anvil TileTicks class disagrees with its block id"));
+    }
+    let position = (chunk.0 * 16 + lx, y as u8, chunk.1 * 16 + lz);
+    if world.get(position.0, i32::from(position.1), position.2) >> 4 != id {
+        return Err(invalid(
+            "Anvil TileTicks block id disagrees with the imported block",
+        ));
+    }
+    Ok(world::ScheduledTimer {
+        position,
+        class,
+        remaining: Some(remaining),
+    })
 }
 
 /// Read a region's location table and bounded zlib chunk bodies, rejecting
@@ -684,6 +764,11 @@ pub fn import(source: &Path, destination: &Path) -> io::Result<(usize, usize, us
     // interrupted run leaves them harmless until a retry rewrites the same
     // validated bytes, and only save_new() marks the import as committed.
     let sidecars = publish_containers(destination, &restored, &world)?;
+    // Track C4a (docs/61): publish the decoded ledger as the native X-3
+    // timer sidecar, so the first boot of the imported world resumes the
+    // exact countdowns instead of the loader's full-length re-arm. An idle
+    // ledger leaves no file behind, matching World::save_timers.
+    world.save_timers(&World::timers_location(destination))?;
     world.save_new(destination)?;
     Ok((chunks, edited, sidecars))
 }
@@ -1304,6 +1389,159 @@ mod tests {
         assert!(import(&snap, &target).is_err());
         assert_eq!(fs::read(&target).unwrap(), source_bytes);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Track C4a (docs/61): a snapshot exported while the X-4 timer ledger
+    /// is live must come back as the native `.timers.json` sidecar with the
+    /// exact remaining ticks, and the imported world must load that ledger.
+    #[test]
+    fn timer_ledger_roundtrips_through_snapshot_tile_ticks() {
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-ticks-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.irw");
+        let mut world = World::new();
+        for (x, y, z, b) in [
+            (1, 64, 1, (77 << 4) | 8), // pressed stone button
+            (2, 64, 1, (93 << 4) | 1), // repeater
+            (3, 64, 1, 149 << 4),      // comparator
+            (4, 64, 1, 76 << 4),       // lit redstone torch
+            (5, 64, 1, 75 << 4),       // burned-out redstone torch
+        ] {
+            world.update_and_save(&src, x, y, z, b).unwrap();
+        }
+        world.stage_scheduled_timer(world::ScheduledTimer {
+            position: (1, 64, 1),
+            class: world::TimerClass::ButtonRelease,
+            remaining: Some(12),
+        });
+        world.stage_scheduled_timer(world::ScheduledTimer {
+            position: (2, 64, 1),
+            class: world::TimerClass::Repeater { pending: true },
+            remaining: Some(3),
+        });
+        world.stage_scheduled_timer(world::ScheduledTimer {
+            position: (3, 64, 1),
+            class: world::TimerClass::Comparator { strength: 7 },
+            remaining: Some(2),
+        });
+        world.stage_scheduled_timer(world::ScheduledTimer {
+            position: (4, 64, 1),
+            class: world::TimerClass::TorchFlip { light: false },
+            remaining: Some(1),
+        });
+        world.stage_scheduled_timer(world::ScheduledTimer {
+            position: (4, 64, 1),
+            class: world::TimerClass::TorchExtinguish,
+            remaining: None,
+        });
+        world.stage_scheduled_timer(world::ScheduledTimer {
+            position: (5, 64, 1),
+            class: world::TimerClass::TorchBurnout,
+            remaining: Some(150),
+        });
+
+        let snap = root.join("snapshot");
+        assert!(export(&world, &snap).is_ok());
+        let target = root.join("recovered.irw");
+        let imported = import(&snap, &target);
+        assert!(imported.is_ok(), "import failed: {:?}", imported.err());
+
+        // The ledger is published as the native X-3 sidecar with the exact
+        // remaining ticks, so the imported world resumes countdowns.
+        let sidecar: serde_json::Value =
+            serde_json::from_slice(&fs::read(World::timers_location(&target)).unwrap()).unwrap();
+        assert_eq!(sidecar["buttons"], serde_json::json!([[1, 64, 1, 12]]));
+        assert_eq!(
+            sidecar["repeaters"],
+            serde_json::json!([[2, 64, 1, 3, true]])
+        );
+        assert_eq!(
+            sidecar["comparators"],
+            serde_json::json!([[3, 64, 1, 2, 7]])
+        );
+        assert_eq!(
+            sidecar["torches"],
+            serde_json::json!([[4, 64, 1, 1, false]])
+        );
+        assert_eq!(sidecar["extinguishes"], serde_json::json!([[4, 64, 1]]));
+        assert_eq!(sidecar["burnout"], serde_json::json!([[5, 64, 1, 150]]));
+
+        // And a fresh load of the recovered world reads the same ledger.
+        let mut recovered = World::load(&target).unwrap();
+        assert!(recovered
+            .load_timers(&World::timers_location(&target))
+            .unwrap());
+        let ledger = recovered.scheduled_timers();
+        for class in [
+            world::TimerClass::ButtonRelease,
+            world::TimerClass::Repeater { pending: true },
+            world::TimerClass::Comparator { strength: 7 },
+            world::TimerClass::TorchFlip { light: false },
+            world::TimerClass::TorchExtinguish,
+            world::TimerClass::TorchBurnout,
+        ] {
+            assert!(
+                ledger.iter().any(|entry| entry.class == class),
+                "ledger lost {class:?} across the snapshot roundtrip"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn forged_snapshot_tile_ticks_fail_closed_in_decode() {
+        let world = World::new();
+        let tick = |fields: [(&str, fastnbt::Value); 7]| -> fastnbt::Value {
+            fastnbt::Value::Compound(
+                fields
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+            )
+        };
+        let ints = |i: i32, x: i32, y: i32, z: i32, p: i32, pt: i32, t: i32| {
+            tick([
+                ("i", fastnbt::Value::Int(i)),
+                ("x", fastnbt::Value::Int(x)),
+                ("y", fastnbt::Value::Int(y)),
+                ("z", fastnbt::Value::Int(z)),
+                ("p", fastnbt::Value::Int(p)),
+                ("pt", fastnbt::Value::Int(pt)),
+                ("t", fastnbt::Value::Int(t)),
+            ])
+        };
+        // Unknown class parameters never decode.
+        assert!(decode_scheduled_tick((0, 0), &ints(77, 1, 64, 1, 1, 4, 12), &world).is_err());
+        // A class whose block family disagrees with the stored id is refused.
+        assert!(
+            decode_scheduled_tick((0, 0), &ints(5, 1, 64, 1, 0, 4, 12), &world).is_err(),
+            "button class on an id-5 block must not decode"
+        );
+        // Deadlines outside the 1..=160 ledger bound are refused.
+        assert!(decode_scheduled_tick((0, 0), &ints(77, 1, 64, 1, 0, 4, 0), &world).is_err());
+        assert!(decode_scheduled_tick((0, 0), &ints(77, 1, 64, 1, 0, 4, 161), &world).is_err());
+        // Local coordinates must stay inside the chunk column.
+        assert!(decode_scheduled_tick((0, 0), &ints(77, 16, 64, 1, 0, 4, 12), &world).is_err());
+        assert!(decode_scheduled_tick((0, 0), &ints(77, 1, 256, 1, 0, 4, 12), &world).is_err());
+        // A missing vanilla key is refused rather than half-applied.
+        let partial = tick([
+            ("i", fastnbt::Value::Int(77)),
+            ("x", fastnbt::Value::Int(1)),
+            ("y", fastnbt::Value::Int(64)),
+            ("z", fastnbt::Value::Int(1)),
+            ("p", fastnbt::Value::Int(0)),
+            ("pt", fastnbt::Value::Int(4)),
+            ("t", fastnbt::Value::String("12".into())),
+        ]);
+        assert!(decode_scheduled_tick((0, 0), &partial, &world).is_err());
+        // The stored block id must match what actually imported at that spot:
+        // the world above is empty, so even a well-formed entry is refused.
+        assert!(decode_scheduled_tick((0, 0), &ints(77, 1, 64, 1, 0, 4, 12), &world).is_err());
     }
 
     /// NEXT-166 / #1149: distinct, parseable region filenames can refer

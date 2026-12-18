@@ -6,13 +6,17 @@ use fastanvil::Region;
 use fastnbt::{ByteArray, IntArray};
 use flate2::{write::GzEncoder, Compression};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Seek, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_EXPORT_CHUNKS: usize = 256;
+/// Vanilla's redstone-ish scheduling priority (`pt`) for the snapshot
+/// `TileTicks` the timer ledger is written with (docs/61). Foreign readers
+/// order these updates like any other redstone tick.
+const SNAPSHOT_TICK_PRIORITY: i32 = 4;
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -51,6 +55,8 @@ struct AnvilLevel {
     sections: Vec<AnvilSection>,
     #[serde(rename = "Entities")]
     entities: Vec<fastnbt::Value>,
+    #[serde(rename = "TileTicks")]
+    tile_ticks: Vec<fastnbt::Value>,
     #[serde(rename = "TileEntities")]
     tile_entities: Vec<fastnbt::Value>,
 }
@@ -171,6 +177,68 @@ fn spawner_override_positions(tiles: &[fastnbt::Value]) -> BTreeSet<(i32, i32, i
         .collect()
 }
 
+/// The X-4 timer ledger (docs/59) written as vanilla `TileTicks` for this
+/// server's own snapshot round trip (docs/61). `x`/`z` are chunk-local and
+/// `y` absolute like vanilla; `t` carries the *remaining* ticks because the
+/// exported level.dat fixes `Time` at 0, and `p` encodes the ledger class
+/// through `TimerClass::snapshot_param`. Vanilla 1.7.10 `updateTick` for
+/// every covered block family ignores `p` and re-reads metadata, so foreign
+/// readers degrade these entries to harmless block re-checks while this
+/// server's importer decodes them exactly. Entries whose block was removed
+/// or replaced are skipped: the ledger must describe the written chunk.
+fn snapshot_tile_ticks(world: &World, cx: i32, cz: i32) -> Vec<fastnbt::Value> {
+    let base_x = cx * 16;
+    let base_z = cz * 16;
+    world
+        .scheduled_timers()
+        .into_iter()
+        .filter(|entry| {
+            entry.position.0 >= base_x
+                && entry.position.0 < base_x + 16
+                && entry.position.2 >= base_z
+                && entry.position.2 < base_z + 16
+        })
+        .filter_map(|entry| {
+            let id = world.get(
+                entry.position.0,
+                i32::from(entry.position.1),
+                entry.position.2,
+            ) >> 4;
+            if id == 0 || !entry.class.block_family_ok(id) {
+                return None;
+            }
+            let fields = HashMap::from([
+                ("i".to_string(), fastnbt::Value::Int(i32::from(id))),
+                (
+                    "x".to_string(),
+                    fastnbt::Value::Int(entry.position.0 - base_x),
+                ),
+                (
+                    "y".to_string(),
+                    fastnbt::Value::Int(i32::from(entry.position.1)),
+                ),
+                (
+                    "z".to_string(),
+                    fastnbt::Value::Int(entry.position.2 - base_z),
+                ),
+                (
+                    "p".to_string(),
+                    fastnbt::Value::Int(entry.class.snapshot_param()),
+                ),
+                (
+                    "pt".to_string(),
+                    fastnbt::Value::Int(SNAPSHOT_TICK_PRIORITY),
+                ),
+                (
+                    "t".to_string(),
+                    fastnbt::Value::Int(i32::try_from(entry.remaining.unwrap_or(1)).unwrap_or(160)),
+                ),
+            ]);
+            Some(fastnbt::Value::Compound(fields))
+        })
+        .collect()
+}
+
 pub(crate) fn nbt_for_chunk(
     world: &World,
     cx: i32,
@@ -227,6 +295,7 @@ pub(crate) fn nbt_for_chunk(
             height_map: IntArray::new(heights),
             sections,
             entities: Vec::new(),
+            tile_ticks: snapshot_tile_ticks(world, cx, cz),
             tile_entities: {
                 let mut collected = tiles.to_vec();
                 let overridden = spawner_override_positions(&collected);
@@ -586,6 +655,79 @@ mod tests {
         assert_eq!(tiles[&2].extra["BurnTime"], fastnbt::Value::Short(50));
         assert_eq!(tiles[&2].extra["CookTime"], fastnbt::Value::Short(10));
         assert_eq!(tiles[&4].extra["BrewTime"], fastnbt::Value::Short(5));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Track C4a (docs/61): the exporter writes the live timer ledger as
+    /// vanilla-shaped `TileTicks` entries - chunk-local x/z, absolute y,
+    /// the remaining countdown in `t`, the class parameter in `p` and the
+    /// redstone priority in `pt` - so the legacy reader sees a real
+    /// scheduled-tick list.
+    #[test]
+    fn timer_ledger_is_written_as_chunk_tile_ticks() {
+        let base = std::env::temp_dir().join(format!(
+            "ir1710-export-ticks-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = base.join("world.irw");
+        let mut world = World::new();
+        world
+            .update_and_save(&source, 1, 64, 1, (77 << 4) | 8)
+            .unwrap();
+        world
+            .update_and_save(&source, 2, 64, 1, (93 << 4) | 1)
+            .unwrap();
+        world.stage_scheduled_timer(crate::world::ScheduledTimer {
+            position: (1, 64, 1),
+            class: crate::world::TimerClass::ButtonRelease,
+            remaining: Some(12),
+        });
+        world.stage_scheduled_timer(crate::world::ScheduledTimer {
+            position: (2, 64, 1),
+            class: crate::world::TimerClass::Repeater { pending: false },
+            remaining: Some(3),
+        });
+        // A ledger entry whose block is gone must not be written.
+        world.stage_scheduled_timer(crate::world::ScheduledTimer {
+            position: (3, 64, 1),
+            class: crate::world::TimerClass::ButtonRelease,
+            remaining: Some(5),
+        });
+        let dest = base.join("snap");
+        assert!(export(&world, &dest).is_ok());
+        let mut region =
+            Region::from_stream(File::open(dest.join("region/r.0.0.mca")).unwrap()).unwrap();
+        let raw = region.read_chunk(0, 0).unwrap().unwrap();
+        let parsed = crate::legacy_nbt::parse_chunk(&raw, 0, 0).unwrap();
+        assert_eq!(
+            parsed.level.tile_ticks.len(),
+            2,
+            "stale entry must be dropped"
+        );
+        let int = |entry: &fastnbt::Value, name: &str| match entry {
+            fastnbt::Value::Compound(fields) => match fields.get(name) {
+                Some(fastnbt::Value::Int(value)) => *value,
+                other => panic!("missing Int {name}: {other:?}"),
+            },
+            other => panic!("not a compound: {other:?}"),
+        };
+        for (i, x, p, t) in [(77, 1, 0, 12), (93, 2, 32, 3)] {
+            let found = parsed
+                .level
+                .tile_ticks
+                .iter()
+                .find(|e| int(e, "i") == i)
+                .unwrap_or_else(|| panic!("missing TileTicks entry for block {i}"));
+            assert_eq!(int(found, "x"), x);
+            assert_eq!(int(found, "y"), 64);
+            assert_eq!(int(found, "z"), 1);
+            assert_eq!(int(found, "p"), p);
+            assert_eq!(int(found, "pt"), 4);
+            assert_eq!(int(found, "t"), t);
+        }
         fs::remove_dir_all(base).unwrap();
     }
 

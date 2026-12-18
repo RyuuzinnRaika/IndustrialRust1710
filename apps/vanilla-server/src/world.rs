@@ -42,6 +42,87 @@ enum Generation {
     Expanded(u64, crate::dimensions::Dimension),
 }
 type Position = (i32, u8, i32);
+
+/// One class of the engine's remaining-time ledger (X-3). The X-4 decision
+/// (docs/59) rejected a generic vanilla tick list; these classes are the
+/// entire countdown state, and each one corresponds to a block update that
+/// vanilla 1.7.10 schedules through its own tick list. The Track C snapshot
+/// round trip encodes them through Anvil `TileTicks` entries (docs/61).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimerClass {
+    /// Pending release of a button, pressure plate or tripwire reset.
+    ButtonRelease,
+    /// A redstone torch inversion one tick later, carrying the lit state.
+    TorchFlip { light: bool },
+    /// A recorded extinguish counting toward a torch burn-out.
+    TorchExtinguish,
+    /// Remaining ticks of a torch's 160-tick burn-out cool-down.
+    TorchBurnout,
+    /// A repeater output transition.
+    Repeater { pending: bool },
+    /// A delayed comparator analog output.
+    Comparator { strength: u8 },
+}
+
+impl TimerClass {
+    /// Block ids this class may schedule; the snapshot importer refuses an
+    /// entry whose stored block id disagrees with the class.
+    pub(crate) fn block_family_ok(self, id: u16) -> bool {
+        match self {
+            TimerClass::ButtonRelease => matches!(id, 70 | 72 | 77 | 131 | 132 | 143 | 147 | 148),
+            TimerClass::TorchFlip { .. }
+            | TimerClass::TorchExtinguish
+            | TimerClass::TorchBurnout => matches!(id, 75 | 76),
+            TimerClass::Repeater { .. } => matches!(id, 93 | 94),
+            TimerClass::Comparator { .. } => matches!(id, 149 | 150),
+        }
+    }
+
+    /// The `p` parameter this server writes into its own snapshot
+    /// `TileTicks` entries (docs/61). Vanilla 1.7.10 `updateTick` for every
+    /// family above re-reads block metadata and ignores the parameter, so
+    /// foreign readers are unaffected; the ranges stay disjoint so both
+    /// directions of the snapshot round trip decode the class exactly.
+    pub(crate) fn snapshot_param(self) -> i32 {
+        match self {
+            TimerClass::ButtonRelease => 0,
+            TimerClass::TorchFlip { light } => 8 + i32::from(light),
+            TimerClass::TorchExtinguish => 16,
+            TimerClass::TorchBurnout => 24,
+            TimerClass::Repeater { pending } => 32 + i32::from(pending),
+            TimerClass::Comparator { strength } => 48 + i32::from(strength),
+        }
+    }
+
+    /// Inverse of [`TimerClass::snapshot_param`]; unknown parameters fail
+    /// closed so a forged or foreign-format entry is never half-applied.
+    pub(crate) fn from_snapshot_param(param: i32) -> Option<TimerClass> {
+        match param {
+            0 => Some(TimerClass::ButtonRelease),
+            8 => Some(TimerClass::TorchFlip { light: false }),
+            9 => Some(TimerClass::TorchFlip { light: true }),
+            16 => Some(TimerClass::TorchExtinguish),
+            24 => Some(TimerClass::TorchBurnout),
+            32 => Some(TimerClass::Repeater { pending: false }),
+            33 => Some(TimerClass::Repeater { pending: true }),
+            48..=63 => Some(TimerClass::Comparator {
+                strength: (param - 48) as u8,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// One live ledger entry with its remaining game ticks. `None` occurs only
+/// for [`TimerClass::TorchExtinguish`], a ledger set member rather than a
+/// countdown; the snapshot writer emits the minimum tick for it and the
+/// importer never consumes that value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScheduledTimer {
+    pub(crate) position: Position,
+    pub(crate) class: TimerClass,
+    pub(crate) remaining: Option<u64>,
+}
 // Reuse a compact name for the block tick's changed positions and committed drops.
 pub type BlockTickResult = (Vec<(i32, i32, i32)>, Vec<crate::ground_items::GroundItem>);
 // Changed cells and the rolled harvest items a single creeper blast yields.
@@ -301,12 +382,15 @@ pub fn in_bounds(x: i32, y: i32, z: i32) -> bool {
 }
 /// Blocks that a snapshot produced by this server's own Anvil exporter may
 /// contain: every placeable block plus state the server itself creates
-/// without a placement event — IRW4 dungeon spawner blocks (52, written by
+/// without a placement event  EIRW4 dungeon spawner blocks (52, written by
 /// world generation) and furnace blocks (61/62, whose burn/cook progress the
 /// native sidecar persists). Live block placement keeps using `is_placeable`,
 /// so widening the import whitelist never grants new in-game placements.
 pub fn is_importable(block_id: u16) -> bool {
-    matches!(block_id, 52 | 61 | 62) || is_placeable(block_id)
+    // 75 is the redstone torch in its inverted or burn-out state: the
+    // server creates it without a placement event (X-3 timers), so a
+    // snapshot carrying one must re-import (docs/60).
+    matches!(block_id, 52 | 61 | 62 | 75) || is_placeable(block_id)
 }
 pub fn is_placeable(block_id: u16) -> bool {
     // Ordinary renderable 1.7.10 blocks only; limited sand/gravel gravity.
@@ -3238,7 +3322,112 @@ impl World {
         Ok(world)
     }
 
-    /// X-3 parity: `<world>.timers.json` — the mobs.json-style optional
+    /// X-4 ledger accessor (docs/59): the whole remaining-time state in one
+    /// list, as remaining ticks relative to the live clock. An entry whose
+    /// deadline falls on this very tick is still reported with a minimum of
+    /// one remaining tick, so a crash in the save-then-fire window can never
+    /// silently drop a pending release. This is the single source of truth
+    /// for both the `.timers.json` sidecar and the Track C Anvil `TileTicks`
+    /// snapshot (docs/61).
+    pub(crate) fn scheduled_timers(&self) -> Vec<ScheduledTimer> {
+        let now = self.fluid_phase;
+        let live = |expiry: u64| expiry.saturating_sub(now).max(1);
+        let mut entries = Vec::new();
+        entries.extend(
+            self.pending_buttons
+                .iter()
+                .filter_map(|(position, &expiry)| {
+                    (expiry >= now).then_some(ScheduledTimer {
+                        position: *position,
+                        class: TimerClass::ButtonRelease,
+                        remaining: Some(live(expiry)),
+                    })
+                }),
+        );
+        entries.extend(
+            self.pending_torches
+                .iter()
+                .filter_map(|(position, &(expiry, light))| {
+                    (expiry >= now).then_some(ScheduledTimer {
+                        position: *position,
+                        class: TimerClass::TorchFlip { light },
+                        remaining: Some(live(expiry)),
+                    })
+                }),
+        );
+        entries.extend(
+            self.pending_torch_extinguishes
+                .iter()
+                .map(|&position| ScheduledTimer {
+                    position,
+                    class: TimerClass::TorchExtinguish,
+                    remaining: None,
+                }),
+        );
+        entries.extend(
+            self.torch_burnout_until
+                .iter()
+                .filter_map(|(position, &expiry)| {
+                    (expiry >= now).then_some(ScheduledTimer {
+                        position: *position,
+                        class: TimerClass::TorchBurnout,
+                        remaining: Some(live(expiry)),
+                    })
+                }),
+        );
+        entries.extend(self.pending_repeaters.iter().filter_map(
+            |(position, &(expiry, pending))| {
+                (expiry >= now).then_some(ScheduledTimer {
+                    position: *position,
+                    class: TimerClass::Repeater { pending },
+                    remaining: Some(live(expiry)),
+                })
+            },
+        ));
+        entries.extend(self.pending_comparators.iter().filter_map(
+            |(position, &(expiry, strength))| {
+                (expiry >= now).then_some(ScheduledTimer {
+                    position: *position,
+                    class: TimerClass::Comparator { strength },
+                    remaining: Some(live(expiry)),
+                })
+            },
+        ));
+        entries
+    }
+
+    /// Stage one validated ledger entry from the Track C snapshot importer
+    /// (docs/61). Deadlines are relative to the live clock exactly like
+    /// [`World::load_timers`]; the importer stages onto a freshly built
+    /// world and publishes the timer sidecar before the IRW is committed.
+    pub(crate) fn stage_scheduled_timer(&mut self, timer: ScheduledTimer) {
+        let deadline = self.fluid_phase + timer.remaining.unwrap_or(1);
+        match timer.class {
+            TimerClass::ButtonRelease => {
+                self.pending_buttons.insert(timer.position, deadline);
+            }
+            TimerClass::TorchFlip { light } => {
+                self.pending_torches
+                    .insert(timer.position, (deadline, light));
+            }
+            TimerClass::TorchExtinguish => {
+                self.pending_torch_extinguishes.insert(timer.position);
+            }
+            TimerClass::TorchBurnout => {
+                self.torch_burnout_until.insert(timer.position, deadline);
+            }
+            TimerClass::Repeater { pending } => {
+                self.pending_repeaters
+                    .insert(timer.position, (deadline, pending));
+            }
+            TimerClass::Comparator { strength } => {
+                self.pending_comparators
+                    .insert(timer.position, (deadline, strength));
+            }
+        }
+    }
+
+    /// X-3 parity: `<world>.timers.json`  Ethe mobs.json-style optional
     /// cache for redstone timers that IRW1 deliberately does not contain.
     /// Pending button/plate releases, torch inversions, repeater and
     /// comparator delays and burn-out windows are stored as *remaining*
@@ -3272,8 +3461,6 @@ impl World {
                 Err(error) => Err(error),
             };
         }
-        let now = self.fluid_phase;
-        let remaining = |expiry: u64| expiry.saturating_sub(now);
         let position = |&(x, y, z): &Position| {
             vec![
                 serde_json::json!(x),
@@ -3281,63 +3468,53 @@ impl World {
                 serde_json::json!(z),
             ]
         };
+        // Single source of truth (scheduled_timers): the ledger grouping
+        // below is exactly the countdown set the tick loop would persist.
+        let mut buttons = Vec::new();
+        let mut torches = Vec::new();
+        let mut repeaters = Vec::new();
+        let mut comparators = Vec::new();
+        let mut extinguishes = Vec::new();
+        let mut burnout = Vec::new();
+        for entry in self.scheduled_timers() {
+            let mut row = position(&entry.position);
+            match entry.class {
+                TimerClass::ButtonRelease => {
+                    row.push(serde_json::json!(entry.remaining.unwrap_or(0)));
+                    buttons.push(row);
+                }
+                TimerClass::TorchFlip { light } => {
+                    row.push(serde_json::json!(entry.remaining.unwrap_or(0)));
+                    row.push(serde_json::json!(light));
+                    torches.push(row);
+                }
+                TimerClass::TorchExtinguish => extinguishes.push(row),
+                TimerClass::TorchBurnout => {
+                    row.push(serde_json::json!(entry.remaining.unwrap_or(0)));
+                    burnout.push(row);
+                }
+                TimerClass::Repeater { pending } => {
+                    row.push(serde_json::json!(entry.remaining.unwrap_or(0)));
+                    row.push(serde_json::json!(pending));
+                    repeaters.push(row);
+                }
+                TimerClass::Comparator { strength } => {
+                    row.push(serde_json::json!(entry.remaining.unwrap_or(0)));
+                    row.push(serde_json::json!(strength));
+                    comparators.push(row);
+                }
+            }
+        }
         let snapshot = serde_json::json!({
             "format": 1,
             "seed": self.natural_seed(),
             "dimension": self.dimension(),
-            "buttons": self
-                .pending_buttons
-                .iter()
-                .map(|(pos, &expiry)| {
-                    let mut entry = position(pos);
-                    entry.push(serde_json::json!(remaining(expiry)));
-                    entry
-                })
-                .collect::<Vec<_>>(),
-            "torches": self
-                .pending_torches
-                .iter()
-                .map(|(pos, &(expiry, light))| {
-                    let mut entry = position(pos);
-                    entry.push(serde_json::json!(remaining(expiry)));
-                    entry.push(serde_json::json!(light));
-                    entry
-                })
-                .collect::<Vec<_>>(),
-            "repeaters": self
-                .pending_repeaters
-                .iter()
-                .map(|(pos, &(expiry, pending))| {
-                    let mut entry = position(pos);
-                    entry.push(serde_json::json!(remaining(expiry)));
-                    entry.push(serde_json::json!(pending));
-                    entry
-                })
-                .collect::<Vec<_>>(),
-            "comparators": self
-                .pending_comparators
-                .iter()
-                .map(|(pos, &(expiry, strength))| {
-                    let mut entry = position(pos);
-                    entry.push(serde_json::json!(remaining(expiry)));
-                    entry.push(serde_json::json!(strength));
-                    entry
-                })
-                .collect::<Vec<_>>(),
-            "extinguishes": self
-                .pending_torch_extinguishes
-                .iter()
-                .map(position)
-                .collect::<Vec<_>>(),
-            "burnout": self
-                .torch_burnout_until
-                .iter()
-                .map(|(pos, &expiry)| {
-                    let mut entry = position(pos);
-                    entry.push(serde_json::json!(remaining(expiry)));
-                    entry
-                })
-                .collect::<Vec<_>>(),
+            "buttons": buttons,
+            "torches": torches,
+            "repeaters": repeaters,
+            "comparators": comparators,
+            "extinguishes": extinguishes,
+            "burnout": burnout,
         });
         let data = serde_json::to_vec(&snapshot)
             .map_err(|_| invalid("timer sidecar serialization failed"))?;
@@ -7361,7 +7538,7 @@ mod tests {
     /// back: a corrupted magic, a file truncated in the middle of the record
     /// region, and an unknown magic. Every rejected fixture must (a) fail
     /// closed with a deterministic verdict identical on a second load, and
-    /// (b) leave its bytes byte-for-byte untouched — a failed load may never
+    /// (b) leave its bytes byte-for-byte untouched  Ea failed load may never
     /// rewrite or truncate the save it just refused.
     #[test]
     fn corrupt_fixture_matrix_fails_closed_deterministically_without_writes() {
