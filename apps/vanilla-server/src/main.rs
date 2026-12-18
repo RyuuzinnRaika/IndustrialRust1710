@@ -2650,8 +2650,13 @@ fn play(
             }
         }
         if let Some(pos) = active_beacon {
-            // Compute the pyramid level from a value snapshot; the world lock
-            // is released before the beacon store lock (world -> storage).
+            // A second session editing the same beacon must never let this
+            // viewer keep a stale GUI: the vanilla 0x35 action-3 tile update
+            // carries the stored selection and the pyramid level (GuiBeacon
+            // enables effect buttons from Levels), and the payment slot
+            // rides the normal window items. The level is recomputed from
+            // a value snapshot; the world lock is released before the
+            // beacon store lock (world -> storage).
             let level = {
                 let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
                 terrain.beacon_level(pos.0, pos.1, pos.2)
@@ -2662,6 +2667,9 @@ fn play(
                 .get(pos);
             if current != last_beacon_view || level != last_beacon_level {
                 let payment_changed = current.payment != last_beacon_view.payment;
+                let view_changed = (current.primary, current.secondary)
+                    != (last_beacon_view.primary, last_beacon_view.secondary)
+                    || level != last_beacon_level;
                 last_beacon_view = current;
                 last_beacon_level = level;
                 if payment_changed {
@@ -2671,11 +2679,13 @@ fn play(
                         &inventory.chest_window_items(active_window, &[current.payment]),
                     )?;
                 }
-                send(
-                    s,
-                    0x84,
-                    &beacon::selection_packet(current.primary, current.secondary, level),
-                )?;
+                if view_changed {
+                    send(
+                        s,
+                        0x35,
+                        &beacon::tile_update(pos, current.primary, current.secondary, level)?,
+                    )?;
+                }
             }
         }
         if let Some(vehicle) = active_horse {
@@ -6993,8 +7003,9 @@ fn play(
                         == 138
                 {
                     // Server-owned Beacon GUI: one payment slot. The stored
-                    // selection and current pyramid level are announced with
-                    // the legacy S2C 0x84 triple right after the window items.
+                    // selection and pyramid level are announced with the
+                    // vanilla 0x35 action-3 tile update right after the
+                    // window items; GuiBeacon gates its buttons on Levels.
                     let pos = (x, y, z);
                     active_window = next_window;
                     next_window = if next_window >= 100 {
@@ -7014,15 +7025,14 @@ fn play(
                     active_anvil = None;
                     active_enchant = None;
                     active_horse = None;
-                    let level = {
-                        let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
-                        terrain.beacon_level(x, y, z)
-                    };
-                    last_beacon_level = level;
                     last_beacon_view = beacons
                         .lock()
                         .map_err(|_| bad("beacon lock poisoned"))?
                         .get(pos);
+                    last_beacon_level = {
+                        let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
+                        terrain.beacon_level(x, y, z)
+                    };
                     let opened =
                         window_open::encode(active_window, WindowKind::Beacon, "Beacon", 1)?;
                     send(s, 0x2d, &opened)?;
@@ -7033,12 +7043,13 @@ fn play(
                     )?;
                     send(
                         s,
-                        0x84,
-                        &beacon::selection_packet(
+                        0x35,
+                        &beacon::tile_update(
+                            pos,
                             last_beacon_view.primary,
                             last_beacon_view.secondary,
-                            level,
-                        ),
+                            last_beacon_level,
+                        )?,
                     )?;
                     send(s, 0x2f, &inventory.cursor_packet())?;
                     continue;
@@ -8614,60 +8625,6 @@ fn play(
                 input.u8()?; // accepted
                 input.finish()?;
             }
-            133 => {
-                // Protocol 5 legacy beacon selection: window u8, primary i32,
-                // secondary i32. Only this session's own open Beacon window
-                // may store. The family is speed/haste/regen/strength; the
-                // resistance alternative (9) requires a complete level-4
-                // pyramid (see beacon::selection_allowed). Every answer is
-                // the authoritative S2C 0x84 triple, so a rejected selection
-                // resynchronizes the client instead of desyncing it.
-                let window = input.u8()?;
-                let primary = input.i32()?;
-                let secondary = input.i32()?;
-                input.finish()?;
-                let Some(pos) = active_beacon.filter(|_| window == active_window) else {
-                    continue;
-                };
-                let level = {
-                    let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
-                    if terrain.get(pos.0, pos.1, pos.2) >> 4 != 138
-                        || !near(location, pos.0, pos.1, pos.2)
-                    {
-                        continue;
-                    }
-                    terrain.beacon_level(pos.0, pos.1, pos.2)
-                };
-                if !beacon::selection_allowed(primary, secondary, level) {
-                    let stored = beacons
-                        .lock()
-                        .map_err(|_| bad("beacon lock poisoned"))?
-                        .get(pos);
-                    send(
-                        s,
-                        0x84,
-                        &beacon::selection_packet(stored.primary, stored.secondary, level),
-                    )?;
-                    continue;
-                }
-                let mut storage = beacons.lock().map_err(|_| bad("beacon lock poisoned"))?;
-                let mut next = storage.get(pos);
-                next.primary = primary;
-                next.secondary = secondary;
-                let staged = storage.staged_update(pos, next)?;
-                journal::commit(
-                    &world_path.with_extension("pending-txn.json"),
-                    &[(beacon_path, staged.encoded()?)],
-                )?;
-                *storage = staged;
-                drop(storage);
-                last_beacon_view = next;
-                send(
-                    s,
-                    0x84,
-                    &beacon::selection_packet(primary, secondary, level),
-                )?;
-            }
             13 => {
                 let closed = input.u8()?;
                 input.finish()?;
@@ -9016,6 +8973,64 @@ fn play(
                         s,
                         0x30,
                         &inventory.chest_window_items(active_window, &display),
+                    )?;
+                } else if channel == beacon::SELECTION_CHANNEL {
+                    // Vanilla GuiBeacon sends exactly Int primary and Int
+                    // secondary; the window is implicit, like vanilla. Only
+                    // this session's own open Beacon window may store. The
+                    // family is speed/haste/regen/strength; the resistance
+                    // alternative (9) requires a complete level-4 pyramid
+                    // (see beacon::selection_allowed). Every answer is the
+                    // authoritative 0x35 action-3 tile update of the stored
+                    // pair, so a rejected selection resynchronizes the
+                    // client instead of desyncing it.
+                    let pair = if payload.len() == 8 {
+                        Some((
+                            i32::from_be_bytes(payload[0..4].try_into().unwrap()),
+                            i32::from_be_bytes(payload[4..8].try_into().unwrap()),
+                        ))
+                    } else {
+                        None
+                    };
+                    let Some((primary, secondary)) = pair else {
+                        continue;
+                    };
+                    let Some(pos) = active_beacon else {
+                        continue;
+                    };
+                    let level = {
+                        let terrain = world.lock().map_err(|_| bad("world mutex poisoned"))?;
+                        if terrain.get(pos.0, pos.1, pos.2) >> 4 != 138
+                            || !near(location, pos.0, pos.1, pos.2)
+                        {
+                            continue;
+                        }
+                        terrain.beacon_level(pos.0, pos.1, pos.2)
+                    };
+                    if beacon::selection_allowed(primary, secondary, level) {
+                        let mut storage =
+                            beacons.lock().map_err(|_| bad("beacon lock poisoned"))?;
+                        let mut next = storage.get(pos);
+                        next.primary = primary;
+                        next.secondary = secondary;
+                        let staged = storage.staged_update(pos, next)?;
+                        journal::commit(
+                            &world_path.with_extension("pending-txn.json"),
+                            &[(beacon_path, staged.encoded()?)],
+                        )?;
+                        *storage = staged;
+                        drop(storage);
+                        last_beacon_view = next;
+                        last_beacon_level = level;
+                    }
+                    let stored = beacons
+                        .lock()
+                        .map_err(|_| bad("beacon lock poisoned"))?
+                        .get(pos);
+                    send(
+                        s,
+                        0x35,
+                        &beacon::tile_update(pos, stored.primary, stored.secondary, level)?,
                     )?;
                 } else if matches!(channel.as_str(), "MC|BEdit" | "MC|BSign")
                     && books::process(

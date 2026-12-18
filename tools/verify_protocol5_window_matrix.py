@@ -22,7 +22,8 @@ through the surfaces #573 tracks:
     anvil result with empty inputs, reagent into a brewing potion slot,
     command block placement for a non-operator;
   * a Beacon (type 7) opened from a built 3x3 pyramid with a payment
-    deposit that survives restart;
+    deposit that survives restart, its selection sent over C->S 0x17
+    "MC|Beacon" and answered by the 0x35 action-3 tile update;
   * a villager trade (type 6): summon, use-entity, 0x3F MC|TrList trade
     list, C17 MC|TrSel row selection and result-slot execution;
   * horse family windows: a chested donkey (type 11, 17 slots) accepting a
@@ -33,8 +34,8 @@ through the surfaces #573 tracks:
   * skull type (held-item damage -> 0x35 TileEntity SkullType) re-delivered
     at rejoin;
   * every clientbound packet id must be inside the authoritative 1.7.10
-    (protocol 5) play-state table; the remaining legacy CPP beacon channel
-    is reported as an explicit spec deviation, never silently.
+     (protocol 5) play-state table; the legacy CPP/SPP channels this server
+     once used are gone, so anything outside the table is a hard FAIL.
 
 Frames are parsed from a growing buffer (never one blocking read per frame)
 so a poll timeout can never lose a partially received packet. Wire formats
@@ -86,11 +87,11 @@ PROTOCOL5_MIN = 0x00
 PROTOCOL5_MAX = 0x40
 # Documented, intentional deviations from the vanilla channel choice. They
 # are reported as `spec-deviation` steps, never as silent passes, and they
-# are excluded from the range gate only through this explicit list:
-#   0x84  beacon selection announce         (vanilla: 0x31 window props)
-# The merchant list migrated to the vanilla 0x3F "MC|TrList" payload, so
-# only the beacon channel remains on this list.
-KNOWN_LEGACY_CHANNELS = {0x84}
+# are excluded from the range gate only through this explicit list. The
+# merchant list migrated to the vanilla 0x3F "MC|TrList" payload and the
+# beacon moved to the C->S 0x17 "MC|Beacon" payload answered by the 0x35
+# action-3 tile update, so no legacy CPP/SPP channel remains.
+KNOWN_LEGACY_CHANNELS = set()
 
 # name, item id, item damage, expected Open Window type, expected slot count,
 # and an optional (item id, item damage, target slot) that the window must
@@ -925,7 +926,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             step("inventory.window0", False, str(exc))
 
-        # ---- beacon: 3x3 obsidian + payment -------------------------------
+        # ---- beacon: 3x3 iron pyramid, payment, MC|Beacon selection ------
         beacon_cell = (gx, gz + 6)
         try:
             for ox in (-1, 0, 1):
@@ -934,18 +935,65 @@ def main(argv: list[str] | None = None) -> int:
                     dist = ox * ox + (6 + oz) * (6 + oz)
                     if dist > 60:
                         continue
-                    client.place(bx, 63, bz, 49, 0)
+                    client.place(bx, 63, bz, 42, 0)  # iron block layer
             client.place(beacon_cell[0], 64, beacon_cell[1], 138, 0)
             window, kind, slots, _items = client.open_window(beacon_cell[0], 65, beacon_cell[1])
             assert kind == 7 and slots == 1, f"beacon window type {kind} slots {slots}"
+            # Vanilla 1.7.10 announces the beacon through the 0x35 action-3
+            # tile update: position, action 3, gzipped NBT with Primary,
+            # Secondary and Levels as Ints (TileEntityBeacon.readFromNBT).
+            announce = client.until(
+                lambda pid, p: pid == 0x35 and len(p) > 13 and p[10] == 3,
+                timeout=6.0,
+            )
+            assert announce is not None, "no 0x35 action-3 beacon announce on open"
+            event = parse_tile_entity(announce)
+            assert event["pos"] == (beacon_cell[0], 65, beacon_cell[1]), \
+                f"beacon announce pos {event['pos']}"
+            nbt = event["nbt"]
+            got = (nbt.get("Primary"), nbt.get("Secondary"), nbt.get("Levels"))
+            assert got == (0, 0, 1), f"beacon announce nbt {nbt}"
             client.creative_set(36, 264, 1, 0)
             client.click(window, 1 + 27, 650)  # diamond to cursor
             paid = client.click(window, 0, 651)  # payment slot
             assert paid["slots"][0].get("id") == 264, \
                 f"payment slot sync shows {paid['slots'][0]}"
+            # C17 MC|Beacon (Int primary, Int secondary, the window implicit
+            # like vanilla; channel String in the server's UTF-16BE wire
+            # convention) confirms the selection. Speed (1) is legal at level 1.
+            sel = (struct.pack(">H", 18)
+                   + "MC|Beacon".encode("utf-16-be")
+                   + struct.pack(">h", 8)
+                   + struct.pack(">i", 1) + struct.pack(">i", 0))
+            client.send(0x17, sel)
+            answer = client.until(
+                lambda pid, p: pid == 0x35 and len(p) > 13 and p[10] == 3,
+                timeout=6.0,
+            )
+            assert answer is not None, "no 0x35 answer after MC|Beacon"
+            nbt = parse_tile_entity(answer)["nbt"]
+            got = (nbt.get("Primary"), nbt.get("Secondary"), nbt.get("Levels"))
+            assert got == (1, 0, 1), f"stored beacon selection nbt {nbt}"
+            # Resistance (9) needs a complete level-4 pyramid: refused, and
+            # the authoritative echo carries the stored pair back unchanged.
+            gated = (struct.pack(">H", 18)
+                     + "MC|Beacon".encode("utf-16-be")
+                     + struct.pack(">h", 8)
+                     + struct.pack(">i", 9) + struct.pack(">i", 0))
+            client.send(0x17, gated)
+            echo = client.until(
+                lambda pid, p: pid == 0x35 and len(p) > 13 and p[10] == 3,
+                timeout=6.0,
+            )
+            assert echo is not None, "no authoritative echo for a gated beacon pick"
+            nbt = parse_tile_entity(echo)["nbt"]
+            got = (nbt.get("Primary"), nbt.get("Secondary"), nbt.get("Levels"))
+            assert got == (1, 0, 1), f"gated beacon selection must keep (1,0,1): {nbt}"
             client.send(0x0D, bytes([window]))
             grid["beacon"] = (beacon_cell[0], 65, beacon_cell[1])
-            step("window.beacon", True, "type 7 slots 1, diamond payment deposited")
+            step("window.beacon", True,
+                 "type 7 slots 1, diamond payment deposited, selection synced "
+                 "over vanilla 0x17 MC|Beacon + 0x35 action 3 (gated pick kept (1,0,1))")
         except Exception as exc:
             step("window.beacon", False, str(exc))
 
@@ -1270,14 +1318,10 @@ def main(argv: list[str] | None = None) -> int:
                     else ", all inside the authoritative 1.7.10 table")
                  + (f" (legacy CPP channels observed: {[hex(p) for p in legacy]})" if legacy else ""))
 
-        # ---- W4 evidence: remaining legacy channel deviations --------------
-        # The merchant list migrated to vanilla 0x3F MC|TrList, so only the
-        # beacon announce channel remains documented here.
-        if 0x84 in client.seen:
-            step("deviation.beacon-channel", True,
-                 "beacon selection rides legacy 0x84; vanilla 1.7.10 uses 0x31 "
-                 "window properties - documented, pending E42 operator verification",
-                 kind="spec-deviation")
+        # ---- W4 evidence: every GUI now rides the vanilla channels --------
+        # The merchant list migrated to 0x3F MC|TrList and the beacon to 0x17
+        # MC|Beacon plus the 0x35 action-3 tile update; KNOWN_LEGACY_CHANNELS
+        # is empty, so the range gate above fails on any CPP/SPP packet.
 
         client.close()
         client = None

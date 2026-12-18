@@ -84,7 +84,7 @@
 | 項目 | 現状 | vanilla 1.7.10 | 扱い |
 |---|---|---|---|
 | 取引一覧/ack チャネル | ~~legacy CPP **0x6A** (SPP_Shop)~~ **移行済み** (`p1-villager-trlist`): 0x3F `MC|TrList` + C17 `MC|TrSel` に置換し、執行は結果スロットの Click Window (ContainerMerchant 相当) へ。カスタム ID 0x88/0x6A はハンドラごと除去 | 0x3F custom payload `MC|TrList` | マトリクス `window.villager` は通常 PASS ステップ (deviation 解消)。protocol5_e2e が uses 値・順次解放・死亡/到達外拒否までワイヤ検証 |
-| ビーコン選択通知 | legacy **0x84** | 0x31 window property | 同上 |
+| ビーコン選択通知 | ~~legacy **0x84**/**0x85**~~ **移行済み** (`p1-beacon-mc-beacon`): C→S 0x17 `MC|Beacon` (Int primary・Int secondary・窓暗黙) で確定送信、S→C は 0x35 Update Tile Entity **action 3** 全文 NBT (`Primary`/`Secondary`/`Levels` Int、vanilla 1.7.10 の `handleUpdateTileEntity` は action 3 のみビーコンへ適用) で通知・権威エコー。カスタム ID 132/133 はハンドラごと除去 | 0x35 action 3 + C17 `MC|Beacon` (vanilla GuiBeacon の送信を復元ソースで確認) | マトリクス `window.beacon` は通常 PASS ステップ (deviation 解消・ピラミッドを鉄ブロック化): announce (0,0,1)→選択保存 (1,0,1)→level-4 限定 resistance (9) 拒否で (1,0,1) 不変エコー。protocol5_e2e が creative/survival 両経路を検証 |
 | 溶岩バケット | id **10** で配置 | `ItemBucket` は 11 | 流体エンジンが流れる溶岩を 10 でモデル化。水 (8) は vanilla 一致。add102 が現状固定 |
 | コマンドブロック | 非オペレーター配置拒否 (air resync) | アイテム所持なら配置可 | **stricter-than-vanilla ポリシー (A1/A3)**。セキュリティ優先で維持 |
 | スカル保存域 | sidecar は SkullType 0..=6 を保存 | 1.7.10 アイテムは 0..=4 | Anvil インポート忠実度の余裕。add101 は 0..=4 を検証 |
@@ -118,9 +118,8 @@
 
 ## 8. ブロッカーと次セッション目標
 
-1. **#573 E42 実クライアント受け入れ (OPERATOR 必須)**: §5 の legacy チャネル (0x84 のみ。0x6A は 0x3F MC|TrList へ移行済み) を含む
-   全窓の in-game 表示確認。プロトコル検証器の PASS は部分的証拠にすぎない。
+1. **#573 E42 実クライアント受け入れ (OPERATOR 必須)**: §5 の legacy チャネルは全移行済み (0x6A→0x3F `MC|TrList`、0x84/0x85→0x17 `MC|Beacon` + 0x35 action 3) で、マトリクスの範囲ゲートは CPP/SPP パケットを即 FAIL とする。全窓の in-game 表示確認は引き続き実機が必須で、プロトコル検証器の PASS は部分的証拠にすぎない。
 2. **管理者承認待ち** (不変): 自動起動有効化 / prune cron 切替 + `--apply` / TUI 既定 GUI 化。
 3. ~~**fallback 配置の締約** (§5 ブロック系アイテム)~~ — follow-up PR (`placement_block_for` 集約・287 除去・add102 拒否アサート) で解消済み。ただし同 PR の 407 追加は誤識別で、`pr/placement-407-correction` (docs/58) で 407/401 拒否・131 受理へ訂正。
-4. ~~**商人=0x3F / ビーコン=0x31 への vanilla チャネル化**~~ — 商人側は本 PR で解消 (0x3F `MC|TrList` / C17 `MC|TrSel`)。ビーコン (0x84) のみ残存。
+4. ~~**商人=0x3F / ビーコン=0x31 への vanilla チャネル化**~~ — 両側解消。商人は 0x3F `MC|TrList` / C17 `MC|TrSel`、ビーコンは C17 `MC|Beacon` + 0x35 action 3 (Levels 付き全文 NBT)。当初想定の 0x31 window property は vanilla 1.7.10 のビーコン送信経路ではないことが復元ソース (GuiBeacon/NetHandlerPlayClient) で確認できたため、実測仕様どおりに実装した。
 5. **X-4 TileTicks 台帳** と、エンチャント 0x31 結果属性の実装可否判断。

@@ -425,6 +425,30 @@ fn frame(pid: u32, data: &[u8]) -> Vec<u8> {
     message.extend_from_slice(&packet);
     message
 }
+/// Decodes a 0x35 Update Tile Entity body for a beacon: position, the
+/// vanilla 1.7.10 action byte 3 (the client only applies beacon NBT for
+/// that action), then Short gzipped NBT exactly as TileEntityBeacon
+/// readFromNBT consumes it: Primary, Secondary and Levels as Ints.
+fn decode_beacon_tile(body: &[u8]) -> (i32, i16, i32, i32, i32, i32) {
+    assert!(body.len() > 13, "0x35 beacon body must carry NBT");
+    assert_eq!(body[10], 3, "beacon tile updates ride the 1.7.10 action 3");
+    let x = i32::from_be_bytes(body[0..4].try_into().unwrap());
+    let y = i16::from_be_bytes(body[4..6].try_into().unwrap());
+    let z = i32::from_be_bytes(body[6..10].try_into().unwrap());
+    let mut nbt = Vec::new();
+    flate2::read::GzDecoder::new(&body[13..])
+        .read_to_end(&mut nbt)
+        .unwrap();
+    let value: fastnbt::Value = fastnbt::from_bytes(&nbt).unwrap();
+    let fastnbt::Value::Compound(fields) = value else {
+        panic!("the beacon tile NBT root must be a compound");
+    };
+    let int = |key: &str| match fields.get(key) {
+        Some(fastnbt::Value::Int(v)) => *v,
+        other => panic!("beacon NBT must carry Int key {key}, got {other:?}"),
+    };
+    (x, y, z, int("Primary"), int("Secondary"), int("Levels"))
+}
 fn handshake(port: u16, state: u32) -> Vec<u8> {
     let mut payload = vi(5);
     payload.extend_from_slice(&mc_string("localhost"));
@@ -5592,7 +5616,7 @@ fn survival_cobweb_fall_resets_fall_damage_like_legacy() {
 #[test]
 fn native_beacon_protocol5_gui_payment_selection_and_reconnect() {
     // Creative covers the server-owned Beacon GUI: window type 7 with one
-    // payment slot, the 0x84 selection triple, the level-4-only resistance
+    // payment slot, the 0x35 action-3 selection update, the level-4-only resistance
     // gate, durable payment/selection sidecar writes and a second session
     // reopening the very same tile. Activation itself is survival-only and
     // is covered by the dedicated survival test below.
@@ -5659,9 +5683,10 @@ fn native_beacon_protocol5_gui_payment_selection_and_reconnect() {
     assert_open_window_protocol5(&opened, 1, 7, "Beacon", 1);
     let items = until_packet(&mut alice, 0x30, |p| p.starts_with(&[1, 0, 37]));
     assert_eq!(&items[3..5], &(-1i16).to_be_bytes(), "payment starts empty");
-    until_packet(&mut alice, 0x84, |p| {
-        p == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-    });
+    assert_eq!(
+        decode_beacon_tile(&until_packet(&mut alice, 0x35, |p| p.len() > 13 && p[10] == 3)),
+        (2, 65, 0, 0, 0, 1)
+    );
     until_packet(&mut alice, 0x2f, |p| p.starts_with(&[255, 255, 255]));
 
     let click = |client: &mut TcpStream, window: u8, slot: i16, action: i16, mode: i8| {
@@ -5694,25 +5719,30 @@ fn native_beacon_protocol5_gui_payment_selection_and_reconnect() {
     let snapshot: Value = serde_json::from_slice(&fs::read(&stored).unwrap()).unwrap();
     assert_eq!(snapshot["entries"]["2,65,0"]["payment"]["id"], 264);
 
-    // C->S 133 stores the selection and is answered by the authoritative
-    // S->C 132 triple.
-    let mut select = vec![1u8];
-    select.extend_from_slice(&1i32.to_be_bytes());
-    select.extend_from_slice(&3i32.to_be_bytes());
-    alice.write_all(&frame(0x85, &select)).unwrap();
-    until_packet(&mut alice, 0x84, |p| {
-        p == [0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 1]
-    });
+    // C17 MC|Beacon (Int primary, Int secondary, the window implicit like
+    // vanilla) stores the confirmed selection and is answered by the
+    // authoritative 0x35 action-3 tile update.
+    let mut select = mc_string("MC|Beacon");
+    select.extend_from_slice(&8i16.to_be_bytes());
+    select.extend_from_slice(&1i32.to_be_bytes()); // Speed
+    select.extend_from_slice(&3i32.to_be_bytes()); // Haste
+    alice.write_all(&frame(23, &select)).unwrap();
+    assert_eq!(
+        decode_beacon_tile(&until_packet(&mut alice, 0x35, |p| p.len() > 13 && p[10] == 3)),
+        (2, 65, 0, 1, 3, 1)
+    );
 
     // Resistance (9) on a level-1 pyramid is refused and the stored pair is
-    // echoed back unchanged.
-    let mut gated = vec![1u8];
+    // echoed back unchanged on a fresh tile update.
+    let mut gated = mc_string("MC|Beacon");
+    gated.extend_from_slice(&8i16.to_be_bytes());
     gated.extend_from_slice(&9i32.to_be_bytes());
     gated.extend_from_slice(&0i32.to_be_bytes());
-    alice.write_all(&frame(0x85, &gated)).unwrap();
-    until_packet(&mut alice, 0x84, |p| {
-        p == [0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 1]
-    });
+    alice.write_all(&frame(23, &gated)).unwrap();
+    assert_eq!(
+        decode_beacon_tile(&until_packet(&mut alice, 0x35, |p| p.len() > 13 && p[10] == 3)),
+        (2, 65, 0, 1, 3, 1)
+    );
     let kept: Value = serde_json::from_slice(&fs::read(&stored).unwrap()).unwrap();
     assert_eq!(kept["entries"]["2,65,0"]["primary"], 1);
     assert_eq!(kept["entries"]["2,65,0"]["secondary"], 3);
@@ -5725,9 +5755,10 @@ fn native_beacon_protocol5_gui_payment_selection_and_reconnect() {
     assert_open_window_protocol5(&second, 1, 7, "Beacon", 1);
     let second_items = until_packet(&mut bob, 0x30, |p| p.starts_with(&[1, 0, 37]));
     assert_eq!(&second_items[3..9], &[1, 8, 1, 0, 0, 0]);
-    until_packet(&mut bob, 0x84, |p| {
-        p == [0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 1]
-    });
+    assert_eq!(
+        decode_beacon_tile(&until_packet(&mut bob, 0x35, |p| p.len() > 13 && p[10] == 3)),
+        (2, 65, 0, 1, 3, 1)
+    );
 
     bob.write_all(&frame(13, &[1])).unwrap();
     alice.write_all(&frame(13, &[1])).unwrap();
@@ -5809,13 +5840,15 @@ fn survival_beacon_activates_once_consuming_payment_and_break_clears_sidecar() {
     click(&mut client, 1, 30, 1, 0);
     click(&mut client, 1, 0, 2, 0);
 
-    let mut select = vec![1u8];
+    let mut select = mc_string("MC|Beacon");
+    select.extend_from_slice(&8i16.to_be_bytes());
     select.extend_from_slice(&1i32.to_be_bytes()); // Speed
     select.extend_from_slice(&0i32.to_be_bytes());
-    client.write_all(&frame(0x85, &select)).unwrap();
-    until_packet(&mut client, 0x84, |p| {
-        p == [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]
-    });
+    client.write_all(&frame(23, &select)).unwrap();
+    assert_eq!(
+        decode_beacon_tile(&until_packet(&mut client, 0x35, |p| p.len() > 13 && p[10] == 3)),
+        (2, 65, 0, 1, 0, 1)
+    );
 
     // The session beacon tick grants Speed with amplifier level-1 = 0.
     until_packet(&mut client, 0x1d, |b| {

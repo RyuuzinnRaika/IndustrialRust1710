@@ -149,25 +149,66 @@ pub fn pyramid_level(block_at: impl Fn(i32, i32, i32) -> u16, pos: Position) -> 
     level
 }
 
-/// S->C 132 (0x84) Beacon Update body: primary i32, secondary i32 and
-/// power level i32, all big-endian. Sent on window open, after a stored
-/// selection and whenever the open GUI's selection or level changed.
-pub fn selection_packet(primary: i32, secondary: i32, level: u8) -> Vec<u8> {
-    let mut body = primary.to_be_bytes().to_vec();
-    body.extend_from_slice(&secondary.to_be_bytes());
-    body.extend_from_slice(&i32::from(level).to_be_bytes());
-    body
-}
+/// The custom payload channel the vanilla 1.7.10 beacon GUI uses to send
+/// its selection: C->S 0x17 "MC|Beacon" with exactly Int primary and Int
+/// secondary, sent when the player confirms and the GUI closes. Replaces
+/// the legacy CPP 0x85 request.
+pub const SELECTION_CHANNEL: &str = "MC|Beacon";
 
-/// C->S 133 (0x85) Beacon selection body golden encoder: window u8, primary
-/// i32, secondary i32, big-endian. The server itself decodes this packet in
-/// the session loop; the encoder exists for unit tests and client simulators.
-#[cfg(test)]
-pub fn selection_request(window: u8, primary: i32, secondary: i32) -> Vec<u8> {
-    let mut body = vec![window];
-    body.extend_from_slice(&primary.to_be_bytes());
-    body.extend_from_slice(&secondary.to_be_bytes());
-    body
+/// S->C 0x35 Update Tile Entity for the beacon (vanilla action 3; the 1.7.10
+/// client only applies the NBT for action 3 on a beacon tile): the block
+/// position, action byte 3, then Short gzipped NBT with the full tile tag —
+/// id, x, y, z, and Primary, Secondary and Levels as Ints, exactly what
+/// TileEntityBeacon.readFromNBT consumes. GuiBeacon enables the effect
+/// buttons from Levels, so the level must ride in the tag; the legacy S2C
+/// 0x84 triple is gone.
+pub fn tile_update(
+    position: Position,
+    primary: i32,
+    secondary: i32,
+    level: u8,
+) -> io::Result<Vec<u8>> {
+    use flate2::{write::GzEncoder, Compression};
+    use serde::Serialize;
+
+    #[derive(Serialize)]
+    struct BeaconNbt<'a> {
+        id: &'a str,
+        x: i32,
+        y: i32,
+        z: i32,
+        #[serde(rename = "Primary")]
+        primary: i32,
+        #[serde(rename = "Secondary")]
+        secondary: i32,
+        #[serde(rename = "Levels")]
+        levels: i32,
+    }
+    let (x, y, z) = position;
+    let nbt = fastnbt::to_bytes(&BeaconNbt {
+        id: "Beacon",
+        x,
+        y,
+        z,
+        primary,
+        secondary,
+        levels: i32::from(level),
+    })
+    .map_err(|_| invalid("invalid beacon selection NBT"))?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&nbt)?;
+    let gzip = encoder.finish()?;
+    if gzip.len() > i16::MAX as usize {
+        return Err(invalid("oversized beacon tile NBT"));
+    }
+    let mut body = Vec::new();
+    body.extend_from_slice(&x.to_be_bytes());
+    body.extend_from_slice(&(y as i16).to_be_bytes());
+    body.extend_from_slice(&z.to_be_bytes());
+    body.push(3); // the 1.7.10 client applies beacon NBT only for action 3
+    body.extend_from_slice(&(gzip.len() as i16).to_be_bytes());
+    body.extend_from_slice(&gzip);
+    Ok(body)
 }
 
 fn invalid(msg: &'static str) -> io::Error {
@@ -483,20 +524,34 @@ mod tests {
     }
 
     #[test]
-    fn beacon_132_and_133_wire_golden() {
-        // S->C 132 (0x84): primary, secondary and power level as i32 BE.
-        assert_eq!(
-            selection_packet(1, 3, 4),
-            [0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 4]
-        );
-        assert_eq!(
-            selection_packet(0, 0, 0),
-            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        );
-        assert_eq!(selection_packet(9, 0, 4).len(), 12);
-        // C->S 133 (0x85): window u8, primary i32, secondary i32.
-        assert_eq!(selection_request(2, 1, 0), [2, 0, 0, 0, 1, 0, 0, 0, 0]);
-        assert_eq!(selection_request(1, 9, 9), [1, 0, 0, 0, 9, 0, 0, 0, 9]);
+    fn beacon_tile_update_wire_golden() {
+        use flate2::read::GzDecoder;
+        // 0x35: x i32, y i16, z i32, action u8 (3 = beacon), Short gzipped NBT.
+        let body = tile_update((2, 65, 0), 1, 3, 4).unwrap();
+        assert_eq!(&body[0..4], &2i32.to_be_bytes());
+        assert_eq!(&body[4..6], &65i16.to_be_bytes());
+        assert_eq!(&body[6..10], &0i32.to_be_bytes());
+        // The 1.7.10 client applies beacon NBT only for action 3; action 1
+        // would be read as a mob spawner update and dropped.
+        assert_eq!(body[10], 3);
+        let len = i16::from_be_bytes(body[11..13].try_into().unwrap()) as usize;
+        assert_eq!(len, body.len() - 13);
+        let mut decoder = GzDecoder::new(&body[13..]);
+        let mut nbt = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut nbt).unwrap();
+        let value: fastnbt::Value = fastnbt::from_bytes(&nbt).unwrap();
+        let fastnbt::Value::Compound(fields) = value else {
+            panic!("root must be a compound");
+        };
+        let get = |name: &str| fields.get(name).expect("vanilla NBT key");
+        // TileEntityBeacon.readFromNBT consumes exactly these Int keys.
+        assert!(matches!(get("id"), fastnbt::Value::String(s) if s == "Beacon"));
+        assert!(matches!(get("x"), fastnbt::Value::Int(2)));
+        assert!(matches!(get("y"), fastnbt::Value::Int(65)));
+        assert!(matches!(get("z"), fastnbt::Value::Int(0)));
+        assert!(matches!(get("Primary"), fastnbt::Value::Int(1)));
+        assert!(matches!(get("Secondary"), fastnbt::Value::Int(3)));
+        assert!(matches!(get("Levels"), fastnbt::Value::Int(4)));
     }
 
     #[test]
