@@ -117,6 +117,65 @@ pub fn valid_stack(id: i16, count: u8, damage: i16) -> bool {
     exists(id) && (1..=max_count(id)).contains(&count) && valid_damage(id, damage)
 }
 
+/// The block a held stack turns into when the player right-clicks a block
+/// face (C08), per the vanilla 1.7.10 placement classes. `None` means vanilla
+/// places *nothing* for that stack: tools, food, materials, buckets, string,
+/// entity riders (minecart 328 / boat 333), paintings 321, item frames 389,
+/// spawn eggs, discs, and any id with no vanilla placement class. Callers
+/// must refuse the placement and resync the target cell with the
+/// authoritative block change — never place the raw item id.
+///
+/// The same-id branch mirrors vanilla's automatic `ItemBlock` registration:
+/// every one of the 197 Java Edition 1.7.10 blocks carries an item form under
+/// its own id (`/give` proves it for each of them), so a held block item
+/// places itself. What this server's engine actually hosts is still gated by
+/// `world::is_placeable` (plus the furnace 61 and command block 137 special
+/// paths), so ids like fire 51 or burning furnace 62 resync instead of being
+/// written — stricter than `/give`, unchanged from this server's history.
+///
+/// `face` follows the protocol 5 C08 convention: 0 = bottom, 1 = top,
+/// 2 = -Z, 3 = +Z, 4 = -X, 5 = +X. Only the sign class reads it.
+pub fn placement_block(item: i16, damage: i16, face: i8) -> Option<u16> {
+    match item {
+        // ItemSeeds / ItemSeedFood: crops need their farmland (support rules
+        // live in World::can_support, which answers with the air resync).
+        295 => Some(59),  // wheat seeds -> crops
+        361 => Some(104), // pumpkin seeds
+        362 => Some(105), // melon seeds
+        391 => Some(141), // carrot
+        392 => Some(142), // potato
+        // ItemSign: top face -> standing sign, side face -> wall sign.
+        323 => match face {
+            1 => Some(63),
+            2..=5 => Some(68),
+            _ => None,
+        },
+        324 => Some(64), // ItemDoor wooden
+        330 => Some(71), // ItemDoor iron
+        326 => Some(8),  // water bucket -> flowing water (vanilla waterMoving)
+        327 => Some(10), // lava bucket -> this server's flowing lava id; the
+        // documented fluid-engine deviation in docs/57 is
+        // kept (vanilla ItemBucket uses still lava 11).
+        331 => Some(55),                 // ItemRedStone dust -> wire
+        338 => Some(83),                 // ItemReed sugar cane
+        351 if damage == 3 => Some(127), // ItemDye special value: cocoa beans
+        354 => Some(92),                 // ItemCake
+        355 => Some(26),                 // ItemBed
+        356 => Some(93),                 // ItemRepeater
+        372 => Some(115),                // Nether wart
+        379 => Some(117),                // brewing stand item (the 1.4..1.12 item id)
+        390 => Some(140),                // ItemFlowerPot
+        397 => Some(144),                // ItemSkull; SkullType rides the damage value
+        401 => Some(131),                // tripwire hook item; this server's own craft and
+        // break paths carry id 131, which places through
+        // the identity branch below.
+        404 => Some(149), // ItemComparator
+        // Automatic ItemBlock: a block item places its own block.
+        1..=197 => Some(item as u16),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,6 +201,92 @@ mod tests {
             -1, 0, 165, 166, 167, 168, 169, 176, 255, 409, 416, 423, 2255, 2268, 4095,
         ] {
             assert!(!exists(id), "non-1.7.10 item accepted: {id}");
+        }
+    }
+
+    #[test]
+    fn placement_table_maps_every_vanilla_item_class_whose_block_differs() {
+        // One entry per vanilla placement class whose item id differs from
+        // the block it writes (docs/58 ledger; the wire matrix ADD-102 pins
+        // the same values over C08).
+        for (item, damage, face, block) in [
+            (295, 0, 1, 59u16),
+            (361, 0, 1, 104),
+            (362, 0, 1, 105),
+            (391, 0, 1, 141),
+            (392, 0, 1, 142),
+            (323, 0, 1, 63), // sign on the top face -> standing sign
+            (323, 0, 2, 68), // sign on any side face -> wall sign
+            (323, 0, 5, 68),
+            (324, 0, 1, 64),
+            (330, 0, 1, 71),
+            (326, 0, 1, 8),
+            (327, 0, 1, 10), // documented fluid-engine deviation (docs/57)
+            (331, 0, 1, 55),
+            (338, 0, 1, 83),
+            (351, 3, 3, 127), // cocoa beans on a log side
+            (354, 0, 1, 92),
+            (355, 0, 1, 26),
+            (356, 0, 1, 93),
+            (372, 0, 1, 115),
+            (379, 0, 1, 117), // brewing stand item, the 1.4..1.12 id
+            (390, 0, 1, 140),
+            (397, 2, 1, 144), // skull damage = SkullType, placement-neutral
+            (401, 0, 3, 131), // tripwire hook onto a wall face
+            (404, 0, 1, 149),
+        ] {
+            assert_eq!(
+                placement_block(item, damage, face),
+                Some(block),
+                "item {item}:{damage} on face {face} must place {block}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_1710_block_item_places_its_own_block_id() {
+        // Vanilla registers an ItemBlock for every block; the server's
+        // engine gate (world::is_placeable) still refuses the subset it does
+        // not host, so the table itself answers for all 197 block ids.
+        for id in 1..=197i16 {
+            assert_eq!(placement_block(id, 0, 1), Some(id as u16), "id {id}");
+        }
+    }
+
+    #[test]
+    fn non_block_items_are_strictly_refused_placements() {
+        // The former raw `stack.id as u16` fallback is gone: tools, food,
+        // materials, entity riders, thrown items and discs must map to None
+        // so the C08 path resyncs the cell instead of writing the item id.
+        for item in [
+            0, -1, 256, 261, 264, 265, 276, 280, 287, 288, 289, 296, 297, 300, 320, 321, 322, 325,
+            328, 329, 332, 333, 334, 335, 336, 337, 339, 340, 344, 345, 346, 347, 348, 349, 350,
+            352, 353, 357, 358, 359, 360, 363, 364, 365, 366, 367, 368, 369, 370, 371, 373, 374,
+            375, 376, 377, 378, 380, 381, 382, 383, 384, 385, 386, 387, 388, 389, 393, 394, 395,
+            396, 398, 399, 400, 402, 403, 405, 406, 407, 408, 417, 418, 419, 420, 421, 422, 2256,
+            2267, 4095,
+        ] {
+            assert_eq!(
+                placement_block(item, 0, 1),
+                None,
+                "item {item} has no 1.7.10 placement class"
+            );
+        }
+    }
+
+    #[test]
+    fn sign_bottom_face_and_plain_dye_never_place() {
+        // ItemSign on the bottom face places nothing in vanilla, and only
+        // cocoa's dye value 3 has a placement class.
+        assert_eq!(placement_block(323, 0, 0), None);
+        assert_eq!(placement_block(323, 0, -1), None);
+        for dye in 0..=15i16 {
+            let expected = if dye == 3 { Some(127u16) } else { None };
+            assert_eq!(
+                placement_block(351, dye, 3),
+                expected,
+                "dye {dye} must place only as cocoa at value 3"
+            );
         }
     }
 

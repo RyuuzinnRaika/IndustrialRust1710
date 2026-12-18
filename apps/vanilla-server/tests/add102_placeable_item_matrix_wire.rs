@@ -15,10 +15,15 @@
 //! representative same-id items and the spec-mandated rejects (seeds on
 //! grass, Nether wart on anything but soul sand).
 //!
-//! Known documented deviations NOT asserted here (see docs/57): the server
-//! also accepts string 287 -> tripwire 132 and item 117 raw placement,
-//! neither of which vanilla would ever place; those are over-permissive
-//! paths, not rejections, and existing behavior/tests rely on them.
+//! The placement table is now the single authority (items_1710::placement_block,
+//! docs/58): a stack with no vanilla 1.7.10 placement class is refused and the
+//! cell resyncs. String 287 - the former `287 -> tripwire 132` over-permissive
+//! path from docs/57 - is asserted as a reject below. Tripwire hook item 401
+//! places block 131 (vanilla give id; this server's own craft/break paths
+//! carry 131, which places through the same-id branch). Raw item 117 stays
+//! legal: vanilla registers an automatic ItemBlock for every block, so
+//! `/give 117` is a placeable brewing stand in 1.7.10; it is asserted with
+//! the same-id family.
 //!
 //! Real-client verification with an unmodified 1.7.10 client: NOT_RUN.
 
@@ -384,7 +389,9 @@ fn add102_placeable_item_matrix_over_the_wire() {
         (323, 0, 63),  // sign on the top face -> standing sign
     ];
     // Representative same-id placements (item id == block id in 1.7.10).
-    let same: Vec<i16> = vec![4, 49, 54, 61, 130, 116, 145, 23, 158, 154, 138];
+    // 117 is the automatic ItemBlock for the brewing stand block: a real
+    // (if survival-unobtainable) 1.7.10 item that places itself.
+    let same: Vec<i16> = vec![4, 49, 54, 61, 130, 116, 145, 23, 158, 154, 138, 117];
 
     let mut cells = std::collections::VecDeque::new();
     'fill: for dz in (-3i32)..=3 {
@@ -434,6 +441,41 @@ fn add102_placeable_item_matrix_over_the_wire() {
     let (id, _meta) = block_at(&mut client, sx + 1, 64, sz, Duration::from_secs(5))
         .expect("wall sign must produce a Block Change");
     assert_eq!(id, 68, "sign placed on a side face must become block 68");
+
+    // Tripwire hook item 401 onto the west face of the same stone base:
+    // vanilla 1.7.10 places block 131 and the hook faces -X (metadata 1,
+    // the supporting wall sitting behind it).
+    creative_give(&mut client, 36, 401, 0);
+    use_block(&mut client, sx, 64, sz, 4, Some((401, 0))); // west face
+    let (id, meta) = block_at(&mut client, sx - 1, 64, sz, Duration::from_secs(5))
+        .expect("tripwire hook 401 must produce a Block Change");
+    assert_eq!(id, 131, "tripwire hook item 401 must place block 131");
+    assert_eq!(
+        meta & 3,
+        1,
+        "hook metadata must face -X for the clicked west face"
+    );
+
+    // Spec-mandated rejects on plain grass: seeds (wheat 295, pumpkin 361,
+    // melon 362), carrot 391 and potato 392 only plant on farmland, and
+    // Nether wart 372 only on soul sand. The placement path must answer
+    // with an air resync (id 0), never mint the block. String 287 and a
+    // plain dye (351:0, ink sac) have no vanilla placement class at all:
+    // the strict table refuses them the same way (docs/58; the former
+    // `287 -> tripwire 132` mapping is gone). Runs BEFORE the door/bed
+    // steps: a bed head half extends into the next pool row, and rejects
+    // place nothing, so this order keeps every reject cell pristine.
+    for item in [295i16, 361, 362, 391, 392, 372, 287, 351] {
+        let (cx, cz) = cells.pop_front().expect("grid");
+        creative_give(&mut client, 36, item, 0);
+        use_block(&mut client, cx, 63, cz, 1, Some((item, 0)));
+        let (id, _meta) = block_at(&mut client, cx, 64, cz, Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("rejected placement of {item} must still resync the cell"));
+        assert_eq!(
+            id, 0,
+            "item {item} must not place on grass per 1.7.10 support rules, saw {id}"
+        );
+    }
 
     // Wooden door item 324: two cells, upper half carries bit 0x8.
     let (dx0, dz0) = cells.pop_front().expect("grid");
@@ -485,22 +527,6 @@ fn add102_placeable_item_matrix_over_the_wire() {
             .expect("the bed head half must be synced");
     assert_eq!(head_id, 26);
     assert_eq!(head_meta & 8, 8, "bed head must carry the 0x8 part bit");
-
-    // Spec-mandated rejects on plain grass: seeds (wheat 295, pumpkin 361,
-    // melon 362), carrot 391 and potato 392 only plant on farmland, and
-    // Nether wart 372 only on soul sand. The placement path must answer
-    // with an air resync (id 0), never mint the block.
-    for item in [295i16, 361, 362, 391, 392, 372] {
-        let (cx, cz) = cells.pop_front().expect("grid");
-        creative_give(&mut client, 36, item, 0);
-        use_block(&mut client, cx, 63, cz, 1, Some((item, 0)));
-        let (id, _meta) = block_at(&mut client, cx, 64, cz, Duration::from_secs(5))
-            .unwrap_or_else(|| panic!("rejected placement of {item} must still resync the cell"));
-        assert_eq!(
-            id, 0,
-            "item {item} must not place on grass per 1.7.10 support rules, saw {id}"
-        );
-    }
 
     // Buckets run LAST: the bounded fluid tick (water one cell per tick)
     // would otherwise spread a placed fluid into a still-pending assert

@@ -7255,41 +7255,20 @@ fn play(
                     // Only the selected server-held stack may place blocks.
                     if inventory.can_place(held) {
                         if let Some(stack) = inventory.held() {
-                            // Survival inventory items are not always block IDs:
-                            // dust ID331 -> wire55, water/lava buckets -> fluid8/10.
-                            let block_id = match stack.id {
-                                331 => 55,
-                                287 => 132, // placed tripwire string
-                                379 => 117,
-                                326 => 8,
-                                327 => 10,
-                                295 => 59,                       // wheat seeds
-                                391 => 141,                      // carrot
-                                392 => 142,                      // potato
-                                356 => 93,                       // repeater
-                                404 => 149,                      // comparator
-                                338 => 83,                       // sugar cane
-                                361 => 104,                      // pumpkin seeds
-                                362 => 105,                      // melon seeds
-                                372 => 115,                      // Nether wart
-                                397 => 144,                      // skull item -> Skull block
-                                351 if stack.damage == 3 => 127, // cocoa beans
-                                323 => {
-                                    if face == 1 {
-                                        63
-                                    } else if (2..=5).contains(&face) {
-                                        68
-                                    } else {
-                                        0
-                                    }
-                                } // standing/wall sign
-                                354 => 92,                       // cake
-                                390 => 140,                      // flower pot
-                                324 => 64,                       // oak door item
-                                330 => 71,                       // iron door item
-                                355 => 26,                       // bed
-                                _ => stack.id as u16,
-                            };
+                            // The authoritative 1.7.10 placement table lives
+                            // in items_1710::placement_block: dust 331 ->
+                            // wire 55, buckets -> fluids, seeds -> crops,
+                            // sign/door/bed/cake/pot/skull/hook classes to
+                            // their blocks, and every block item to itself.
+                            // `None` is a stack vanilla would never place
+                            // (string 287, tools, food, materials, entity
+                            // riders): the former raw `stack.id as u16`
+                            // fallback is gone, so such a stack mutates
+                            // nothing and falls through to the authoritative
+                            // block-change resync at the end of this path.
+                            let placement =
+                                items_1710::placement_block(stack.id, stack.damage, face);
+                            let block_id = placement.unwrap_or(0);
                             let invalid_chest_merge = matches!(block_id, 54 | 146)
                                 && !can_place_chest(&w, (nx, ny, nz), block_id);
                             // A double chest must share one front direction.
@@ -7443,9 +7422,10 @@ fn play(
                                 // refusal is visible instead of a silent echo.
                                 as_chat(s, "You do not have permission to place a command block.")?;
                             }
-                            if (world::is_placeable(block_id)
-                                || block_id == 61
-                                || command_block_allowed)
+                            if placement.is_some()
+                                && (world::is_placeable(block_id)
+                                    || block_id == 61
+                                    || command_block_allowed)
                                 && w.can_support(nx, ny, nz, (block_id << 4) | metadata)
                                 && block_id != 7
                                 && (block_id != 131 || (2..=5).contains(&face))
