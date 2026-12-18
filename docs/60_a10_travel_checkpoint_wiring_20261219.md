@@ -82,8 +82,11 @@ data. Reads and writes reuse the hardened `TravelCheckpoint` loader/saver
 ## 5. Verification (all local; GitHub Actions Rust CI not run per policy)
 
 - `cargo fmt --all -- --check`: clean.
-- `cargo clippy --workspace --all-targets -- -D warnings`: see workspace run
-  below.
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- `cargo build --release -p vanilla-server -p legacy-status-server`: clean.
+- `cargo test --workspace --all-targets` on the rebased tree:
+  **94 suites, 1640 passed, 0 failed, exit 0** (no `reg184` flake in this run;
+  the session-lock suite passed under the normal schedule).
 - Unit tests: `dimensions::` 26/26 pass (adds path-derivation,
   committed/stale/corrupt recovery and begin/finish lifecycle tests);
   `multiplayer::` 35/35 pass after the `positions_in_dimension` consolidation.

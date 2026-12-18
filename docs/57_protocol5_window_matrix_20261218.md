@@ -126,3 +126,4 @@
 3. ~~**fallback 配置の締約** (§5 ブロック系アイテム)~~ — follow-up PR (`placement_block_for` 集約・287 除去・add102 拒否アサート) で解消済み。ただし同 PR の 407 追加は誤識別で、`pr/placement-407-correction` (docs/58) で 407/401 拒否・131 受理へ訂正。
 4. ~~**商人=0x3F / ビーコン=0x31 への vanilla チャネル化**~~ — 両側解消。商人は 0x3F `MC|TrList` / C17 `MC|TrSel`、ビーコンは C17 `MC|Beacon` + 0x35 action 3 (Levels 付き全文 NBT)。当初想定の 0x31 window property は vanilla 1.7.10 のビーコン送信経路ではないことが復元ソース (GuiBeacon/NetHandlerPlayClient) で確認できたため、実測仕様どおりに実装した。
 5. ~~**X-4 TileTicks 台帳**~~ — docs/59 で判断済み (却下理由・Track C 引き継ぎ仕様・容認差のテスト固定)。エンチャント 0x31 結果属性の実装可否判断は #573 (E42 実機) ゲートで残務。
+6. ~~**A10 多ディメンション staging API の接続**~~ — 本 PR で解消済み (docs/60)。ポータル移動・死亡リスポーン・加入ルーティング・次元別 fanout は元から配線済みで、stale 化していた `allow(dead_code)` を監査・除去。唯一未配線だった `TravelCheckpoint` を意図ジャーナルとして両移動経路とログイン復旧へ接続し、失効・破損 checkpoint が二重転送しないこと (docs/33 ケース8) を add103 wire (kill -9 再現含む) で固定。実機 (#573) 確認は NOT_RUN のまま据置き。
