@@ -1293,6 +1293,51 @@ fn horizontal_placement_facing(yaw: f32) -> u16 {
     }
 }
 
+/// The block a held item becomes when right-clicked into a face, per the
+/// Java Edition 1.7.10 item registry. Items whose numeric item and block
+/// ids differ are listed explicitly (the vanilla ItemBlock/Item special
+/// cases); a raw block item places itself; everything else - tools, food,
+/// materials, spawn egg 344, 1.8+ ids like the iron door 427 - maps to its
+/// own id, which the `world::is_placeable` gate then refuses with the
+/// visible air resync. String 287 is deliberately NOT mapped to tripwire
+/// 132: vanilla has no item that places tripwire line, and the tripwire
+/// hook is item 407 landing as block 131.
+fn placement_block_for(item: i16, damage: i16, face: i8) -> u16 {
+    match item {
+        331 => 55,                 // redstone dust -> wire
+        379 => 117,                // brewing stand item
+        326 => 8,                  // water bucket
+        327 => 10,                 // lava bucket (server fluid id 10; docs/57)
+        295 => 59,                 // wheat seeds
+        391 => 141,                // carrot
+        392 => 142,                // potato
+        356 => 93,                 // repeater
+        404 => 149,                // comparator
+        338 => 83,                 // sugar cane
+        361 => 104,                // pumpkin seeds
+        362 => 105,                // melon seeds
+        372 => 115,                // Nether wart
+        397 => 144,                // skull item -> Skull block
+        407 => 131,                // tripwire hook -> tripwire source
+        351 if damage == 3 => 127, // cocoa beans only (not other dyes)
+        323 => {
+            if face == 1 {
+                63
+            } else if (2..=5).contains(&face) {
+                68
+            } else {
+                0
+            }
+        } // standing/wall sign
+        354 => 92,                 // cake
+        390 => 140,                // flower pot
+        324 => 64,                 // oak door item
+        330 => 71,                 // iron door item
+        355 => 26,                 // bed
+        _ => item as u16,          // raw block item - or nothing placeable
+    }
+}
+
 /// 1.7.10 pistons use the placer, not the clicked block face. If the
 /// player's eyes are sufficiently above/below a nearby piston, it faces
 /// vertically; otherwise it faces back toward the placer.
@@ -7255,41 +7300,12 @@ fn play(
                     // Only the selected server-held stack may place blocks.
                     if inventory.can_place(held) {
                         if let Some(stack) = inventory.held() {
-                            // Survival inventory items are not always block IDs:
-                            // dust ID331 -> wire55, water/lava buckets -> fluid8/10.
-                            let block_id = match stack.id {
-                                331 => 55,
-                                287 => 132, // placed tripwire string
-                                379 => 117,
-                                326 => 8,
-                                327 => 10,
-                                295 => 59,                       // wheat seeds
-                                391 => 141,                      // carrot
-                                392 => 142,                      // potato
-                                356 => 93,                       // repeater
-                                404 => 149,                      // comparator
-                                338 => 83,                       // sugar cane
-                                361 => 104,                      // pumpkin seeds
-                                362 => 105,                      // melon seeds
-                                372 => 115,                      // Nether wart
-                                397 => 144,                      // skull item -> Skull block
-                                351 if stack.damage == 3 => 127, // cocoa beans
-                                323 => {
-                                    if face == 1 {
-                                        63
-                                    } else if (2..=5).contains(&face) {
-                                        68
-                                    } else {
-                                        0
-                                    }
-                                } // standing/wall sign
-                                354 => 92,                       // cake
-                                390 => 140,                      // flower pot
-                                324 => 64,                       // oak door item
-                                330 => 71,                       // iron door item
-                                355 => 26,                       // bed
-                                _ => stack.id as u16,
-                            };
+                            // Item -> block conversion is the pure 1.7.10
+                            // placement table (unit-tested). Items with no
+                            // block mapping keep their own id and fail the
+                            // placeability gate below, which answers with the
+                            // visible air resync instead of minting a block.
+                            let block_id = placement_block_for(stack.id, stack.damage, face);
                             let invalid_chest_merge = matches!(block_id, 54 | 146)
                                 && !can_place_chest(&w, (nx, ny, nz), block_id);
                             // A double chest must share one front direction.
@@ -14124,6 +14140,83 @@ mod legacy_placement_orientation_tests {
             assert_eq!(
                 facing, vanilla,
                 "placement path must agree with ItemBed#onItemUse at yaw {yaw}"
+            );
+        }
+    }
+
+    #[test]
+    fn placement_table_matches_the_1710_item_registry() {
+        // Every item -> block pair whose numeric ids differ in 1.7.10.
+        for (item, damage, block) in [
+            (331i16, 0i16, 55u16),
+            (326, 0, 8),
+            (327, 0, 10),
+            (295, 0, 59),
+            (391, 0, 141),
+            (392, 0, 142),
+            (356, 0, 93),
+            (404, 0, 149),
+            (338, 0, 83),
+            (361, 0, 104),
+            (362, 0, 105),
+            (372, 0, 115),
+            (379, 0, 117),
+            (397, 2, 144),
+            (407, 0, 131),
+            (354, 0, 92),
+            (390, 0, 140),
+            (324, 0, 64),
+            (330, 0, 71),
+            (355, 0, 26),
+            (351, 3, 127),
+        ] {
+            assert_eq!(
+                placement_block_for(item, damage, 1),
+                block,
+                "item {item} damage {damage} must place block {block}"
+            );
+        }
+        // Sign orientation (BlockSign: top face standing, side faces wall).
+        assert_eq!(placement_block_for(323, 0, 1), 63);
+        for face in 2..=5i8 {
+            assert_eq!(placement_block_for(323, 0, face), 68);
+        }
+        assert_eq!(placement_block_for(323, 0, 0), 0);
+        // Only cocoa beans (dye damage 3) place; the other dyes must not.
+        assert_eq!(placement_block_for(351, 0, 1), 351);
+        assert!(!world::is_placeable(placement_block_for(351, 0, 1)));
+    }
+
+    #[test]
+    fn non_block_items_never_place_by_raw_id() {
+        // Tools, food, materials, unknown and 1.8+ ids all fail the
+        // placement gate instead of minting stack.id as a block. The old
+        // string 287 -> tripwire 132 mapping was exactly this bug.
+        // The gate's explicit exceptions mirror the live condition:
+        // furnace 61 and the operator-gated command block (137).
+        let gate_allows = |block: u16| {
+            world::is_placeable(block)
+                || block == 61
+                || block == command_blocks::COMMAND_BLOCK_ID
+        };
+        for item in [
+            256i16, 257, 261, 264, 276, 280, 287, 288, 297, 319, 322, 334, 336, 344, 348, 352, 363,
+            366, 368, 377, 378, 381, 388, 400, 406, 408, 417, 427, 2256,
+        ] {
+            let block = placement_block_for(item, 0, 1);
+            assert!(
+                !gate_allows(block),
+                "item {item} must not map to a placeable block, saw {block}"
+            );
+        }
+        // Raw block items keep placing themselves (vanilla ItemBlock parity).
+        for item in [
+            1i16, 4, 12, 20, 49, 54, 58, 61, 84, 98, 116, 129, 130, 145, 146, 154, 160, 162,
+        ] {
+            assert_eq!(placement_block_for(item, 0, 1), item as u16);
+            assert!(
+                gate_allows(item as u16),
+                "raw block item {item} must stay placeable"
             );
         }
     }

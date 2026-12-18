@@ -15,10 +15,11 @@
 //! representative same-id items and the spec-mandated rejects (seeds on
 //! grass, Nether wart on anything but soul sand).
 //!
-//! Known documented deviations NOT asserted here (see docs/57): the server
-//! also accepts string 287 -> tripwire 132 and item 117 raw placement,
-//! neither of which vanilla would ever place; those are over-permissive
-//! paths, not rejections, and existing behavior/tests rely on them.
+//! Placement is the strict 1.7.10 registry (the docs/57 tightening): the
+//! old string 287 -> tripwire 132 mapping is gone and asserted rejected
+//! below. Raw block-item ids keep placing themselves exactly like the
+//! vanilla ItemBlock representation (/give 117 places a brewing stand
+//! block; the dedicated item 379 does the same).
 //!
 //! Real-client verification with an unmodified 1.7.10 client: NOT_RUN.
 
@@ -469,8 +470,11 @@ fn add102_placeable_item_matrix_over_the_wire() {
     assert_eq!(up_meta & 8, 8);
 
     // Bed item 355: foot on the clicked cell, head one cell along the
-    // facing, head half carries 0x8 (BlockBed part bit).
-    let (bx0, bz0) = cells.pop_front().expect("grid");
+    // facing, head half carries 0x8 (BlockBed part bit). The dz=+4 row is
+    // fully outside the popped assert grid (cap 40 reaches dz=+2 at most)
+    // in every facing, so the head extension can never occupy a later
+    // assert cell.
+    let (bx0, bz0) = (gx + 2, gz + 4);
     creative_give(&mut client, 36, 355, 0);
     use_block(&mut client, bx0, 63, bz0, 1, Some((355, 0)));
     assert_eq!(
@@ -486,6 +490,26 @@ fn add102_placeable_item_matrix_over_the_wire() {
     assert_eq!(head_id, 26);
     assert_eq!(head_meta & 8, 8, "bed head must carry the 0x8 part bit");
 
+    // Tripwire hook item 407 places the tripwire source block 131 on a
+    // clicked wall face (vanilla ItemBlock semantics). The string line 132
+    // has no item at all - see the 287 reject below. The dz=+4 row is
+    // outside the popped assert grid in every direction.
+    let hx = gx - 4;
+    let hz = gz + 4;
+    creative_give(&mut client, 36, 4, 0);
+    use_block(&mut client, hx, 63, hz, 1, Some((4, 0)));
+    assert_eq!(
+        block_at(&mut client, hx, 64, hz, Duration::from_secs(5))
+            .unwrap()
+            .0,
+        4
+    );
+    creative_give(&mut client, 36, 407, 0);
+    use_block(&mut client, hx, 64, hz, 5, Some((407, 0))); // east face
+    let (id, _meta) = block_at(&mut client, hx + 1, 64, hz, Duration::from_secs(5))
+        .expect("the tripwire hook must produce a Block Change");
+    assert_eq!(id, 131, "tripwire hook item 407 must place block 131");
+
     // Spec-mandated rejects on plain grass: seeds (wheat 295, pumpkin 361,
     // melon 362), carrot 391 and potato 392 only plant on farmland, and
     // Nether wart 372 only on soul sand. The placement path must answer
@@ -499,6 +523,22 @@ fn add102_placeable_item_matrix_over_the_wire() {
         assert_eq!(
             id, 0,
             "item {item} must not place on grass per 1.7.10 support rules, saw {id}"
+        );
+    }
+
+    // Non-block items never place by raw id: the old string 287 -> tripwire
+    // 132 mapping is gone, and tools, materials, spawn eggs or food must
+    // answer with the visible air resync instead of minting stack.id as a
+    // block (vanilla has no ItemBlock for these ids).
+    for item in [287i16, 280, 256, 319, 322, 344] {
+        let (cx, cz) = cells.pop_front().expect("grid");
+        creative_give(&mut client, 36, item, 0);
+        use_block(&mut client, cx, 63, cz, 1, Some((item, 0)));
+        let (id, _meta) = block_at(&mut client, cx, 64, cz, Duration::from_secs(5))
+            .unwrap_or_else(|| panic!("rejected placement of {item} must still resync the cell"));
+        assert_eq!(
+            id, 0,
+            "item {item} is not a 1.7.10 block item and must not place, saw {id}"
         );
     }
 
