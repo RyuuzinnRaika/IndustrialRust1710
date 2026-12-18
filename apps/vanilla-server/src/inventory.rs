@@ -1397,8 +1397,8 @@ impl Inventory {
         }
     }
 
-    /// Single/double chests, hopper, brewing containers and the one-slot
-    /// Beacon payment container with 36 player slots.
+    /// Single/double chests, hopper, dispenser/dropper, brewing containers
+    /// and the one-slot Beacon payment container with 36 player slots.
     /// All mutations are staged by the caller and journaled together with the
     /// player inventory if both files are changed.
     pub fn chest_click_window(
@@ -1413,7 +1413,7 @@ impl Inventory {
         // 2 and 17 are the Java 1.7.10 EntityHorse storage lengths
         // (hasChest ? 15 + 2 : 2); the caller re-validates the saddle and
         // armour slot contents after this engine returns.
-        if !matches!(n, 1 | 2 | 4 | 5 | 17 | 27 | 54) {
+        if !matches!(n, 1 | 2 | 4 | 5 | 9 | 17 | 27 | 54) {
             return None;
         }
         if mode == 5 {
@@ -3931,6 +3931,47 @@ mod tests {
         assert_eq!(inv.chest_click(&mut chest, 63, 0, 0), None);
         assert_eq!(inv.chest_window_items(2, &chest)[..3], [2, 0, 63]);
         assert_eq!(sum(&inv, &chest), 12);
+    }
+
+    /// Protocol-5 acceptance found the shared click engine rejecting every
+    /// dispenser/dropper slot interaction: those windows own nine storage
+    /// slots, and nine was missing from the supported container lengths.
+    #[test]
+    fn nine_slot_dispenser_windows_route_slot_clicks() {
+        let mut inv = Inventory::default();
+        let mut device = [None; 9];
+        inv.creative_set(
+            36,
+            Some(Stack {
+                id: 264,
+                count: 3,
+                damage: 0,
+                nbt: None,
+            }),
+        )
+        .unwrap();
+        // Hotbar cell 36 is window slot 9 + 27; pick the stack to the
+        // cursor, then deposit into the device's first slot.
+        assert_eq!(
+            inv.chest_click_window(3, &mut device, 36, 0, 0),
+            Some(ChestDirection::InventoryOnly)
+        );
+        assert_eq!(inv.cursor.unwrap().id, 264);
+        assert_eq!(
+            inv.chest_click_window(3, &mut device, 0, 0, 0),
+            Some(ChestDirection::IntoChest)
+        );
+        assert_eq!(device[0].unwrap().count, 3);
+        assert!(inv.cursor.is_none());
+        // Withdraw again through the same window (protocol order).
+        assert_eq!(
+            inv.chest_click_window(3, &mut device, 0, 0, 0),
+            Some(ChestDirection::OutOfChest)
+        );
+        assert_eq!(inv.cursor.unwrap().count, 3);
+        assert!(device[0].is_none());
+        // The wire window holds 9 + 36 slots.
+        assert_eq!(inv.chest_window_items(3, &device)[..3], [3, 0, 45]);
     }
     /// REG-131 / #767: number keys on a chest slot must swap it with the
     /// matching hotbar slot. The screen shows all 36 player slots after n
