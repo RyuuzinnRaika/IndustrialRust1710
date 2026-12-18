@@ -75,15 +75,15 @@ minecraft-data `data/pc/1.7/items.json` (raw.githubusercontent の
 
 本訂正 (131 受理・407/401 拒否) はこの表と完全一致。
 
-### 並列ブランチ警告: `pr/placement-table-strict-refuse` (未統合 `23c27c35`)
+### 並列ブランチ警告: `pr/placement-table-strict-refuse` (`23c27c35`・PR #1397 は duplicate で close 済み)
 
-同じ配置テーブル領域を書く**未統合リモートブランチ**が「tripwire hook item
+同じ配置テーブル領域を書く並列セッションのブランチが「tripwire hook item
 **401** now places block 131 (parity fix)」と主張し、add102 にも `401->131`
-を固定しようとしている。上記の実測により **401 はロケット花火**であり、
+を固定しようとしていた。上記の実測により **401 はロケット花火**であり、
 このブランチは docs/57 の 330/427 誤読に続く**第 3 の ID 誤読**を含める。
-統合する場合は必ず (a) 401 を拒否へ戻す、(b) `main` 側の
-`placement_block_for` と単一の権威表に収束させる、の両方を行うこと。
-放置すると本 PR の add102 拒否アサート (401) と正面衝突する。
+PR #1397 は本訂正の重複として **closed (duplicate of #1396)** 済みで、
+リモートブランチも削除したため再統合の経路はない。今後この領域を扱う際は
+minecraft-data 1.7 の名前照合 (docs/57 §3 と同じ出典) を必ず経ること。
 
 ## 4. docs/57 との整合
 
@@ -92,16 +92,24 @@ docs/57 §5・§7 の「407⇒131 を追加」記述は本レポート向けに�
 330 (427 は 1.8+)」と同じ種類の**ID テーブル誤読の再発**であり、配置系
 アイテムを扱う際は minecraft-data 1.7 の名前照合を必ず経ること。
 
-## 5. 検証 (統合前ローカル実行済み)
+## 5. 検証 (订正会话で全ゲート再实测済み)
 
-- `cargo fmt --all -- --check`: 通過 (差分なし)。
+订正会话 (starbed-3) で `906544a3` の内容をそのまま全ゲート再実行した実測値:
+
+- `cargo fmt --all -- --check`: 通過 (exit 0・差分なし)。
 - `cargo clippy --workspace --all-targets -- -D warnings`: 通過 (exit 0)。
-- `cargo test --workspace --all-targets`: **全通過** (vanilla-server ユニット
-  1361 件を含む。`legacy_placement_orientation_tests` 9/9、
-  `add102_placeable_item_matrix_wire` 2/2 — 131 受理+meta 3、407/401 の
-  wire 拒否を含む)。
-- `cargo build --release`: 通過 (exit 0)。テスト後の残存
-  `vanilla-server.exe` プロセス 0 件確認。
-- `tools/test_language_policy.py`: 2 tests OK (新規 Python 製品コードなし)。
+- `cargo test --workspace --all-targets`: **全通過** (EXIT=0、全ターゲット合計
+  **1632 件 PASS・失敗 0**。`legacy_placement_orientation_tests` 9/9、
+  `add102_placeable_item_matrix_wire` 2/2 — 131 受理+東面 meta 3、
+  407/401 の wire 拒否を含む)。
+- `cargo build --release -p vanilla-server -p legacy-status-server`: 通過 (exit 0)。
+- protocol-5 ウィンドウマトリクス (release バイナリ): **38 チェック / 38 PASS /
+  0 FAIL** + 文書化済み乖離 2 (コマンドブロック stricter ポリシー、beacon
+  レガシー 0x84 チャネル)。docs/57 §4 基準 (37 PASS + 3 乖離) から村人
+  MC|TrList 移行 (`3144364e`) で 0x6A 乖離が消え改善、回帰なし。
+- `python -m unittest test_language_policy test_verify_branch_prune_parity`
+  (tools/): 9 tests OK (新規 Python 製品コードなし)。
+- minecraft-data `data/pc/1.7/items.json` を订正会话でも再取得し、§3.5 の表を
+  機械照合で再確認 (131 `tripwire_hook` / 401 `fireworks` / 407 `tnt_minecart`)。
 - GitHub Actions Rust CI: 起動していない (方針遵守)。
 - 実クライアント (無改造 1.7.10) でのフック配置目視: **NOT_RUN** (#573 方針)。
