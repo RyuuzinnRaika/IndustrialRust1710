@@ -7324,6 +7324,7 @@ fn play(
                                 361 => 104,                      // pumpkin seeds
                                 362 => 105,                      // melon seeds
                                 372 => 115,                      // Nether wart
+                                397 => 144,                      // skull item -> Skull block
                                 351 if stack.damage == 3 => 127, // cocoa beans
                                 323 => {
                                     if face == 1 {
