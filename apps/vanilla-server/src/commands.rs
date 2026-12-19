@@ -166,6 +166,13 @@ const COMMAND_GUIDE: &[CommandGuide] = &[
         console_only: false,
     },
     CommandGuide {
+        name: "/toggledownfall",
+        usage: "/toggledownfall",
+        example: "/toggledownfall",
+        access: "Player: verified OP 2; console: local audit",
+        console_only: false,
+    },
+    CommandGuide {
         name: "/difficulty",
         usage: "/difficulty <peaceful|easy|normal|hard> (console supports query)",
         example: "/difficulty normal",
@@ -350,8 +357,8 @@ mod command_guide_tests {
     fn player_help_is_paginated_without_flooding_or_skipping_commands() {
         let all = help_lines(HelpAudience::Player);
         let total_pages = player_help_page_count();
-        assert_eq!(total_pages, 6);
-        assert_eq!(all.len(), 30);
+        assert_eq!(total_pages, 7);
+        assert_eq!(all.len(), 31);
         assert!(player_help_page(0).is_none());
         assert!(player_help_page(total_pages + 1).is_none());
         assert!(player_help_page(usize::MAX).is_none());
@@ -369,9 +376,9 @@ mod command_guide_tests {
     fn public_help_parser_accepts_bounded_pages_and_rejects_invalid_inputs() {
         assert_eq!(parse_public("/help"), Some(Ok(PublicCommand::Help(1))));
         assert_eq!(parse_public("/?"), Some(Ok(PublicCommand::Help(1))));
-        assert_eq!(parse_public("/help 6"), Some(Ok(PublicCommand::Help(6))));
+        assert_eq!(parse_public("/help 7"), Some(Ok(PublicCommand::Help(7))));
         assert_eq!(parse_public("/? 2"), Some(Ok(PublicCommand::Help(2))));
-        for invalid in ["/help 0", "/help 7", "/help -1", "/help abc", "/help 1 2"] {
+        for invalid in ["/help 0", "/help 8", "/help -1", "/help abc", "/help 1 2"] {
             assert_eq!(
                 parse_public(invalid),
                 Some(Err("Usage: /help [page]")),

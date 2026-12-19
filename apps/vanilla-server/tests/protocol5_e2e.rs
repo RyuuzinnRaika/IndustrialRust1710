@@ -6051,6 +6051,34 @@ fn next_a13_offline_player_cannot_save_a_command_block() {
     );
 }
 
+#[test]
+fn native_1710_toggledownfall_and_thunder_lightning_bolt() {
+    let mut server = NativeServer::start_with_fixture(false, &[], false, |directory| {
+        // Seed an IRW3 Overworld so natural_seed() enables deterministic storm strikes.
+        let mut world = b"IRW3".to_vec();
+        world.extend_from_slice(&42u64.to_be_bytes());
+        world.extend_from_slice(&0u32.to_be_bytes());
+        fs::write(directory.join("flat.irw"), world).unwrap();
+    });
+    let (mut client, _, _) = server.join("RustTester");
+    let console = |server: &mut NativeServer, command: &str| {
+        let stdin = server.process.stdin.as_mut().unwrap();
+        stdin.write_all(command.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    console(&mut server, "/weather thunder\n");
+    until_packet(&mut client, 0x2b, |b| b == [8, 0x3f, 0x80, 0, 0]);
+    until_packet(&mut client, 0x2c, |b| {
+        b.len() == 5 && b[4] == 1 && i32::from_be_bytes(b[..4].try_into().unwrap()) < 0
+    });
+    console(&mut server, "/toggledownfall\n");
+    until_packet(&mut client, 0x2b, |b| b == [2, 0, 0, 0, 0]);
+    console(&mut server, "/toggledownfall\n");
+    until_packet(&mut client, 0x2b, |b| b == [1, 0, 0, 0, 0]);
+    drop(client);
+    server.wait_idle();
+}
+
 fn has_utf16(body: &[u8], marker: &str) -> bool {
     let needle: Vec<u8> = marker.encode_utf16().flat_map(u16::to_be_bytes).collect();
     body.windows(needle.len()).any(|w| w == needle)

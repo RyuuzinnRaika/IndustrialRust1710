@@ -13,6 +13,7 @@ const PUBLIC: &[&str] = &["/help", "/?", "/list", "/me", "/tell", "/msg", "/w"];
 const LEVEL_2: &[&str] = &[
     "/time",
     "/weather",
+    "/toggledownfall",
     "/tp",
     "/teleport",
     "/gamemode",
@@ -363,6 +364,7 @@ mod tests {
         assert_eq!(complete("/setworldspawn ~", 2, &people), vec!["~"]);
         assert_eq!(complete("/gamemode c", 2, &people), vec!["creative"]);
         assert_eq!(complete("/weather r", 2, &people), vec!["rain"]);
+        assert_eq!(complete("/tog", 2, &people), vec!["/toggledownfall"]);
         assert_eq!(complete("/time set n", 2, &people), vec!["night"]);
         assert_eq!(complete("/summon Z", 2, &people), vec!["Zombie"]);
         assert_eq!(
@@ -387,6 +389,7 @@ mod tests {
         assert!(complete("/give St", 0, &people).is_empty());
         assert!(complete("/spawnpoint St", 0, &people).is_empty());
         assert!(complete("/difficulty", 0, &people).is_empty());
+        assert!(complete("/tog", 0, &people).is_empty());
         assert!(complete("/\n", 4, &people).is_empty());
     }
     #[test]

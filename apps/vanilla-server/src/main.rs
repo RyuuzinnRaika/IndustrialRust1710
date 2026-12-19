@@ -50,6 +50,7 @@ mod legacy_region_rewrite;
 mod legacy_tile_rewrite;
 mod legacy_world_inspect;
 mod level_dat;
+mod lightning;
 mod maps;
 mod migration_staging;
 mod minecarts;
@@ -9933,6 +9934,7 @@ fn run_player_admin_command(
     let minimum_level = match parts.first().copied() {
         Some("/time")
         | Some("/weather")
+        | Some("/toggledownfall")
         | Some("/tp")
         | Some("/teleport")
         | Some("/gamemode")
@@ -10271,6 +10273,16 @@ fn run_player_admin_command(
                 hub.broadcast(Event { id: 0x2b, body });
             }
             Ok(format!("Weather set by {actor}"))
+        }
+        ["/toggledownfall"] => {
+            // Vanilla's classic name: flip the current precipitation. The
+            // shared weather state machine keeps ownership of the schedule;
+            // this only moves the override, exactly like /weather here.
+            let target = clock.toggle_downfall();
+            for body in clock.weather_packets() {
+                hub.broadcast(Event { id: 0x2b, body });
+            }
+            Ok(format!("Downfall toggled to {target} by {actor}"))
         }
         ["/op", target] => {
             let uuid = hub.uuid_for_online_name(target)?.ok_or_else(|| {
@@ -10756,6 +10768,15 @@ fn start_clock_console(
                         Ok(())
                     })()
                 }
+                ["/toggledownfall"] => (|| -> io::Result<()> {
+                    let target = clock.toggle_downfall();
+                    clock.save_ticks(&clock_path)?;
+                    for body in clock.weather_packets() {
+                        hub.broadcast(Event { id: 0x2b, body });
+                    }
+                    println!("Downfall toggled to {target}");
+                    Ok(())
+                })(),
                 ["/tp" | "/teleport", name, x, y, z] => (|| -> io::Result<()> {
                     let origin = hub
                         .player_position(name)?
@@ -11793,6 +11814,7 @@ fn main() -> io::Result<()> {
         let mut last_clock_missed = furnace_clock.missed_tick_deadlines();
         let mut last_clock_snapshot = last;
         let mut last_weather = furnace_clock.weather();
+        let mut storm = lightning::LightningState::default();
         let mut piston_client_updates = PistonClientUpdates::default();
         while !tick_shutdown.load(Ordering::Acquire) {
             let now = furnace_clock.ticks();
@@ -11815,6 +11837,10 @@ fn main() -> io::Result<()> {
                     }
                 }
                 let weather = furnace_clock.weather();
+                // Thunder's first tick always opens with a bolt (docs/65);
+                // captured before last_weather advances so the strike site
+                // below can see the transition.
+                let thunder_began = weather.1 && !last_weather.1;
                 if weather != last_weather {
                     for body in furnace_clock.weather_packets() {
                         furnace_hub.broadcast(Event { id: 0x2b, body });
@@ -11903,6 +11929,39 @@ fn main() -> io::Result<()> {
                 gravity_world.set_raining(weather.0);
                 gravity_world.set_thundering(weather.1);
                 gravity_world.set_day_time(furnace_clock.day_time());
+                // Weather strike (docs/65): thunder drops one deterministic
+                // bolt every 600 world ticks onto a loaded spawn-region
+                // column, announced as the exact 1.7.10 0x2C Spawn Global
+                // Entity. Fire only lands on flammable surfaces with air
+                // above; the bolt id comes from the negative range no
+                // entity store allocates. Overworld only, matching the
+                // snow/ice observation gate above.
+                let storm_seed = if weather.1 && tick_dimension == dimensions::Dimension::Overworld
+                {
+                    gravity_world.natural_seed()
+                } else {
+                    None
+                };
+                if let Some(storm_seed) = storm_seed {
+                    let storm_phase = gravity_world.clock_phase();
+                    match lightning::strike(
+                        &mut gravity_world,
+                        &furnace_world_path,
+                        storm_seed,
+                        storm_phase,
+                        thunder_began,
+                        &mut storm,
+                    ) {
+                        Ok(Some(hit)) => {
+                            furnace_hub.broadcast(hit.bolt);
+                            for (x, y, z) in hit.ignited {
+                                furnace_hub.broadcast(block_change_event(&gravity_world, x, y, z));
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => eprintln!("LIGHTNING STRIKE STORAGE ERROR: {error}"),
+                    }
+                }
                 // A1/A3: command block executions are collected across the
                 // catch-up steps and run once the world lock is released.
                 let mut command_block_firings: Vec<(i32, i32, i32)> = Vec::new();

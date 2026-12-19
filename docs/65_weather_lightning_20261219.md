@@ -1,0 +1,93 @@
+# 65. 雷雨の落雷 (0x2C) と /toggledownfall (2026-12-19)
+
+## 1. 背景 — 天気スタックの実況状態
+
+本 PR 以前に既に実装済みだったもの (台帳確認で実測):
+
+- `clock.rs`: 決定論的天気状態機 (override 0=auto/1=clear/2=rain/3=thunder、
+  auto は `day % 7 ∈ {2,3}` 雨・`day % 3==` の thunder 位相。override は
+  クロックファイル byte 36 でクラッシュ跨ぎ永続)
+- S2C 0x2B ChangeGameState: join 時送信 + live tick が状態変化を検知して
+  reason 1/2 (雨開始/停止)・7 (rain level)・8 (thunder level) を配信
+- World 側効果: 冷涼バイオームの雪層堆積・水面 freezing・雨による火消し
+  (`world/ecology.rs`・`world/special.rs`、live tick が毎バッチ
+  `set_raining/set_thundering` を同期済み)
+- `/weather` (chat=level 2 / console、`query`/`set`)
+
+残っていたギャップが本 PR の対象: **(a) 雷雨の視認できる落雷が皆無、
+(b) vanilla の既存コマンド名 `/toggledownfall` が無い**。
+
+## 2. 落雷 — `lightning.rs`
+
+- **発火条件**: 雷雨 (`weather.1`) の間、overworld のみ (雪氷観測ゲートと
+  同一方針)、自然 seed を持つワールドで、ワールドティックあたり
+  `(tick + seed) % 600 == 0` → **30 秒に 1 落**。加えて **雷雨開始tick は
+  必ず 1 落** (`storm_onset`)。嵐の幕開けに雷が落ちる挙動で、live の
+  wire テストも 30 秒待ちなしで決定論的に書ける。
+- **位置**: seed と tick からのみ決定 (SplitMix64 mix。リアルタイム/RNG
+  エントロピー皆無 → 再起動で同一の嵐を再生)。spawn からチェビシェフ
+  ±64 ブロック (view distance 5 chunk の内側なのでスポーン付近のプレーヤー
+  に必ず視認される)。カラムの地表は `World::surface_height_at`。
+- **ワイヤ (1.7.10 正確)**: S2C 0x2C Spawn Global Entity =
+  `Int entity id (BE) + Byte type`、type 1 = lightning bolt。1.7.10 クライ
+  アントは global entity を描画し雷音を再生後、自律的に破棄する (後続
+  packet 不要)。
+- **ID**: 全エンジンストア (player 小正数 / mob・arrow・orb 正数 / drop
+  1,000,000,001〜) が正範囲のみを割当てるため、落雷 ID は **負範囲**
+  (`i32::MIN` からの単調割当) を使用 — 生存中の衝突があり得ない。
+- **着火**: 地表が燃焼表 {5 planks, 17 log, 18 leaves, 35 wool, 46 TNT,
+  47 bookshelf, 170 hay, 171 carpet} で直上が空気の場合のみ、その直上へ
+  fire 51 (meta 0) を `update_and_save` (通常ジャーナル経路 = 永続)し、
+  既存の 0x23 block update で配信。雨による消火は既存パイプラインが処理。
+
+### 明記された逸脱 (docs/59 と同じ「検証できない数字は自分で固定」方針)
+
+- 600 tick の間隔・±64 の半径・燃焼表は**本サーバーの固定ゲームプレイ値**。
+  `World.updateWeather` の正確な確率/範囲/燃焼伝搬表は復元ソースが
+  リポジトリに無いため再現主張しない。プロトコル・永続化層は 1.7.10 正確。
+- 落雷は**エンティティへダメージを与えず**クリーパーの帯電もしない
+  (damage-origin 設計のレビューが必要 — 追跡後続)。
+- 火の伝搬 (隣接燃焼) はエンジンに既存の火エンジンが無い為そのま
+  ま (着火点のみ。既存の雨消火は効く)。
+
+## 3. `/toggledownfall`
+
+- chat (operator level 2 — `/weather` と同格) と console の両方に追加し、`command_completion::LEVEL_2` / `/help` (`COMMAND_GUIDE`)・`docs/34` も同期。
+- `clock::toggle_downfall()` が共通状態遷移（降水があれば clear、無ければ rain）を提供し、既存の
+  `weather_packets()` をハブへブロードキャスト (console 側は `/weather set`
+  と同じく `save_ticks` で即時永続)。状態機の所有権は clock のまま。
+  thunder 中に実行 → clear (vanilla と同じ「雨を消す」挙動)。
+
+## 4. テスト
+
+- `cadence_fires_deterministically_once_per_half_minute` — 3000tick 中に
+  600 間隔でちょうど 5 落、同一 (seed,tick) は同一スケジュールを再生し、
+  別 seed は位相がずれる。
+- `storm_onset_opens_with_a_bolt_off_cadence` — 雷雨開始 tick は cadence
+  外でも必ず落ち、直後の通常 tick は静か。
+- `bolt_packet_matches_1_7_10_spawn_global_entity` — 0x2C、
+  `[-2147483648 BE, 1]` のバイト列と負 ID 単調割当。
+- `strike_ignites_flammable_surfaces_only` — 板材地表+直上空気 → fire 51 が
+  永続保存される/石材地表は着火せず bolt のみ。
+- `toggledownfall_flips_rain_and_clears_thunder` (`clock`) / `command_completion` `/tog` 補完・権限分離 / `native_1710_toggledownfall_and_thunder_lightning_bolt` (`protocol5_e2e`: `IRW3` シード世界で `/weather thunder` -> `0x2B`＋`0x2C` 負 ID 落雷 -> `/toggledownfall` 停止・再開)。
+- 既存の天気回帰 (clock 永続・スノー/フリーズ・雨消火・0x2B 送信経路)
+  は不変で緑。
+
+## 5. 品質ゲート (ローカル。Actions Rust CI は方針上未実行)
+
+| ゲート | 結果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | **PASS** (exit 0) |
+| `cargo clippy --workspace --all-targets -- -D warnings` | **PASS** (exit 0) |
+| `cargo test --workspace --all-targets` | **PASS** (`1658 passed, 0 failed` / `94 suites`, `1 ignored`) |
+| `cargo build --release -p vanilla-server -p legacy-status-server` | **PASS** (exit 0) |
+| `tools/test_language_policy.py` | **PASS** (2 tests OK) |
+| 実機 (#573) | **NOT_RUN** |
+
+## 6. 運用メモ — worktree 分離
+
+本 PR の実装中に並行エージェントが `track-impl-all` worktree へ C4c
+(hanging entity) の WIP を同時投入し同一ツリーが編譯不能化したため、
+本作業は専用 worktree `weather-lightning` へ分離して検証した。相手の
+未コミット WIP は破壊せず stash@{0} と `%TEMP%\foreign-hanging-wip-20261219.patch`
+に二重保存してある。

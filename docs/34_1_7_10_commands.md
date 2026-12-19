@@ -16,7 +16,7 @@ Private messages are delivered to the target only (and echoed to the sender).
 
 **Verified OP only (online-mode):**
 - Level 2+: `/time set <ticks|day|night>`, `/time add <ticks>`, `/time query daytime`,
-  `/weather <clear|rain|thunder>`, legacy `/weather set <...>`,
+  `/weather <clear|rain|thunder>`, legacy `/weather set <...>`, `/toggledownfall`,
   `/tp <x> <y> <z>`, `/tp <player> <x> <y> <z>` (also `/teleport`),
   `/gamemode <survival|creative|0|1> [player]`,
   `/give <player> <item|numeric-id> [amount=1] [data=0]`
@@ -37,7 +37,7 @@ Offline-mode usernames are unverified and **cannot run OP commands**, even if
 
 Console commands are prefixed by `/` and include `/help`, `/list`, `/say`, `/me`,
 `/tell`, `/msg`, `/w`, `/give`, `/tp`, `/teleport`,
-`/gamemode`, `/difficulty`, `/gamerule`, `/time`, `/weather`,
+`/gamemode`, `/difficulty`, `/gamerule`, `/time`, `/weather`, `/toggledownfall`,
 `/scoreboard`, `/save`, `/op`, `/deop`, `/kick`, `/ban`,
 `/pardon`, `/whitelist`, `/permission`, and `/stop`, with existing
 server-specific subsets for the larger admin commands.

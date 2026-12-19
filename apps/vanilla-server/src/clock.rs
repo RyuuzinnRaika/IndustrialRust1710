@@ -224,6 +224,14 @@ impl Clock {
         self.weather_override.store(value, Ordering::Release);
         Ok(())
     }
+    /// Flip precipitation (`rain` <-> `clear`; thunder clears to `clear`),
+    /// sharing the same state transition rule across chat and console handlers.
+    pub fn toggle_downfall(&self) -> &'static str {
+        let (raining, _) = self.weather();
+        let (code, name) = if raining { (1, "clear") } else { (2, "rain") };
+        self.weather_override.store(code, Ordering::Release);
+        name
+    }
     /// Move the shared daylight clock to morning after a completed sleep.
     pub fn skip_to_morning(&self) {
         let day = self.day_time() as u64;
@@ -399,5 +407,20 @@ mod tests {
         assert_eq!(missed_tick_deadlines(Duration::from_millis(49)), 0);
         assert_eq!(missed_tick_deadlines(Duration::from_millis(50)), 1);
         assert_eq!(missed_tick_deadlines(Duration::from_secs(672)), 13_440);
+    }
+
+    #[test]
+    fn toggledownfall_flips_rain_and_clears_thunder() {
+        let (clock, handle) = Clock::start_at(0);
+        clock.set_weather("clear").unwrap();
+        assert_eq!(clock.toggle_downfall(), "rain");
+        assert_eq!(clock.weather(), (true, false));
+        assert_eq!(clock.toggle_downfall(), "clear");
+        assert_eq!(clock.weather(), (false, false));
+        clock.set_weather("thunder").unwrap();
+        assert_eq!(clock.toggle_downfall(), "clear");
+        assert_eq!(clock.weather(), (false, false));
+        clock.stop();
+        handle.join().unwrap();
     }
 }
