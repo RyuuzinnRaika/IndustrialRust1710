@@ -4054,18 +4054,26 @@ impl Mobs {
     /// and a per-village cooldown, and rolls roughly 1/700 before creating
     /// at most one golem per village. This server generates fixed village
     /// footprints (`worldgen::village_center`) but keeps no villager
-    /// population or door registry, so the approximation is: every 600
+    /// population registry, so the approximation is: every 600
     /// simulated ticks, for each in-world player standing inside a village
     /// footprint column (which by construction places them within ~32 blocks
-    /// of that footprint's centre), on non-peaceful difficulty and with no
-    /// live Iron Golem inside the scan radius, take one deterministic
+    /// of that footprint's centre), on non-peaceful difficulty, with at least
+    /// one intact generated house door in the live world and no live Iron
+    /// Golem inside the scan radius, take one deterministic
     /// 1-in-700 roll keyed on (seed, village centre, attempt window). A
     /// success inserts exactly one golem at the village ground near the
     /// centre through the ordinary `insert` path (0x0F spawn broadcast).
     ///
-    /// Known deviations: no villager/door requirement; the proximity scan
-    /// replaces vanilla's registry slot, so a golem pushed or led beyond the
-    /// scan radius can eventually be replaced; and attempts key on the
+    /// The door gate mirrors the 1.7.10 village definition: a Village is
+    /// built from its registered doors, so a footprint whose two generated
+    /// house doors have all been broken or replaced is not a village and
+    /// rolls nothing (`worldgen::village_live_house_doors` reads the live
+    /// world including player edits; either complete door pair counts, and
+    /// the open/closed state is allowed exactly like vanilla).
+    ///
+    /// Known deviations: no villager population requirement; the proximity
+    /// scan replaces vanilla's registry slot, so a golem pushed or led beyond
+    /// the scan radius can eventually be replaced; and attempts key on the
     /// 600-tick window instead of a persisted registry clock (the proximity
     /// scan keeps restarts duplicate-free). Java golems sit outside the
     /// hostile/passive natural mob caps (see `Kind::counts_toward_natural_cap`),
@@ -4113,6 +4121,18 @@ impl Mobs {
             let Some((cx, base, cz)) = crate::worldgen::village_center(seed, x, z) else {
                 continue;
             };
+            // 1.7.10 villages are door-defined: a Village is built from its
+            // registered doors, so a footprint whose two generated house
+            // doors have all been broken or replaced is not a village and
+            // gets no golem roll. Either intact pair (lower half plus its
+            // upper half, any open/closed state) satisfies the gate.
+            let doors_live = crate::worldgen::village_live_house_doors(seed, x, z, |bx, by, bz| {
+                world.get(bx, by, bz)
+            })
+            .is_some_and(|doors| doors.iter().any(|door| door.is_some()));
+            if !doors_live {
+                continue;
+            }
             let centre_x = f64::from(cx) + 0.5;
             let centre_z = f64::from(cz) + 0.5;
             if self.entities.values().any(|mob| {
@@ -13384,6 +13404,77 @@ mod tests {
         assert_eq!(golems.len(), 1);
         assert_eq!(golems[0].position, expected);
         assert_eq!(golems[0].health, Kind::IronGolem.health());
+    }
+
+    #[test]
+    fn broken_village_doors_block_the_golem_roll_until_rebuilt() {
+        // 1.7.10 villages are door-defined: a Village is built from its
+        // registered doors, so the golem pass requires at least one intact
+        // generated house door in the live world (player edits included).
+        let seed = 42;
+        let mut world = World::expanded(seed, crate::dimensions::Dimension::Overworld);
+        let (cx, base, cz) = golem_village_for(seed);
+        let windows = passing_golem_windows(seed, cx, cz, 8);
+        let player = PlayerPosition {
+            x: f64::from(cx) + 0.5,
+            y: f64::from(base) + 1.0,
+            z: f64::from(cz) + 0.5,
+        };
+        // The generated village ships intact doors, so the first passing
+        // window still spawns through the ordinary insert path.
+        let mut mobs = Mobs::new_with_difficulty(&world, true, 2);
+        let mut first = Vec::new();
+        mobs.spawn_village_golems(
+            windows[0] * VILLAGE_GOLEM_ATTEMPT_INTERVAL,
+            &world,
+            &[player],
+            &mut first,
+        );
+        assert_eq!(first.len(), 1, "intact doors keep the roll alive");
+        assert!(mobs
+            .entities
+            .values()
+            .any(|mob| mob.kind == Kind::IronGolem));
+
+        // Break every generated house door half. The footprint is then not
+        // a village: further passing windows must roll nothing at all.
+        let doors = crate::worldgen::village_house_doors(seed, cx, cz)
+            .expect("doors for the village centre column");
+        for [dx, dy, dz] in doors {
+            world.import_block(dx, dy, dz, 0).unwrap();
+            world.import_block(dx, dy + 1, dz, 0).unwrap();
+        }
+        mobs.entities.retain(|_, mob| mob.kind != Kind::IronGolem);
+        let mut broken = Vec::new();
+        mobs.spawn_village_golems(
+            windows[1] * VILLAGE_GOLEM_ATTEMPT_INTERVAL,
+            &world,
+            &[player],
+            &mut broken,
+        );
+        assert!(broken.is_empty(), "a doorless footprint gets no golem");
+        assert!(mobs.entities.is_empty());
+
+        // One rebuilt complete door pair (lower half plus upper half) is
+        // enough to make the footprint a village again.
+        let [dx, dy, dz] = doors[0];
+        world.import_block(dx, dy, dz, 64 << 4).unwrap();
+        world.import_block(dx, dy + 1, dz, (64 << 4) | 8).unwrap();
+        let rebuilt = windows[2..].iter().any(|window| {
+            let mut events = Vec::new();
+            mobs.spawn_village_golems(
+                window * VILLAGE_GOLEM_ATTEMPT_INTERVAL,
+                &world,
+                &[player],
+                &mut events,
+            );
+            !events.is_empty()
+        });
+        assert!(rebuilt, "one rebuilt door pair restores the village");
+        assert!(mobs
+            .entities
+            .values()
+            .any(|mob| mob.kind == Kind::IronGolem));
     }
 
     #[test]

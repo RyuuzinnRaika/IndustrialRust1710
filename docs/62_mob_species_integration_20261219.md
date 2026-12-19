@@ -100,3 +100,33 @@ Phase 2 に計上したが、実測は以下のとおり **4 つともマーカ�
   (Spawn Mob 0x0f / Spawn Object 0x0e のみ) ことの回帰確認
 - GitHub Actions Rust CI: ポリシーにより不使用 (GIT-005: ローカル記録で代替)
 - リアルクライアント受け入れ: NOT_RUN (E42 は OPERATOR ゲート維持)
+
+## 7. 続き — 村 golem のドアゲート配線 (`worldgen::village_live_house_doors`)
+
+同セッションの後続コミット (`p2b-golem-door-gate`)。`worldgen.rs` の
+`#[allow(dead_code)] // Live world callers are not yet wired to villager AI.`
+が付いていた `village_live_house_doors` は、`spawn_village_golems` の doc
+comment が自ら「Known deviations: **no villager/door requirement**」と記録して
+いたギャップの検証ヘルパーだった。
+
+- **vanilla 根拠**: 1.7.10 の Village/VillageCollection は登録済みドア
+  (`TileEntityDoor` → `VillageDoorInfo`) から構築される**ドア定義の村**であり、
+  ドアの無い集合は村として成立しない。golem 生成試行は村に対して行われる
+  (1.7.10 Village の 600 tick / 1-in-700 近似は §3 既有の実装記録)。
+- **配線**: `spawn_village_golems` は footprint 判定直後、live world
+  (プレイヤー編集込み) を読む `village_live_house_doors` で**生成家ドア 2 個の
+  うち少なくとも 1 組の完全な対** (下半分 + 上半分、開閉状態は問わない —
+  vanilla の bit 3  semantics) を要求。全ドア破損時の footprint は golem
+  roll を引かない。deviation のうち**村人人口要求は未実装のまま** (doc
+  comment 更新済み)。
+- テスト `broken_village_doors_block_the_golem_roll_until_rebuilt`: 生成直後
+  (ドア完好) は窓 0 で召喚 → 全ドア `import_block(0)` 後は窓 1 で roll 空 →
+  1 組復元 (`64<<4` + `(64<<4)|8`) で後続窓に召喚復活。既存 golem/village
+  テスト 9+48 件は全て不変 PASS。
+- ゲート (このコミット): fmt 0 / clippy 0 /
+  `cargo test --workspace --all-targets` 0 (rebase 後 1651 passed、初回実行の
+  `world::tests::e46_creates_missing_chunk_...` PermissionDenied は本ユニット
+  非接触の Windows ファイルロック flake — 単体 3 回連続 PASS 確認後、全体
+  再実行で green) / release 0 / 言語ポリシー OK /
+  マトリクス 38 checks 38 PASS・spec_deviation 1 (command-block nonop のみ)・
+  `protocol5.range` は表内。

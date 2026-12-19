@@ -490,8 +490,9 @@ pub fn village_house_doors(seed: u64, x: i32, z: i32) -> Option<[[i32; 3]; 2]> {
 /// door needs a lower half (metadata bit 3 clear) and an upper half (bit 3 set).
 /// The remaining metadata bits may change when the door opens or its hinge
 /// changes. Missing or replaced halves are excluded independently.
-/// This is a geometry/validation helper; villager AI integration is pending.
-#[allow(dead_code)] // Live world callers are not yet wired to villager AI.
+/// The village Iron Golem pass (`Mobs::spawn_village_golems`) calls this to
+/// enforce the 1.7.10 door-defined village; further villager-AI callers
+/// remain a follow-up.
 pub fn village_live_house_doors(
     seed: u64,
     x: i32,
