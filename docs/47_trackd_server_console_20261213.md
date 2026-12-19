@@ -58,7 +58,8 @@ Linux 対応。
 
 1. 各行のタイムスタンプは C# の壁時計ではなく**サーバ起動からの経過時間**
    `[h:mm:ss]`（日時依存クレートを追加しない方針）。装飾的差異とみなす。
-2. C# のワーキングセット・スパークライン（160 サンプルのグラフ）は未実装。
+2. ~~C# のワーキングセット・スパークライン（160 サンプルのグラフ）は未実装~~
+   → **2026-12-19 実装済み**（下記「スパークライン追補」）。
 3. TUI は WinForms ではなく文字 UI。見出し・ペイン分割・状態欄は対応配置。
 4. 「Avg tick: not available」は C# 同様、サーバが平均ティックを出力しない
    ためプレースホルダのまま。
@@ -108,3 +109,28 @@ cargo clippy -p server-console --target x86_64-unknown-linux-musl --all-targets 
 3. 旧実装（`ServerGui.cs` / `maintenance_supervisor.py` /
    `prune_merged_pr_branches.py`）の削除は管理者承認があるまで保留。
 4. #573 実クライアント受け入れと併せて、コンソール経由の join/left 表示を実環境で確認。
+
+## スパークライン追補（2026-12-19）
+
+C# GUI のワーキングセット・スパークライン（160 サンプル）をテキスト版で
+実装。簡略化リスト §2 は解消済み。
+
+- `Sparkline`: 160 サンプルのリングバッファ。sampler スレッドが毎秒の
+  working-set サンプルを push（Windows/Linux 共通、サンプラ自体は既存）。
+- 描画は 8 水準 Unicode ブロック `▁▂▃▄▅▆▇█`。ウィンドウ内の自最小〜最大で
+  スケール（平坦時は基準線 `▁`）。左ペイン幅に収まらない場合は**直近の
+  履歴**を見せる（`render(width)` が末尾幅分を返す）。
+- ヘッダの `Memory: N MiB` 直下に 1 行追加。サンプル 0 件では行自体を出さない。
+- テスト 4 件追加（リング上限 160・スケーリング・幅クランプで直近保持・
+  フレーム描画にブロックが現れる）。`server-console` 17 passed。
+
+### ゲート（この追補のみ。2026-12-13 の表は不変）
+
+| ゲート | 結果 |
+| --- | --- |
+| `cargo fmt --all -- --check` | PASS |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS |
+| `cargo clippy -p server-console --target x86_64-unknown-linux-musl --all-targets -- -D warnings` | PASS |
+| `cargo test -p server-console` | **PASS** (17 passed / 0 failed) |
+| `cargo test --workspace --all-targets` | **PASS** (94 suites・1671 passed・0 failed・exit 0) |
+| TUI 実機表示 | **NOT_RUN**（§残作業 1 と同一ゲート） |

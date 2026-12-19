@@ -33,6 +33,8 @@
 | #1409 | save_state shim 退役 (dead-code sweep) | G | docs/64 |
 | e165386f* | **雷雨落雷 0x2C + /toggledownfall** | C/天気 | docs/65 |
 | e12421ec* | **C4c** hanging (絵・額縁) 往復 | E41–E50 | docs/66 |
+| #1410 | 週期完了台帳 (本 docs) | 台帳 | docs/67 |
+| #1411 | console ワーキングセット・スパークライン (160 部リング) | F/ops | docs/47 追補 |
 
 \* 2 件は PR レコードなしの direct main push (管理上の異常 — §7)。
 

@@ -212,6 +212,49 @@ struct Stats {
     cpu_percent: f64,
 }
 
+/// The C# GUI draws a 160-sample working-set sparkline (docs/47 listed it
+/// as the one unimplemented element); this is the text-mode equivalent:
+/// a bounded ring of the latest samples rendered as 8-level blocks, scaled
+/// between the window's own min and max.
+const SPARK_CAPACITY: usize = 160;
+const SPARK_BLOCKS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+#[derive(Default)]
+struct Sparkline {
+    samples: VecDeque<u64>,
+}
+
+impl Sparkline {
+    fn push(&mut self, value: u64) {
+        if self.samples.len() >= SPARK_CAPACITY {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(value);
+    }
+
+    /// Blocks for the latest `width` samples (a narrower window shows the
+    /// most recent history), empty when nothing was sampled yet.
+    fn render(&self, width: usize) -> String {
+        if self.samples.is_empty() || width == 0 {
+            return String::new();
+        }
+        let min = self.samples.iter().min().copied().unwrap_or(0);
+        let max = self.samples.iter().max().copied().unwrap_or(0);
+        let blocks: Vec<char> = self
+            .samples
+            .iter()
+            .map(|&value| {
+                if min == max {
+                    return SPARK_BLOCKS[0];
+                }
+                let level = ((value - min) as u128 * 7 / (max - min) as u128) as usize;
+                SPARK_BLOCKS[level.min(7)]
+            })
+            .collect();
+        blocks.into_iter().rev().take(width).rev().collect()
+    }
+}
+
 /// Per-core CPU percentage between two samples, clamped at zero — the C#
 /// formula: busy ms / wall ms / cores * 100.
 fn cpu_percent(prev_busy: Duration, prev_at: Instant, busy: Duration, at: Instant) -> f64 {
@@ -472,6 +515,7 @@ struct Engine {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     queue: Arc<Mutex<VecDeque<String>>>,
     stats: Arc<Mutex<Option<Stats>>>,
+    spark: Arc<Mutex<Sparkline>>,
     stop_signal: Arc<AtomicBool>,
 }
 
@@ -515,8 +559,10 @@ impl Engine {
         pump_stream(BufReader::new(stderr), Arc::clone(&queue));
         let pid = child.id();
         let stats = Arc::new(Mutex::new(None));
+        let spark = Arc::new(Mutex::new(Sparkline::default()));
         {
             let stats = Arc::clone(&stats);
+            let spark = Arc::clone(&spark);
             thread::spawn(move || {
                 let mut previous: Option<(Duration, Instant)> = None;
                 loop {
@@ -536,6 +582,7 @@ impl Engine {
                         threads: metrics.threads,
                         cpu_percent,
                     });
+                    spark.lock().expect("spark mutex").push(metrics.working_set);
                 }
             });
         }
@@ -544,6 +591,7 @@ impl Engine {
             stdin,
             queue,
             stats,
+            spark,
             stop_signal: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -725,7 +773,15 @@ fn tui_loop(engine: &Engine, session: &mut Session, screen: &mut impl Write) -> 
             let _ = engine.send_command("/stop");
         }
         let stats = *engine.stats.lock().expect("stats mutex");
-        render(screen, session, stats, started, &input, scrollback)?;
+        render(
+            screen,
+            session,
+            stats,
+            &engine.spark,
+            started,
+            &input,
+            scrollback,
+        )?;
         if session.exit_code.is_some() {
             // Server finished: only a quit key leaves, exit code propagates.
             if let Ok(Event::Key(key)) = event::read() {
@@ -796,6 +852,7 @@ fn render(
     screen: &mut impl Write,
     session: &Session,
     stats: Option<Stats>,
+    spark: &Arc<Mutex<Sparkline>>,
     started: Instant,
     input: &str,
     scrollback: usize,
@@ -808,15 +865,27 @@ fn render(
     let left_width = (cols / 3).clamp(20, 34);
     let right_width = cols - left_width - 3;
 
+    let graph = spark.lock().expect("spark mutex").render(left_width);
     let stats_lines = match stats {
-        Some(stats) => vec![
-            "Stats".to_owned(),
-            format!("Memory: {} MiB", stats.working_set / (1024 * 1024)),
-            format!("Threads: {}", stats.threads),
-            format!("CPU: {:.1}% (all cores)", stats.cpu_percent),
-            "Avg tick: not available".to_owned(),
-            format!("Players: {}/8", session.players.len()),
-        ],
+        Some(stats) => {
+            let mut lines = vec![
+                "Stats".to_owned(),
+                format!("Memory: {} MiB", stats.working_set / (1024 * 1024)),
+            ];
+            if !graph.is_empty() {
+                lines.push(graph);
+            }
+            lines.extend(
+                [
+                    format!("Threads: {}", stats.threads),
+                    format!("CPU: {:.1}% (all cores)", stats.cpu_percent),
+                    "Avg tick: not available".to_owned(),
+                    format!("Players: {}/8", session.players.len()),
+                ]
+                .map(String::from),
+            );
+            lines
+        }
         None => vec![
             "Stats".to_owned(),
             "Memory: waiting for server".to_owned(),
@@ -1096,6 +1165,7 @@ mod tests {
             &mut out,
             &session,
             Some(Stats::default()),
+            &Arc::new(Mutex::new(Sparkline::default())),
             Instant::now(),
             "say hi",
             7,
@@ -1116,5 +1186,66 @@ mod tests {
             let body: String = row.chars().take_while(|c| *c != '\x1b').collect();
             assert!(body.chars().count() >= 40, "row too short: {body:?}");
         }
+    }
+
+    #[test]
+    fn sparkline_ring_keeps_only_the_latest_160_samples() {
+        let mut spark = Sparkline::default();
+        assert_eq!(spark.render(40), "");
+        for value in 1..=200_u64 {
+            spark.push(value * 1_024);
+        }
+        let graph = spark.render(200);
+        assert_eq!(graph.chars().count(), SPARK_CAPACITY);
+        // Oldest surviving sample is the minimum, newest the maximum.
+        assert!(graph.starts_with(SPARK_BLOCKS[0]));
+        assert!(graph.ends_with(SPARK_BLOCKS[7]));
+    }
+
+    #[test]
+    fn sparkline_scales_between_the_windows_own_min_and_max() {
+        let mut spark = Sparkline::default();
+        for value in [100_u64, 150, 200] {
+            spark.push(value);
+        }
+        assert_eq!(spark.render(10), "▁▄█");
+        // A flat window draws the baseline block everywhere.
+        let mut flat = Sparkline::default();
+        for _ in 0..3 {
+            flat.push(77);
+        }
+        assert_eq!(flat.render(10), "▁▁▁");
+    }
+
+    #[test]
+    fn sparkline_narrow_windows_show_the_most_recent_history() {
+        let mut spark = Sparkline::default();
+        for value in [200_u64, 100, 150, 200] {
+            spark.push(value);
+        }
+        assert_eq!(spark.render(2), "▄█");
+        assert_eq!(spark.render(4), "█▁▄█");
+    }
+
+    #[test]
+    fn frame_draws_the_working_set_graph_once_samples_exist() {
+        let session = Session::default();
+        let spark = Arc::new(Mutex::new(Sparkline::default()));
+        for value in [10_u64, 20, 15] {
+            spark.lock().unwrap().push(value * 1_048_576);
+        }
+        let mut out: Vec<u8> = Vec::new();
+        render(
+            &mut out,
+            &session,
+            Some(Stats::default()),
+            &spark,
+            Instant::now(),
+            "",
+            0,
+        )
+        .unwrap();
+        let frame = String::from_utf8(out).unwrap();
+        assert!(frame.contains("▁"), "graph missing from frame");
     }
 }
