@@ -339,7 +339,7 @@ mod tests {
         let uuid = "00000000-0000-0000-0000-000000000001";
         let player = PlayerPosition::authenticated_location(&world, uuid).unwrap();
         PlayerPosition::default()
-            .save_state(&player, crate::vitals::Vitals::default())
+            .save_state_in_dimension(&player, crate::vitals::Vitals::default(), 0)
             .unwrap();
         assert_eq!(inspect(&root).unwrap().files, 2);
         for extension in [
@@ -370,7 +370,7 @@ mod tests {
         }
         let bad_name = player.with_file_name("BAD-uuid.dat");
         PlayerPosition::default()
-            .save_state(&bad_name, crate::vitals::Vitals::default())
+            .save_state_in_dimension(&bad_name, crate::vitals::Vitals::default(), 0)
             .unwrap();
         assert!(inspect(&root).is_err());
         fs::remove_file(bad_name).unwrap();
@@ -406,7 +406,7 @@ mod tests {
         let uuid = "d3a0a8b1-4753-4a66-b9c8-f4ac1234c9ca";
         let player = PlayerPosition::authenticated_location(&world, uuid).unwrap();
         PlayerPosition::default()
-            .save_state(&player, crate::vitals::Vitals::default())
+            .save_state_in_dimension(&player, crate::vitals::Vitals::default(), 0)
             .unwrap();
         assert_eq!(inspect(&root).unwrap().files, 2);
         fs::write(player.with_extension("gamemode"), b"1").unwrap();

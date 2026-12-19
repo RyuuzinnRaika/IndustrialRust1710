@@ -254,11 +254,6 @@ impl PlayerPosition {
         Ok((pos, vitals, nbt.dimension))
     }
 
-    #[allow(dead_code)] // Backward-compatible Overworld-only API for legacy callers/tests.
-    pub fn save_state(&self, path: &Path, vitals: Vitals) -> io::Result<()> {
-        self.save_state_in_dimension(path, vitals, 0)
-    }
-
     /// Produce the exact gzip-encoded player NBT used by normal saves.
     /// This allows one redo transaction to contain food/HP and an inventory
     /// debit without making either file visible before both are prepared.
@@ -476,7 +471,8 @@ mod tests {
             y: 65.0,
             z: 2.5,
         };
-        pos.save_state(&file, Vitals::default()).unwrap();
+        pos.save_state_in_dimension(&file, Vitals::default(), 0)
+            .unwrap();
         assert!(fs::read(&file).unwrap().starts_with(&[0x1f, 0x8b]));
         assert_eq!(PlayerPosition::load_state(&file).unwrap().0, pos);
         fs::write(&file, b"broken").unwrap();
@@ -492,7 +488,7 @@ mod tests {
         let file = parent.join("player.dat");
         let position = PlayerPosition::default();
         position
-            .save_state(
+            .save_state_in_dimension(
                 &file,
                 Vitals {
                     health: 7.0,
@@ -500,6 +496,7 @@ mod tests {
                     saturation: 2.0,
                     ..Vitals::default()
                 },
+                0,
             )
             .unwrap();
         assert_eq!(
@@ -515,31 +512,34 @@ mod tests {
             )
         );
         position
-            .save_state(
+            .save_state_in_dimension(
                 &file,
                 Vitals {
                     health: 0.0,
                     ..Vitals::default()
                 },
+                0,
             )
             .unwrap();
         assert_eq!(PlayerPosition::load_state(&file).unwrap().1.health, 0.0);
         assert!(position
-            .save_state(
+            .save_state_in_dimension(
                 &file,
                 Vitals {
                     health: f32::NAN,
                     ..Vitals::default()
-                }
+                },
+                0,
             )
             .is_err());
         assert!(position
-            .save_state(
+            .save_state_in_dimension(
                 &file,
                 Vitals {
                     health: 21.0,
                     ..Vitals::default()
-                }
+                },
+                0,
             )
             .is_err());
         fs::remove_dir_all(parent).unwrap();
@@ -556,7 +556,8 @@ mod tests {
         fs::write(&legacy, r#"{"version":1,"x":7.5,"y":66.0,"z":1.5}"#).unwrap();
         let pos = PlayerPosition::load_state(&file).unwrap().0;
         assert_eq!(pos.x, 7.5);
-        pos.save_state(&file, Vitals::default()).unwrap();
+        pos.save_state_in_dimension(&file, Vitals::default(), 0)
+            .unwrap();
         assert!(legacy.exists());
         assert_eq!(PlayerPosition::load_state(&file).unwrap().0, pos);
         fs::remove_dir_all(parent).unwrap();

@@ -561,7 +561,9 @@ mod tests {
             y: 65.0,
             z: 0.5,
         };
-        earlier.save_state(&player, Vitals::default()).unwrap();
+        earlier
+            .save_state_in_dimension(&player, Vitals::default(), 0)
+            .unwrap();
 
         // A real inventory operation consumed exactly one item, and a
         // subsequent logout updated position in the *same* redo generation.
