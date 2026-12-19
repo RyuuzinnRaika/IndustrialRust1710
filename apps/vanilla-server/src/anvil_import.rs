@@ -98,6 +98,8 @@ struct Restored {
     boats: Vec<crate::vehicles::StoredBoat>,
     carts: Vec<crate::minecarts::StoredCart>,
     mobs: Vec<crate::mobs::ImportedMob>,
+    arrows: Vec<crate::mobs::ImportedArrow>,
+    orbs: Vec<crate::mobs::ImportedOrb>,
 }
 
 fn reject(reason: impl std::fmt::Display) -> io::Error {
@@ -479,6 +481,28 @@ fn decode_chunk(
                 }
                 restored.mobs.push(*mob);
             }
+            crate::snapshot_entities::SnapshotEntity::Arrow(arrow) => {
+                // Track C4x-4 (docs/71): same shape as Mobs. Cross-category
+                // ID collisions (mobs / arrows / orbs share one Protocol 5
+                // space) are refused at publish, where the three adopt_*
+                // calls run against one live store in order.
+                if restored.arrows.len() + 1 > crate::mobs::ARROW_CAP {
+                    return Err(invalid("snapshot entities exceed the arrow cap"));
+                }
+                if restored.arrows.iter().any(|seen| seen.id() == arrow.id()) {
+                    return Err(invalid("duplicate snapshot arrow id"));
+                }
+                restored.arrows.push(arrow);
+            }
+            crate::snapshot_entities::SnapshotEntity::Orb(orb) => {
+                if restored.orbs.len() + 1 > crate::mobs::MAX_ORBS {
+                    return Err(invalid("snapshot entities exceed the XP-orb cap"));
+                }
+                if restored.orbs.iter().any(|seen| seen.id() == orb.id()) {
+                    return Err(invalid("duplicate snapshot orb id"));
+                }
+                restored.orbs.push(orb);
+            }
         }
     }
     if chunk.sections.len() > 16 {
@@ -728,7 +752,11 @@ fn publish_containers(destination: &Path, restored: &Restored, world: &World) ->
         write_sidecar(&Brewers::location(destination), &store.encoded()?)?;
         published += 1;
     }
-    if !restored.spawners.is_empty() || !restored.mobs.is_empty() {
+    if !restored.spawners.is_empty()
+        || !restored.mobs.is_empty()
+        || !restored.arrows.is_empty()
+        || !restored.orbs.is_empty()
+    {
         // Spawner overrides ride the mob snapshot: the server loads them at
         // startup and the exporter projects them back verbatim. A foreign
         // snapshot fails closed inside load_or_new (seed/dimension check).
@@ -740,13 +768,20 @@ fn publish_containers(destination: &Path, restored: &Restored, world: &World) ->
         // supporting-block contract (unlike boats, carts and hangings): a
         // stored row only has to sit inside the world bounds, which the
         // shared Mob::valid contract enforces, exactly like the store's own
-        // restart load.
+        // restart load. Track C4x-4 (docs/71): arrows and XP orbs publish in
+        // the same step against the same live store, so the three adopt_*
+        // calls also refuse cross-category ID collisions inside the shared
+        // space (a stored arrow may legally sit inside a block — stuck
+        // arrows are the norm in vanilla — and an orb has no block
+        // contract either, matching the store's own restart load).
         let path = destination.with_extension("mobs.json");
         let mut mobs = crate::mobs::Mobs::load_or_new(world, true, 1, &path)?;
         for (pos, spec) in &restored.spawners {
             mobs.set_spawner_spec(*pos, spec.clone())?;
         }
         mobs.adopt_imported(&restored.mobs)?;
+        mobs.adopt_imported_arrows(&restored.arrows)?;
+        mobs.adopt_imported_orbs(&restored.orbs)?;
         mobs.save(world)?;
         published += 1;
     }
@@ -2217,6 +2252,128 @@ mod tests {
         assert!(err.to_string().contains("identity invalid"), "{err}");
         assert!(restored.mobs.is_empty());
         fs::remove_file(&path).unwrap();
+    }
+
+    /// docs/71: arrows and XP orbs from the live `.mobs.json` (including a
+    /// second chunk column) project into the region `Entities` lists and
+    /// come back byte-identically through a full export + import. The
+    /// republished sidecar passes the store's own restart contract, and
+    /// `next_id` on the destination clears every adopted id.
+    #[test]
+    fn arrows_and_orbs_roundtrip_through_snapshot_entities() {
+        use crate::mobs::{test_imported_arrow, test_imported_orb, Mobs};
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-ao-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.irw");
+        let world = World::new();
+        let mut mobs =
+            Mobs::load_or_new(&world, true, 2, &src.with_extension("mobs.json")).unwrap();
+        // Arrows stuck in blocks are the normal persisted state: neither
+        // category has a supporting-block contract, exactly like the
+        // store's own restart load (docs/69 for Mobs, docs/71 here).
+        let arrows = [
+            test_imported_arrow(500_100, 3.5, 90.0, 4.5, [0.4, -0.1, 0.2]),
+            test_imported_arrow(500_101, 5.5, 90.0, 5.5, [0.0, 0.0, 0.0]),
+            test_imported_arrow(500_102, 20.5, 90.0, 20.5, [0.2, 0.2, 0.0]),
+        ];
+        assert_eq!(mobs.adopt_imported_arrows(&arrows).unwrap(), 3);
+        let orbs = [
+            test_imported_orb(500_200, 7.5, 90.0, 7.5, 5, 3),
+            test_imported_orb(500_201, 9.5, 90.0, 9.5, 120, 40),
+        ];
+        assert_eq!(mobs.adopt_imported_orbs(&orbs).unwrap(), 2);
+        mobs.save(&world).unwrap();
+        let source_arrows = mobs.export_arrow_rows().unwrap();
+        let source_orbs = mobs.export_orb_rows().unwrap();
+        assert_eq!(source_arrows.len(), 3);
+        assert_eq!(source_orbs.len(), 2);
+
+        let snap = root.join("snapshot");
+        export_with_storage(&world, &snap, &src).unwrap();
+        let target = root.join("recovered.irw");
+        let imported = import(&snap, &target);
+        assert!(imported.is_ok(), "import failed: {:?}", imported.err());
+
+        let recovered = World::load(&target).unwrap();
+        let loaded =
+            Mobs::load_or_new(&recovered, true, 2, &target.with_extension("mobs.json")).unwrap();
+        let restored_arrows = loaded.export_arrow_rows().unwrap();
+        let restored_orbs = loaded.export_orb_rows().unwrap();
+        assert_eq!(restored_arrows.len(), 3);
+        assert_eq!(restored_orbs.len(), 2);
+        for (before, after) in source_arrows.iter().zip(restored_arrows.iter()) {
+            assert_eq!(before.class, after.class);
+            assert_eq!(before.velocity, after.velocity);
+            assert_eq!(
+                before.envelope, after.envelope,
+                "the arrow row must come back byte-exact, flight state included"
+            );
+        }
+        for (before, after) in source_orbs.iter().zip(restored_orbs.iter()) {
+            assert_eq!(before.amount, after.amount);
+            assert_eq!(
+                before.envelope, after.envelope,
+                "the orb tuple must come back byte-exact, despawn age included"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// docs/71: forged arrow/orb rows are refused inside `decode_chunk` —
+    /// before any publish — so `Restored.arrows` / `Restored.orbs` stay
+    /// empty and the sidecar is never touched, exactly like Mobs in docs/69.
+    #[test]
+    fn forged_arrow_and_orb_rows_refuse_before_publish() {
+        use crate::mobs::{test_arrow_export_row, test_orb_export_row};
+        let reforge = |encoded: &fastnbt::Value, changes: Vec<(&str, fastnbt::Value)>| {
+            let fastnbt::Value::Compound(fields) = encoded else {
+                panic!("encoder must produce a compound")
+            };
+            let mut map = fields.clone();
+            for (key, value) in changes {
+                map.insert(key.to_string(), value);
+            }
+            fastnbt::Value::Compound(map)
+        };
+
+        // An expired arrow (the 100-tick despawn age smuggled back to life)
+        // refuses inside decode_chunk even though its projection agrees.
+        let row = test_arrow_export_row(500_100, 3.5, 90.0, 4.5, [0.4, -0.1, 0.2]);
+        let mut json: serde_json::Value = serde_json::from_str(&row.envelope).unwrap();
+        json["a"]["age"] = serde_json::Value::from(100_i64);
+        let forged = reforge(
+            &crate::snapshot_entities::encode_arrow(&row).unwrap(),
+            vec![(
+                "IRW1",
+                fastnbt::Value::String(serde_json::to_string(&json).unwrap()),
+            )],
+        );
+        let nbt = chunk_with_entities(0, 0, &[forged]);
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+        assert!(err.to_string().contains("identity invalid"), "{err}");
+        assert!(restored.arrows.is_empty());
+
+        // A vanilla projection whose Short `Value` disagrees with the
+        // envelope amount refuses too: the shown orb and the stored orb
+        // can never diverge.
+        let orb_row = test_orb_export_row(500_200, 3.5, 90.0, 4.5, 5, 3);
+        let mismatched = reforge(
+            &crate::snapshot_entities::encode_orb(&orb_row).unwrap(),
+            vec![("Value", fastnbt::Value::Short(6))],
+        );
+        let nbt = chunk_with_entities(0, 0, &[mismatched]);
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+        assert!(err.to_string().contains("Value disagrees"), "{err}");
+        assert!(restored.orbs.is_empty());
     }
 
     #[test]

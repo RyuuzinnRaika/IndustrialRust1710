@@ -21,7 +21,7 @@ const VANILLA_PASSIVE_CAP: usize = 10;
 // scales with the *union* of player-centred 17x17 chunk areas.
 const MAX_NATURAL_PER_CATEGORY: usize = 512;
 pub(crate) const MAX_LOADED_MOBS: usize = 1024;
-const ARROW_CAP: usize = 128;
+pub(crate) const ARROW_CAP: usize = 128;
 // Natural village Iron Golem approximation (see Mobs::spawn_village_golems):
 // one deterministic attempt per 600 simulated ticks (30 s) with a
 // 1-in-700-equivalent roll per (seed, village, attempt window).
@@ -138,14 +138,17 @@ impl Kind {
         }
     }
     /// The Java 1.7.10 `EntityList` registry name written into Anvil
-    /// `Entities` compound `id` tags (minecraft-data `data/pc/1.7`
-    /// entities.json, machine-checked in docs/62 §2.2). Distinct from the
-    /// protocol spawn packet's type id and from death messages: `EntityHorse`
-    /// not `Horse`, `VillagerGolem` not `IronGolem`, `LavaSlime` not
-    /// `MagmaCube`, `ZombiePigman` not `PigZombie`, `WitherBoss` not
-    /// `Wither`. The snapshot exporter projects exactly this name and the
-    /// importer cross-checks it against the envelope's species, so a forged
-    /// class label can never restore a different Mob than the one stored.
+    /// `Entities` compound `id` tags. Distinct from the protocol spawn
+    /// packet's type id and from death messages: `EntityHorse` not `Horse`,
+    /// `VillagerGolem` not `IronGolem`, `LavaSlime` not `MagmaCube`,
+    /// `PigZombie` not `ZombiePigman`, `WitherBoss` not `Wither`. The table
+    /// is machine-checked against the real 1.7.10 server jar's `EntityList`
+    /// constant pool in `nbt_id_names_match_the_1_7_10_entity_list`
+    /// (docs/71: an earlier revision claimed `ZombiePigman`, a
+    /// minecraft-data comment name that the 1.7.10 jar never registers).
+    /// The snapshot exporter projects exactly this name and the importer
+    /// cross-checks it against the envelope's species, so a forged class
+    /// label can never restore a different Mob than the one stored.
     pub(crate) fn nbt_id(self) -> &'static str {
         match self {
             Self::Zombie => "Zombie",
@@ -163,14 +166,16 @@ impl Kind {
             Self::Witch => "Witch",
             Self::Ghast => "Ghast",
             Self::Blaze => "Blaze",
-            Self::ZombiePigman => "ZombiePigman",
+            Self::ZombiePigman => "PigZombie",
             Self::MagmaCube => "LavaSlime",
             Self::Villager => "Villager",
             Self::IronGolem => "VillagerGolem",
             Self::EnderDragon => "EnderDragon",
             Self::Wither => "WitherBoss",
             Self::Wolf => "Wolf",
-            Self::Ocelot => "Ocelot",
+            // docs/71 §1 jar machine check: the jar registers `Ozelot`;
+            // `Ocelot` is the 1.8-era spelling never registered in 1.7.10.
+            Self::Ocelot => "Ozelot",
             // docs/70 species batch 2. The mooshroom registers as
             // `MushroomCow` and there is no `WitherSkeleton` EntityList
             // name: the wither skeleton is a Skeleton (its type rides the
@@ -1182,6 +1187,23 @@ impl ProjectileKind {
             _ => 0.0,
         }
     }
+    /// The Java 1.7.10 `EntityList` registry name of each projectile row the
+    /// arrow store can hold (docs/71), machine-checked against the real
+    /// 1.7.10 server jar's `EntityList` constant pool: the ghast's fireball
+    /// registers as `Fireball`, the blaze's as `SmallFireball`, and witch
+    /// potions as `ThrownPotion` — never the modern `SplashPotion`. The
+    /// snapshot exporter projects exactly this name and the importer
+    /// cross-checks it against the envelope's kind, so a GhastFireball
+    /// payload behind an `Arrow` label refuses.
+    pub(crate) fn nbt_id(self) -> &'static str {
+        match self {
+            Self::Arrow => "Arrow",
+            Self::WitchPotion => "ThrownPotion",
+            Self::GhastFireball => "Fireball",
+            Self::BlazeFireball => "SmallFireball",
+            Self::WitherSkull => "WitherSkull",
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 struct Arrow {
@@ -1206,6 +1228,19 @@ struct Arrow {
     reflected: bool,
 }
 impl Arrow {
+    /// The single persisted-arrow contract, shared by [`Mobs::load_or_new`]
+    /// and the Anvil `Entities` snapshot decoder (docs/71), exactly like
+    /// `Mob::valid`: finite in-bounds position, the 100-tick age bound the
+    /// arrow worker despawns at, and finite velocity inside 8 blocks/tick
+    /// (the fastest dispenser shot stays well under this).
+    fn valid(&self) -> bool {
+        self.position.is_valid()
+            && self.age < 100
+            && self
+                .velocity
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= 8.0)
+    }
     fn spawn(self) -> Event {
         let mut body = Vec::new();
         write_varint(self.id as u32, &mut body);
@@ -1397,6 +1432,187 @@ impl ImportedMob {
         self.0.id
     }
 }
+/// Row contract of one persisted XP orb `(position, amount, age)` (docs/71):
+/// the amount is never zero (an empty orb is deleted, never stored) and the
+/// position is finite and in bounds. The age is a despawn timer and rides
+/// the envelope unchecked, exactly like a Mob's AI timers.
+fn orb_row_ok(position: &PlayerPosition, amount: u16) -> bool {
+    amount != 0 && position.is_valid()
+}
+/// `IRW1` envelope payloads for the C4x-4 classes (docs/71). `a` is the
+/// exact `Arrow` serialization `.mobs.json` uses; `o` names the tuple
+/// fields the orb map stores so the envelope is self-describing.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArrowEnvelope {
+    v: u8,
+    k: String,
+    a: Arrow,
+}
+/// One persisted XP orb named for the envelope (the store keeps the bare
+/// tuple; naming cannot drift because export and import both derive from
+/// the same fields).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+struct OrbRow {
+    id: i32,
+    position: PlayerPosition,
+    amount: u16,
+    age: u64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrbEnvelope {
+    v: u8,
+    k: String,
+    o: OrbRow,
+}
+/// One persisted Arrow prepared for the Anvil `Entities` envelope (docs/71).
+pub(crate) struct ArrowExportRow {
+    pub(crate) class: &'static str,
+    pub(crate) position: PlayerPosition,
+    pub(crate) velocity: [f64; 3],
+    pub(crate) envelope: String,
+}
+/// One persisted XP orb prepared for the Anvil `Entities` envelope.
+pub(crate) struct OrbExportRow {
+    pub(crate) position: PlayerPosition,
+    pub(crate) amount: u16,
+    pub(crate) envelope: String,
+}
+/// Arrow / orb rows accepted by the snapshot decoders, opaque until the
+/// publish-time adopt re-runs the contract and the shared-ID-space rules.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImportedArrow(Arrow);
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImportedOrb(OrbRow);
+
+impl ImportedArrow {
+    pub(crate) fn id(self) -> i32 {
+        self.0.id
+    }
+}
+impl ImportedOrb {
+    pub(crate) fn id(self) -> i32 {
+        self.0.id
+    }
+}
+/// The 1.7.10 `EntityList` name of the XP-orb snapshot class (the Mob and
+/// projectile tables live on `Kind::nbt_id` / `ProjectileKind::nbt_id`).
+pub(crate) const XPORB_NBT_ID: &str = "XPOrb";
+/// Cap of the XP-orb category, shared by [`Mobs::load_or_new`] and the
+/// snapshot import (the arrow cap reuses the private `ARROW_CAP`).
+pub(crate) const MAX_ORBS: usize = 256;
+#[cfg(test)]
+fn test_arrow(id: i32, x: f64, y: f64, z: f64, velocity: [f64; 3]) -> Arrow {
+    Arrow {
+        id,
+        position: PlayerPosition { x, y, z },
+        velocity,
+        shooter: None,
+        shooter_kind: None,
+        hostile: false,
+        kind: ProjectileKind::Arrow,
+        age: 7,
+        damage: 2,
+        reflected: false,
+    }
+}
+#[cfg(test)]
+fn arrow_envelope_text(arrow: &Arrow) -> String {
+    serde_json::to_string(&ArrowEnvelope {
+        v: crate::snapshot_entities::ENVELOPE_VERSION,
+        k: "arrow".to_string(),
+        a: *arrow,
+    })
+    .unwrap()
+}
+#[cfg(test)]
+fn arrow_export_row_for(arrow: &Arrow) -> ArrowExportRow {
+    ArrowExportRow {
+        class: arrow.kind.nbt_id(),
+        position: arrow.position,
+        velocity: arrow.velocity,
+        envelope: arrow_envelope_text(arrow),
+    }
+}
+#[cfg(test)]
+fn test_orb_row(id: i32, x: f64, y: f64, z: f64, amount: u16, age: u64) -> OrbRow {
+    OrbRow {
+        id,
+        position: PlayerPosition { x, y, z },
+        amount,
+        age,
+    }
+}
+#[cfg(test)]
+fn orb_envelope_text(row: &OrbRow) -> String {
+    serde_json::to_string(&OrbEnvelope {
+        v: crate::snapshot_entities::ENVELOPE_VERSION,
+        k: "orb".to_string(),
+        o: *row,
+    })
+    .unwrap()
+}
+#[cfg(test)]
+fn orb_export_row_for(row: &OrbRow) -> OrbExportRow {
+    OrbExportRow {
+        position: row.position,
+        amount: row.amount,
+        envelope: orb_envelope_text(row),
+    }
+}
+#[cfg(test)]
+fn imported_arrow(arrow: Arrow) -> ImportedArrow {
+    ImportedArrow(arrow)
+}
+#[cfg(test)]
+fn imported_orb(row: OrbRow) -> ImportedOrb {
+    ImportedOrb(row)
+}
+// Crate-visible test constructors: only rows the snapshot contract already
+// makes public cross the module boundary, never the private Arrow/OrbRow.
+#[cfg(test)]
+pub(crate) fn test_arrow_export_row(
+    id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    velocity: [f64; 3],
+) -> ArrowExportRow {
+    arrow_export_row_for(&test_arrow(id, x, y, z, velocity))
+}
+#[cfg(test)]
+pub(crate) fn test_orb_export_row(
+    id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    amount: u16,
+    age: u64,
+) -> OrbExportRow {
+    orb_export_row_for(&test_orb_row(id, x, y, z, amount, age))
+}
+#[cfg(test)]
+pub(crate) fn test_imported_arrow(
+    id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    velocity: [f64; 3],
+) -> ImportedArrow {
+    ImportedArrow(test_arrow(id, x, y, z, velocity))
+}
+#[cfg(test)]
+pub(crate) fn test_imported_orb(
+    id: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    amount: u16,
+    age: u64,
+) -> ImportedOrb {
+    ImportedOrb(test_orb_row(id, x, y, z, amount, age))
+}
 /// Decode one snapshot Mob envelope (docs/69). Fail-closed on every
 /// divergence, exactly like `decode_drop`/`decode_hanging`/`decode_boat`:
 /// the shared store contract [`Mob::valid`], the Protocol 5 ID space
@@ -1483,6 +1699,174 @@ pub(crate) fn decode_snapshot_mob(
         _ => return Err(invalid("snapshot mob Health disagrees with its envelope")),
     }
     Ok(ImportedMob(mob))
+}
+/// Decode one snapshot Arrow envelope (docs/71). Same fail-closed shape as
+/// [`decode_snapshot_mob`]: shared row contract [`Arrow::valid`], the
+/// Protocol 5 ID space, chunk column, `Arrow` class label and the vanilla
+/// cross-checks. Arrows are the one snapshot class whose projection carries
+/// live motion — `Motion` must sit inside 0.05 of the stored velocity, so a
+/// tampered compound can never import an arrow flying differently than it
+/// is shown. `Rotation` stays the zero pair: the engine stores no arrow
+/// heading (1.7.10 derives it from motion).
+pub(crate) fn decode_snapshot_arrow(
+    chunk: (i32, i32),
+    value: &fastnbt::Value,
+) -> io::Result<ImportedArrow> {
+    let (fields, kind_name) = crate::snapshot_entities::envelope_of(value)?;
+    if kind_name != "arrow" {
+        return Err(invalid("snapshot entity is not an arrow"));
+    }
+    let payload = crate::snapshot_entities::envelope_text(fields)?;
+    let envelope: ArrowEnvelope =
+        serde_json::from_str(payload).map_err(|_| invalid("invalid snapshot entity envelope"))?;
+    if envelope.v != crate::snapshot_entities::ENVELOPE_VERSION || envelope.k != "arrow" {
+        return Err(invalid("unknown snapshot entity envelope"));
+    }
+    let arrow = envelope.a;
+    if arrow.id < BASE_ID || arrow.id >= 1_000_000 {
+        return Err(invalid("snapshot arrow id outside the shared id space"));
+    }
+    if !arrow.valid() {
+        return Err(invalid("snapshot arrow identity invalid"));
+    }
+    let at = (
+        (arrow.position.x.floor() as i32).div_euclid(16),
+        (arrow.position.z.floor() as i32).div_euclid(16),
+    );
+    if at != chunk {
+        return Err(invalid("snapshot arrow outside its chunk column"));
+    }
+    let expected_class = arrow.kind.nbt_id();
+    if !matches!(fields.get("id"), Some(fastnbt::Value::String(class)) if class == expected_class) {
+        return Err(invalid("snapshot arrow class disagrees with its envelope"));
+    }
+    let coordinates = match fields.get("Pos") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 3 => entries,
+        _ => return Err(invalid("snapshot arrow Pos must hold three doubles")),
+    };
+    for (index, coordinate) in coordinates.iter().enumerate() {
+        let fastnbt::Value::Double(seen) = coordinate else {
+            return Err(invalid("snapshot arrow Pos entries must be doubles"));
+        };
+        let exact = [arrow.position.x, arrow.position.y, arrow.position.z][index];
+        if (*seen - exact).abs() > 0.05 {
+            return Err(invalid("snapshot arrow Pos disagrees with its envelope"));
+        }
+    }
+    let motion = match fields.get("Motion") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 3 => entries,
+        _ => return Err(invalid("snapshot arrow Motion must hold three doubles")),
+    };
+    for (index, entry) in motion.iter().enumerate() {
+        let fastnbt::Value::Double(seen) = entry else {
+            return Err(invalid("snapshot arrow Motion entries must be doubles"));
+        };
+        if (*seen - arrow.velocity[index]).abs() > 0.05 {
+            return Err(invalid("snapshot arrow Motion disagrees with its envelope"));
+        }
+    }
+    let rotation = match fields.get("Rotation") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 2 => entries,
+        _ => return Err(invalid("snapshot arrow Rotation must hold two floats")),
+    };
+    for entry in rotation {
+        let fastnbt::Value::Float(seen) = entry else {
+            return Err(invalid("snapshot arrow Rotation entries must be floats"));
+        };
+        if f64::from(*seen).abs() > 0.05 {
+            return Err(invalid(
+                "snapshot arrow Rotation disagrees with its envelope",
+            ));
+        }
+    }
+    Ok(ImportedArrow(arrow))
+}
+/// Decode one snapshot XP-orb envelope (docs/71). Same fail-closed shape;
+/// the vanilla projection cross-checks `Value` as the 1.7.10 **Short** the
+/// decompiled `EntityXPOrb` writes (`setShort("Value", …)`), so a forged
+/// Short-typed amount that disagrees with the envelope refuses. `Age` is
+/// deliberately not projected: the store's u64 despawn timer is engine
+/// state, like a Mob's AI timers, and rides only in the envelope.
+pub(crate) fn decode_snapshot_orb(
+    chunk: (i32, i32),
+    value: &fastnbt::Value,
+) -> io::Result<ImportedOrb> {
+    let (fields, kind_name) = crate::snapshot_entities::envelope_of(value)?;
+    if kind_name != "orb" {
+        return Err(invalid("snapshot entity is not an experience orb"));
+    }
+    let payload = crate::snapshot_entities::envelope_text(fields)?;
+    let envelope: OrbEnvelope =
+        serde_json::from_str(payload).map_err(|_| invalid("invalid snapshot entity envelope"))?;
+    if envelope.v != crate::snapshot_entities::ENVELOPE_VERSION || envelope.k != "orb" {
+        return Err(invalid("unknown snapshot entity envelope"));
+    }
+    let row = envelope.o;
+    if row.id < BASE_ID || row.id >= 1_000_000 {
+        return Err(invalid("snapshot orb id outside the shared id space"));
+    }
+    if !orb_row_ok(&row.position, row.amount) {
+        return Err(invalid("snapshot orb identity invalid"));
+    }
+    // 1.7.10 writes the amount as a Short: an amount above i16::MAX cannot
+    // be projected faithfully, so the snapshot refuses it exactly like an
+    // oversized envelope (the live store may still hold such a merged orb).
+    if row.amount > i16::MAX as u16 {
+        return Err(invalid("snapshot orb amount exceeds the vanilla Short"));
+    }
+    let at = (
+        (row.position.x.floor() as i32).div_euclid(16),
+        (row.position.z.floor() as i32).div_euclid(16),
+    );
+    if at != chunk {
+        return Err(invalid("snapshot orb outside its chunk column"));
+    }
+    if !matches!(fields.get("id"), Some(fastnbt::Value::String(class)) if class == XPORB_NBT_ID) {
+        return Err(invalid("snapshot orb class disagrees with its envelope"));
+    }
+    let coordinates = match fields.get("Pos") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 3 => entries,
+        _ => return Err(invalid("snapshot orb Pos must hold three doubles")),
+    };
+    for (index, coordinate) in coordinates.iter().enumerate() {
+        let fastnbt::Value::Double(seen) = coordinate else {
+            return Err(invalid("snapshot orb Pos entries must be doubles"));
+        };
+        let exact = [row.position.x, row.position.y, row.position.z][index];
+        if (*seen - exact).abs() > 0.05 {
+            return Err(invalid("snapshot orb Pos disagrees with its envelope"));
+        }
+    }
+    let motion = match fields.get("Motion") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 3 => entries,
+        _ => return Err(invalid("snapshot orb Motion must hold three doubles")),
+    };
+    for entry in motion {
+        let fastnbt::Value::Double(seen) = entry else {
+            return Err(invalid("snapshot orb Motion entries must be doubles"));
+        };
+        if seen.abs() > 0.05 {
+            return Err(invalid("snapshot orb Motion disagrees with its envelope"));
+        }
+    }
+    let rotation = match fields.get("Rotation") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 2 => entries,
+        _ => return Err(invalid("snapshot orb Rotation must hold two floats")),
+    };
+    for entry in rotation {
+        let fastnbt::Value::Float(seen) = entry else {
+            return Err(invalid("snapshot orb Rotation entries must be floats"));
+        };
+        if f64::from(*seen).abs() > 0.05 {
+            return Err(invalid("snapshot orb Rotation disagrees with its envelope"));
+        }
+    }
+    match fields.get("Value") {
+        Some(fastnbt::Value::Short(seen))
+            if u16::try_from(*seen).is_ok_and(|seen| seen == row.amount) => {}
+        _ => return Err(invalid("snapshot orb Value disagrees with its envelope")),
+    }
+    Ok(ImportedOrb(row))
 }
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -2204,7 +2588,7 @@ impl Mobs {
                 })
                 || value.arrows.keys().any(|id| value.orbs.contains_key(id))
                 || value.arrows.len() > ARROW_CAP
-                || value.orbs.len() > 256
+                || value.orbs.len() > MAX_ORBS
                 || value.spawner_next_tick.len() > 512
                 || value.spawner_next_tick.keys().any(|key| !spawner_key_ok(key))
                 || value.spawner_specs.len() > 512
@@ -2225,22 +2609,13 @@ impl Mobs {
                 || value.entities.iter().any(|(&id, mob)| {
                     id < BASE_ID || id != mob.id || !mob.valid()
                 })
-                || value.arrows.iter().any(|(&id, arrow)| {
-                    id < BASE_ID
-                        || id != arrow.id
-                        || !arrow.position.is_valid()
-                        || arrow.age >= 100
-                        || !arrow
-                            .velocity
-                            .iter()
-                            .all(|v| v.is_finite() && v.abs() <= 8.0)
-                })
                 || value
-                    .orbs
+                    .arrows
                     .iter()
-                    .any(|(&id, (pos, amount, _))| {
-                        id < BASE_ID || !pos.is_valid() || *amount == 0
-                    })
+                    .any(|(&id, arrow)| id < BASE_ID || id != arrow.id || !arrow.valid())
+                || value.orbs.iter().any(|(&id, (pos, amount, _))| {
+                    id < BASE_ID || !orb_row_ok(pos, *amount)
+                })
             {
                 return Err(invalid("invalid mob identity, position or bounds"));
             }
@@ -2342,6 +2717,134 @@ impl Mobs {
             }
             max_id = max_id.max(mob.id);
             self.entities.insert(mob.id, mob);
+            added += 1;
+        }
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
+        Ok(added)
+    }
+    /// Track C4x-4 (docs/71): persisted arrows as `Entities` envelope rows,
+    /// in ID order. `Motion` carries the stored velocity verbatim, so the
+    /// vanilla compound shows exactly the flight the engine will resume
+    /// (arrows are the one snapshot class whose stored state includes
+    /// motion). The 4096-byte bound applies per envelope like every class.
+    pub(crate) fn export_arrow_rows(&self) -> io::Result<Vec<ArrowExportRow>> {
+        self.arrows
+            .values()
+            .map(|arrow| {
+                let envelope = ArrowEnvelope {
+                    v: crate::snapshot_entities::ENVELOPE_VERSION,
+                    k: "arrow".to_string(),
+                    a: *arrow,
+                };
+                let payload = serde_json::to_vec(&envelope)
+                    .map_err(|_| invalid("snapshot arrow envelope serialization failed"))?;
+                if payload.len() as u64 > crate::snapshot_entities::MAX_ENVELOPE_BYTES {
+                    return Err(invalid("snapshot arrow envelope oversized"));
+                }
+                let text =
+                    String::from_utf8(payload).map_err(|_| invalid("envelope must be UTF-8"))?;
+                Ok(ArrowExportRow {
+                    class: arrow.kind.nbt_id(),
+                    position: arrow.position,
+                    velocity: arrow.velocity,
+                    envelope: text,
+                })
+            })
+            .collect()
+    }
+    /// Track C4x-4 (docs/71): persisted XP orbs as `Entities` envelope rows,
+    /// in ID order. The vanilla projection carries the amount as 1.7.10's
+    /// `ExperienceValue`; the despawn age rides only in the envelope.
+    pub(crate) fn export_orb_rows(&self) -> io::Result<Vec<OrbExportRow>> {
+        self.orbs
+            .iter()
+            .map(|(id, (position, amount, age))| {
+                // The projection writes 1.7.10's Short `Value`: refuse an
+                // amount it cannot carry, mirroring decode_snapshot_orb.
+                if *amount > i16::MAX as u16 {
+                    return Err(invalid("snapshot orb amount exceeds the vanilla Short"));
+                }
+                let envelope = OrbEnvelope {
+                    v: crate::snapshot_entities::ENVELOPE_VERSION,
+                    k: "orb".to_string(),
+                    o: OrbRow {
+                        id: *id,
+                        position: *position,
+                        amount: *amount,
+                        age: *age,
+                    },
+                };
+                let payload = serde_json::to_vec(&envelope)
+                    .map_err(|_| invalid("snapshot orb envelope serialization failed"))?;
+                if payload.len() as u64 > crate::snapshot_entities::MAX_ENVELOPE_BYTES {
+                    return Err(invalid("snapshot orb envelope oversized"));
+                }
+                let text =
+                    String::from_utf8(payload).map_err(|_| invalid("envelope must be UTF-8"))?;
+                Ok(OrbExportRow {
+                    position: *position,
+                    amount: *amount,
+                    envelope: text,
+                })
+            })
+            .collect()
+    }
+    /// Publish imported arrows (docs/71). Same contract as
+    /// [`Mobs::adopt_imported`]: ids verbatim, `next_id` advanced past them,
+    /// shared row contract (`Arrow::valid`), the BASE_ID..1_000_000 ID space
+    /// and collisions against every other category re-checked here, and the
+    /// category stays inside `ARROW_CAP`.
+    pub(crate) fn adopt_imported_arrows(&mut self, rows: &[ImportedArrow]) -> io::Result<usize> {
+        let mut added = 0;
+        let mut max_id = self.next_id - 1;
+        for ImportedArrow(arrow) in rows {
+            let arrow = *arrow;
+            if arrow.id < BASE_ID || arrow.id >= 1_000_000 || !arrow.valid() {
+                return Err(invalid("imported arrow row violates the store contract"));
+            }
+            if self.entities.contains_key(&arrow.id)
+                || self.arrows.contains_key(&arrow.id)
+                || self.orbs.contains_key(&arrow.id)
+            {
+                return Err(invalid("imported arrow id collides with a live entity"));
+            }
+            if self.arrows.len() + 1 > ARROW_CAP {
+                return Err(invalid("imported arrows exceed the arrow cap"));
+            }
+            max_id = max_id.max(arrow.id);
+            self.arrows.insert(arrow.id, arrow);
+            added += 1;
+        }
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
+        Ok(added)
+    }
+    /// Publish imported XP orbs (docs/71): same contract shape as
+    /// [`Mobs::adopt_imported`], with the orb row contract
+    /// (`orb_row_ok`) and the [`MAX_ORBS`] cap.
+    pub(crate) fn adopt_imported_orbs(&mut self, rows: &[ImportedOrb]) -> io::Result<usize> {
+        let mut added = 0;
+        let mut max_id = self.next_id - 1;
+        for ImportedOrb(row) in rows {
+            let row = *row;
+            if row.id < BASE_ID || row.id >= 1_000_000 || !orb_row_ok(&row.position, row.amount) {
+                return Err(invalid("imported orb row violates the store contract"));
+            }
+            if self.entities.contains_key(&row.id)
+                || self.arrows.contains_key(&row.id)
+                || self.orbs.contains_key(&row.id)
+            {
+                return Err(invalid("imported orb id collides with a live entity"));
+            }
+            if self.orbs.len() + 1 > MAX_ORBS {
+                return Err(invalid("imported orbs exceed the XP-orb cap"));
+            }
+            max_id = max_id.max(row.id);
+            self.orbs
+                .insert(row.id, (row.position, row.amount, row.age));
             added += 1;
         }
         if self.next_id <= max_id {
@@ -2536,7 +3039,9 @@ impl Mobs {
             "Chicken" => Kind::Chicken,
             "Horse" | "EntityHorse" | "Donkey" | "Mule" => Kind::Horse,
             "Wolf" => Kind::Wolf,
-            "Ocelot" => Kind::Ocelot,
+            // The jar registers `Ozelot`; `Ocelot` stays accepted as the
+            // long-standing alias (like Horse|EntityHorse above).
+            "Ocelot" | "Ozelot" => Kind::Ocelot,
             "Villager" => Kind::Villager,
             "VillagerGolem" => Kind::IronGolem,
             "PigZombie" => Kind::ZombiePigman,
@@ -15345,5 +15850,606 @@ mod protocol5_facing_regression_tests {
     fn mooshroom_breeds_with_wheat_like_cows() {
         assert!(Kind::Mooshroom.breeding_food(296));
         assert!(!Kind::Mooshroom.breeding_food(331));
+    }
+
+    /// docs/71: every class label this server writes into an Anvil `Entities`
+    /// compound must be a name the real Java 1.7.10 game registers. The list
+    /// below was read out of the shipped server jar's `EntityList` constant
+    /// pool (`sg.class`, the map the game compares NBT `id` tags against) —
+    /// not out of modern data sets, whose comment names invented forms like
+    /// `ZombiePigman` that 1.7.10 never registers (it registers `PigZombie`).
+    /// A label the game never registered could never round-trip through a
+    /// vanilla tool, so the whole table is pinned here against the jar set.
+    #[test]
+    fn nbt_id_names_match_the_real_1_7_10_entity_list() {
+        const ENTITY_LIST: &[&str] = &[
+            "Item",
+            "Painting",
+            "Arrow",
+            "Snowball",
+            "Fireball",
+            "SmallFireball",
+            "ThrownEnderpearl",
+            "ThrownExpBottle",
+            "WitherSkull",
+            "ThrownPotion",
+            "PrimedTnt",
+            "XPOrb",
+            "Boat",
+            "Minecart",
+            "MinecartChest",
+            "MinecartFurnace",
+            "MinecartTNT",
+            "MinecartHopper",
+            "MinecartSpawner",
+            "MinecartCommandBlock",
+            "MinecartRideable",
+            "ItemFrame",
+            "LeashKnot",
+            "EnderCrystal",
+            "EnderDragon",
+            "FireworksRocketEntity",
+            "Bat",
+            "Blaze",
+            "CaveSpider",
+            "Chicken",
+            "Cow",
+            "Creeper",
+            "Enderman",
+            "Ghast",
+            "Giant",
+            "LavaSlime",
+            "Ozelot",
+            "Pig",
+            "PigZombie",
+            "Sheep",
+            "Silverfish",
+            "Skeleton",
+            "Slime",
+            "SnowMan",
+            "Spider",
+            "Squid",
+            "Villager",
+            "VillagerGolem",
+            "Witch",
+            "WitherBoss",
+            "Wolf",
+            "Zombie",
+            "EntityHorse",
+            "MushroomCow",
+            "Monster",
+            "Mob",
+        ];
+        let species = [
+            Kind::Zombie,
+            Kind::Cow,
+            Kind::Pig,
+            Kind::Horse,
+            Kind::Sheep,
+            Kind::Chicken,
+            Kind::Skeleton,
+            Kind::Creeper,
+            Kind::Spider,
+            Kind::CaveSpider,
+            Kind::Enderman,
+            Kind::Slime,
+            Kind::Witch,
+            Kind::Ghast,
+            Kind::Blaze,
+            Kind::ZombiePigman,
+            Kind::MagmaCube,
+            Kind::Villager,
+            Kind::IronGolem,
+            Kind::EnderDragon,
+            Kind::Wither,
+            Kind::Wolf,
+            Kind::Ocelot,
+            // Species batch 2 (docs/70): all six must project jar names too.
+            Kind::Squid,
+            Kind::Silverfish,
+            Kind::Mooshroom,
+            Kind::SnowMan,
+            Kind::Bat,
+            Kind::WitherSkeleton,
+        ];
+        for kind in species {
+            assert!(
+                ENTITY_LIST.contains(&kind.nbt_id()),
+                "{kind:?} projects {} which the 1.7.10 EntityList never registers",
+                kind.nbt_id()
+            );
+        }
+        // The trap species, pinned pair by pair against the jar.
+        assert_eq!(Kind::ZombiePigman.nbt_id(), "PigZombie");
+        assert_eq!(Kind::Horse.nbt_id(), "EntityHorse");
+        assert_eq!(Kind::MagmaCube.nbt_id(), "LavaSlime");
+        assert_eq!(Kind::IronGolem.nbt_id(), "VillagerGolem");
+        assert_eq!(Kind::Wither.nbt_id(), "WitherBoss");
+        assert_eq!(Kind::EnderDragon.nbt_id(), "EnderDragon");
+        assert_eq!(Kind::Ocelot.nbt_id(), "Ozelot");
+        // docs/70 batch 2 traps, re-pinned against the jar set here: the
+        // mooshroom registers as `MushroomCow`, and the wither skeleton has
+        // no EntityList name of its own — it is a `Skeleton` whose variant
+        // rides the DataWatcher byte, so its envelope label is `Skeleton`.
+        assert_eq!(Kind::Mooshroom.nbt_id(), "MushroomCow");
+        assert_eq!(Kind::SnowMan.nbt_id(), "SnowMan");
+        assert_eq!(Kind::Squid.nbt_id(), "Squid");
+        assert_eq!(Kind::Silverfish.nbt_id(), "Silverfish");
+        assert_eq!(Kind::Bat.nbt_id(), "Bat");
+        assert_eq!(Kind::WitherSkeleton.nbt_id(), "Skeleton");
+        // C4x-4 projectiles (docs/71): the ghast's fireball registers as
+        // plain `Fireball`, the blaze's as `SmallFireball`, witch potions
+        // as `ThrownPotion` — never the modern `SplashPotion`.
+        assert_eq!(ProjectileKind::Arrow.nbt_id(), "Arrow");
+        assert_eq!(ProjectileKind::WitchPotion.nbt_id(), "ThrownPotion");
+        assert_eq!(ProjectileKind::GhastFireball.nbt_id(), "Fireball");
+        assert_eq!(ProjectileKind::BlazeFireball.nbt_id(), "SmallFireball");
+        assert_eq!(ProjectileKind::WitherSkull.nbt_id(), "WitherSkull");
+        assert_eq!(XPORB_NBT_ID, "XPOrb");
+    }
+
+    /// docs/71 correction: the superseded `ZombiePigman` label (a
+    /// minecraft-data comment name) must refuse an import even when the
+    /// whole projection otherwise agrees — the jar registers `PigZombie`,
+    /// so that is what export writes and what decode cross-checks.
+    #[test]
+    fn pig_zombie_projects_the_label_the_jar_registers() {
+        let world = World::new();
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-pigzombie-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut mobs = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        mobs.summon_command(
+            &world,
+            "PigZombie",
+            PlayerPosition {
+                x: 0.5,
+                y: 90.0,
+                z: 0.5,
+            },
+            &SummonOptions::default(),
+        )
+        .unwrap();
+        let row = mobs.export_entity_rows().unwrap().pop().unwrap();
+        assert_eq!(row.class, "PigZombie");
+        let encoded = crate::snapshot_entities::encode_mob(&row).unwrap();
+        decode_snapshot_mob((0, 0), &encoded).unwrap();
+        let fastnbt::Value::Compound(fields) = &encoded else {
+            panic!("encoder must produce a compound")
+        };
+        let mut forged = fields.clone();
+        forged.insert(
+            "id".to_string(),
+            fastnbt::Value::String("ZombiePigman".to_string()),
+        );
+        let err = decode_snapshot_mob((0, 0), &fastnbt::Value::Compound(forged)).unwrap_err();
+        assert!(err.to_string().contains("class disagrees"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// docs/71: every arrow category round-trips byte-identically through
+    /// `encode_arrow` / `decode_snapshot_arrow` / `adopt_imported_arrows`,
+    /// each ProjectileKind projecting its own jar-registered class label,
+    /// and the stored velocity rides the `Motion` projection verbatim.
+    #[test]
+    fn arrow_envelopes_roundtrip_exactly() {
+        let world = World::new();
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-arrow-rt-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut target = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let mut originals = Vec::new();
+        for (index, kind) in [
+            ProjectileKind::Arrow,
+            ProjectileKind::WitchPotion,
+            ProjectileKind::GhastFireball,
+            ProjectileKind::BlazeFireball,
+            ProjectileKind::WitherSkull,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut arrow = test_arrow(
+                500_200 + index as i32,
+                3.5 + index as f64,
+                90.0,
+                4.5,
+                [0.4, -0.1, 0.2],
+            );
+            arrow.kind = kind;
+            let row = arrow_export_row_for(&arrow);
+            assert_eq!(row.class, kind.nbt_id());
+            let encoded = crate::snapshot_entities::encode_arrow(&row).unwrap();
+            let decoded = decode_snapshot_arrow((0, 0), &encoded).unwrap();
+            target
+                .adopt_imported_arrows(std::slice::from_ref(&decoded))
+                .unwrap();
+            originals.push(row.envelope);
+        }
+        assert_eq!(target.next_id, 500_205, "next must clear every adopted id");
+        let exported = target.export_arrow_rows().unwrap();
+        assert_eq!(exported.len(), 5);
+        for (before, after) in originals.iter().zip(exported.iter()) {
+            assert_eq!(
+                before, &after.envelope,
+                "the arrow row must come back byte-exact, velocity and kind included"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// docs/71: a tampered Arrow can never restore a different flight than
+    /// its vanilla projection shows, and no contract lie survives decode —
+    /// class swaps, typed-lie projections, drift, the shared ID space, the
+    /// 100-tick age bound, the 8-block velocity bound and envelope version/k
+    /// /unknown-field forgeries each refuse with the envelope-only decoder
+    /// reached through the shared dispatcher's envelope path.
+    #[test]
+    fn forged_arrow_projections_and_payloads_fail_closed() {
+        let arrow = test_arrow(500_200, 3.5, 90.0, 4.5, [0.4, -0.1, 0.2]);
+        let row = arrow_export_row_for(&arrow);
+        let encoded = crate::snapshot_entities::encode_arrow(&row).unwrap();
+        decode_snapshot_arrow((0, 0), &encoded).unwrap();
+        let fastnbt::Value::Compound(fields) = &encoded else {
+            panic!("encoder must produce a compound")
+        };
+        let rebuild = |changes: Vec<(&str, fastnbt::Value)>,
+                       envelope: Option<serde_json::Value>|
+         -> fastnbt::Value {
+            let mut map = fields.clone();
+            if let Some(json) = envelope {
+                map.insert(
+                    "IRW1".to_string(),
+                    fastnbt::Value::String(serde_json::to_string(&json).unwrap()),
+                );
+            }
+            for (key, value) in changes {
+                map.insert(key.to_string(), value);
+            }
+            fastnbt::Value::Compound(map)
+        };
+        let fastnbt::Value::String(text) = fields.get("IRW1").unwrap() else {
+            panic!("envelope must be a string")
+        };
+        let base: serde_json::Value = serde_json::from_str(text).unwrap();
+
+        // Class swap: an Arrow payload behind the XP-orb label refuses.
+        let err = decode_snapshot_arrow(
+            (0, 0),
+            &rebuild(
+                vec![("id", fastnbt::Value::String("XPOrb".to_string()))],
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("class disagrees"), "{err}");
+        // Projection lies (the envelope still tells the truth).
+        let err = decode_snapshot_arrow(
+            (0, 0),
+            &rebuild(
+                vec![(
+                    "Pos",
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Double(3.7),
+                        fastnbt::Value::Double(90.0),
+                        fastnbt::Value::Double(4.5),
+                    ]),
+                )],
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Pos disagrees"), "{err}");
+        let err = decode_snapshot_arrow(
+            (0, 0),
+            &rebuild(
+                vec![(
+                    "Motion",
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Int(1),
+                        fastnbt::Value::Double(0.0),
+                        fastnbt::Value::Double(0.0),
+                    ]),
+                )],
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must be doubles"), "{err}");
+        let err = decode_snapshot_arrow(
+            (0, 0),
+            &rebuild(
+                vec![(
+                    "Motion",
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Double(0.5),
+                        fastnbt::Value::Double(-0.1),
+                        fastnbt::Value::Double(0.2),
+                    ]),
+                )],
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Motion disagrees"), "{err}");
+        let err = decode_snapshot_arrow(
+            (0, 0),
+            &rebuild(
+                vec![(
+                    "Rotation",
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Float(1.0),
+                        fastnbt::Value::Float(0.0),
+                    ]),
+                )],
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Rotation disagrees"), "{err}");
+        let err = decode_snapshot_arrow((1, 1), &encoded).unwrap_err();
+        assert!(err.to_string().contains("chunk column"), "{err}");
+        // Typed-lie payloads with the honest projection still attached.
+        let mut stale = base.clone();
+        stale["a"]["age"] = serde_json::Value::from(100_i64);
+        let err = decode_snapshot_arrow((0, 0), &rebuild(vec![], Some(stale))).unwrap_err();
+        assert!(err.to_string().contains("identity invalid"), "{err}");
+        let mut fast = base.clone();
+        fast["a"]["velocity"] = serde_json::json!([9.0, 0.0, 0.0]);
+        let err = decode_snapshot_arrow((0, 0), &rebuild(vec![], Some(fast))).unwrap_err();
+        assert!(err.to_string().contains("identity invalid"), "{err}");
+        let mut low = base.clone();
+        low["a"]["id"] = serde_json::Value::from(499_999_i64);
+        let err = decode_snapshot_arrow((0, 0), &rebuild(vec![], Some(low))).unwrap_err();
+        assert!(err.to_string().contains("shared id space"), "{err}");
+        let mut high = base.clone();
+        high["a"]["id"] = serde_json::Value::from(1_000_000_i64);
+        let err = decode_snapshot_arrow((0, 0), &rebuild(vec![], Some(high))).unwrap_err();
+        assert!(err.to_string().contains("shared id space"), "{err}");
+        let mut v2 = base.clone();
+        v2["v"] = serde_json::Value::from(2_i64);
+        let err = decode_snapshot_arrow((0, 0), &rebuild(vec![], Some(v2))).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown snapshot entity envelope"),
+            "{err}"
+        );
+        let mut crossed = base.clone();
+        crossed["k"] = serde_json::Value::from("orb");
+        let err = decode_snapshot_arrow((0, 0), &rebuild(vec![], Some(crossed))).unwrap_err();
+        assert!(err.to_string().contains("not an arrow"), "{err}");
+        let mut extra = base.clone();
+        extra["extra"] = serde_json::Value::from(1_i64);
+        let err = decode_snapshot_arrow((0, 0), &rebuild(vec![], Some(extra))).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid snapshot entity envelope"),
+            "{err}"
+        );
+    }
+
+    /// docs/71: XP orbs round-trip byte-identically (the u64 despawn age
+    /// included — it is engine state and rides the envelope only), and the
+    /// amount is cross-checked as the 1.7.10 **Short** `Value` the
+    /// decompiled `EntityXPOrb` writes: Double-typed or disagreeing Shorts
+    /// refuse, zero amounts refuse, and an amount above the Short refuses
+    /// the snapshot even though the live store may legally hold it.
+    #[test]
+    fn orb_envelopes_roundtrip_and_forgeries_fail_closed() {
+        let world = World::new();
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-orb-rt-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut target = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let original = test_orb_row(500_300, 3.5, 90.0, 4.5, 120, 40);
+        let row = orb_export_row_for(&original);
+        let encoded = crate::snapshot_entities::encode_orb(&row).unwrap();
+        let decoded = decode_snapshot_orb((0, 0), &encoded).unwrap();
+        target
+            .adopt_imported_orbs(std::slice::from_ref(&decoded))
+            .unwrap();
+        assert_eq!(target.next_id, 500_301);
+        let exported = target.export_orb_rows().unwrap();
+        assert_eq!(exported.len(), 1);
+        assert_eq!(
+            exported[0].envelope, row.envelope,
+            "the orb row must come back byte-exact, despawn age included"
+        );
+        // The adopted tuple really holds the envelope's age (40), not the
+        // publish tick: adopt stores rows verbatim.
+        assert_eq!(target.orbs.get(&500_300).unwrap().2, 40);
+        let fastnbt::Value::Compound(fields) = &encoded else {
+            panic!("encoder must produce a compound")
+        };
+        let rebuild = |changes: Vec<(&str, fastnbt::Value)>,
+                       envelope: Option<serde_json::Value>|
+         -> fastnbt::Value {
+            let mut map = fields.clone();
+            if let Some(json) = envelope {
+                map.insert(
+                    "IRW1".to_string(),
+                    fastnbt::Value::String(serde_json::to_string(&json).unwrap()),
+                );
+            }
+            for (key, value) in changes {
+                map.insert(key.to_string(), value);
+            }
+            fastnbt::Value::Compound(map)
+        };
+        let fastnbt::Value::String(text) = fields.get("IRW1").unwrap() else {
+            panic!("envelope must be a string")
+        };
+        let base: serde_json::Value = serde_json::from_str(text).unwrap();
+
+        // A vanilla `Value` must be the jar's Short; Double-typed lies and
+        // disagreeing Shorts both refuse.
+        let err = decode_snapshot_orb(
+            (0, 0),
+            &rebuild(vec![("Value", fastnbt::Value::Double(120.0))], None),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Value disagrees"), "{err}");
+        let err = decode_snapshot_orb(
+            (0, 0),
+            &rebuild(vec![("Value", fastnbt::Value::Short(119))], None),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Value disagrees"), "{err}");
+        // Negative Shorts cannot name an amount.
+        let err = decode_snapshot_orb(
+            (0, 0),
+            &rebuild(vec![("Value", fastnbt::Value::Short(-120))], None),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Value disagrees"), "{err}");
+        // Zero-value orbs are deleted in life, never stored, never imported.
+        let mut empty = base.clone();
+        empty["o"]["amount"] = serde_json::Value::from(0_i64);
+        let err = decode_snapshot_orb((0, 0), &rebuild(vec![], Some(empty))).unwrap_err();
+        assert!(err.to_string().contains("identity invalid"), "{err}");
+        // Above the Short the 1.7.10 projection cannot stay faithful.
+        let mut huge = base.clone();
+        huge["o"]["amount"] = serde_json::Value::from(32_768_i64);
+        let err = decode_snapshot_orb((0, 0), &rebuild(vec![], Some(huge))).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds the vanilla Short"),
+            "{err}"
+        );
+        // Class swap and motion lies refuse like every other class.
+        let err = decode_snapshot_orb(
+            (0, 0),
+            &rebuild(
+                vec![("id", fastnbt::Value::String("Arrow".to_string()))],
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("class disagrees"), "{err}");
+        let err = decode_snapshot_orb(
+            (0, 0),
+            &rebuild(
+                vec![(
+                    "Motion",
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Double(0.5),
+                        fastnbt::Value::Double(0.0),
+                        fastnbt::Value::Double(0.0),
+                    ]),
+                )],
+                None,
+            ),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Motion disagrees"), "{err}");
+        let err = decode_snapshot_orb((1, 1), &encoded).unwrap_err();
+        assert!(err.to_string().contains("chunk column"), "{err}");
+        let mut crossed = base.clone();
+        crossed["k"] = serde_json::Value::from("arrow");
+        let err = decode_snapshot_orb((0, 0), &rebuild(vec![], Some(crossed))).unwrap_err();
+        assert!(err.to_string().contains("not an experience orb"), "{err}");
+        let mut low = base.clone();
+        low["o"]["id"] = serde_json::Value::from(499_999_i64);
+        let err = decode_snapshot_orb((0, 0), &rebuild(vec![], Some(low))).unwrap_err();
+        assert!(err.to_string().contains("shared id space"), "{err}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// docs/71: publish-time defense in depth for the two new categories —
+    /// ids verbatim with `next_id` advanced past them, the shared row
+    /// contract re-run, and collisions refused against EVERY category in
+    /// the shared Protocol 5 ID space (live Mobs, adopted arrows, adopted
+    /// orbs), with each category keeping its own cap.
+    #[test]
+    fn adopt_imported_arrows_and_orbs_preserve_ids_and_refuse_collisions() {
+        let world = World::new();
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-adopt-ao-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut target = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        target
+            .summon_command(
+                &world,
+                "Cow",
+                PlayerPosition {
+                    x: 0.5,
+                    y: 90.0,
+                    z: 0.5,
+                },
+                &SummonOptions::default(),
+            )
+            .unwrap();
+        let arrows = [
+            imported_arrow(test_arrow(500_100, 3.5, 90.0, 4.5, [0.4, 0.0, 0.0])),
+            imported_arrow(test_arrow(500_101, 4.5, 90.0, 4.5, [0.0, 0.0, 0.0])),
+        ];
+        assert_eq!(target.adopt_imported_arrows(&arrows).unwrap(), 2);
+        assert_eq!(target.next_id, 500_102);
+        let orbs = [
+            imported_orb(test_orb_row(500_200, 5.5, 90.0, 4.5, 5, 3)),
+            imported_orb(test_orb_row(500_201, 6.5, 90.0, 4.5, 9, 7)),
+        ];
+        assert_eq!(target.adopt_imported_orbs(&orbs).unwrap(), 2);
+        assert_eq!(target.next_id, 500_202);
+        // Re-adopting either category collides with the live rows.
+        let err = target.adopt_imported_arrows(&arrows).unwrap_err();
+        assert!(err.to_string().contains("collides"), "{err}");
+        let err = target.adopt_imported_orbs(&orbs).unwrap_err();
+        assert!(err.to_string().contains("collides"), "{err}");
+        // Cross-category: an arrow into the live Cow's id and an orb into an
+        // adopted arrow's id both refuse — one ID space, three categories.
+        let err = target
+            .adopt_imported_arrows(&[imported_arrow(test_arrow(
+                500_000, 3.5, 90.0, 4.5, [0.0; 3],
+            ))])
+            .unwrap_err();
+        assert!(err.to_string().contains("collides"), "{err}");
+        let err = target
+            .adopt_imported_orbs(&[imported_orb(test_orb_row(500_100, 3.5, 90.0, 4.5, 5, 0))])
+            .unwrap_err();
+        assert!(err.to_string().contains("collides"), "{err}");
+        // Hand-broken rows (only constructible inside this module) refuse.
+        let mut stale = test_arrow(500_400, 3.5, 90.0, 4.5, [0.0; 3]);
+        stale.age = 100;
+        let err = target
+            .adopt_imported_arrows(&[imported_arrow(stale)])
+            .unwrap_err();
+        assert!(err.to_string().contains("store contract"), "{err}");
+        let err = target
+            .adopt_imported_orbs(&[imported_orb(test_orb_row(500_401, 3.5, 90.0, 4.5, 0, 0))])
+            .unwrap_err();
+        assert!(err.to_string().contains("store contract"), "{err}");
+        // ID space edges.
+        let err = target
+            .adopt_imported_arrows(&[imported_arrow(test_arrow(
+                499_999, 3.5, 90.0, 4.5, [0.0; 3],
+            ))])
+            .unwrap_err();
+        assert!(err.to_string().contains("store contract"), "{err}");
+        let err = target
+            .adopt_imported_orbs(&[imported_orb(test_orb_row(1_000_000, 3.5, 90.0, 4.5, 5, 0))])
+            .unwrap_err();
+        assert!(err.to_string().contains("store contract"), "{err}");
+        // Caps: 2 arrows in already; the category tops out at ARROW_CAP.
+        let mut many = Vec::new();
+        for id in 500_500..500_500 + (ARROW_CAP as i32) {
+            many.push(imported_arrow(test_arrow(id, 3.5, 90.0, 4.5, [0.0; 3])));
+        }
+        let err = target.adopt_imported_arrows(&many).unwrap_err();
+        assert!(err.to_string().contains("arrow cap"), "{err}");
+        // Like adopt_imported (docs/69), a refused publish leaves this
+        // throwaway instance dirty BY DESIGN: the import caller aborts and
+        // discards the store before mobs.save, so nothing partial can ever
+        // reach a sidecar file.
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -722,6 +722,97 @@ pub(crate) fn encode_mob(row: &crate::mobs::MobExportRow) -> io::Result<fastnbt:
     Ok(fastnbt::Value::Compound(compound))
 }
 
+/// Vanilla 1.7.10 `Arrow` projection (docs/71): the stored position, the
+/// stored velocity verbatim as `Motion` (arrows are the one snapshot class
+/// whose persisted row includes flight state), the zero `Rotation` the
+/// engine stores (vanilla derives heading from motion), and the exact store
+/// row as envelope JSON. Encode lives here with the other projections; the
+/// contract re-checks live in [`crate::mobs::decode_snapshot_arrow`].
+pub(crate) fn encode_arrow(row: &crate::mobs::ArrowExportRow) -> io::Result<fastnbt::Value> {
+    if row.envelope.len() as u64 > MAX_ENVELOPE_BYTES {
+        return Err(invalid("snapshot arrow envelope oversized"));
+    }
+    let compound = HashMap::from([
+        (
+            "id".to_string(),
+            fastnbt::Value::String(row.class.to_string()),
+        ),
+        (
+            "Pos".to_string(),
+            fastnbt::Value::List(
+                [row.position.x, row.position.y, row.position.z]
+                    .into_iter()
+                    .map(fastnbt::Value::Double)
+                    .collect(),
+            ),
+        ),
+        (
+            "Motion".to_string(),
+            fastnbt::Value::List(
+                row.velocity
+                    .into_iter()
+                    .map(fastnbt::Value::Double)
+                    .collect(),
+            ),
+        ),
+        (
+            "Rotation".to_string(),
+            fastnbt::Value::List(vec![fastnbt::Value::Float(0.0), fastnbt::Value::Float(0.0)]),
+        ),
+        (
+            ENVELOPE_KEY.to_string(),
+            fastnbt::Value::String(row.envelope.clone()),
+        ),
+    ]);
+    Ok(fastnbt::Value::Compound(compound))
+}
+
+/// Vanilla 1.7.10 `XPOrb` projection (docs/71): stored position, zero
+/// `Motion`/`Rotation` and the amount as the 1.7.10 Short `Value` verified
+/// against the decompiled `EntityXPOrb` (`setShort("Value", …)`). The u64
+/// despawn age rides only in the envelope, like a Mob's AI timers.
+pub(crate) fn encode_orb(row: &crate::mobs::OrbExportRow) -> io::Result<fastnbt::Value> {
+    if row.envelope.len() as u64 > MAX_ENVELOPE_BYTES {
+        return Err(invalid("snapshot orb envelope oversized"));
+    }
+    let compound = HashMap::from([
+        (
+            "id".to_string(),
+            fastnbt::Value::String(crate::mobs::XPORB_NBT_ID.to_string()),
+        ),
+        (
+            "Pos".to_string(),
+            fastnbt::Value::List(
+                [row.position.x, row.position.y, row.position.z]
+                    .into_iter()
+                    .map(fastnbt::Value::Double)
+                    .collect(),
+            ),
+        ),
+        (
+            "Motion".to_string(),
+            fastnbt::Value::List(vec![
+                fastnbt::Value::Double(0.0),
+                fastnbt::Value::Double(0.0),
+                fastnbt::Value::Double(0.0),
+            ]),
+        ),
+        (
+            "Rotation".to_string(),
+            fastnbt::Value::List(vec![fastnbt::Value::Float(0.0), fastnbt::Value::Float(0.0)]),
+        ),
+        (
+            "Value".to_string(),
+            fastnbt::Value::Short(row.amount as i16),
+        ),
+        (
+            ENVELOPE_KEY.to_string(),
+            fastnbt::Value::String(row.envelope.clone()),
+        ),
+    ]);
+    Ok(fastnbt::Value::Compound(compound))
+}
+
 /// One engine entity restored from this exporter's `Entities` envelope.
 /// The Mob row is boxed: a full `Mob` (trades, horse pack, owner UUID) is
 /// far larger than the other rows and must not inflate every decode.
@@ -732,6 +823,8 @@ pub(crate) enum SnapshotEntity {
     Boat(StoredBoat),
     Minecart(StoredCart),
     Mob(Box<crate::mobs::ImportedMob>),
+    Arrow(crate::mobs::ImportedArrow),
+    Orb(crate::mobs::ImportedOrb),
 }
 
 /// Route one snapshot entity to the decoder for its envelope kind. Every
@@ -751,6 +844,12 @@ pub(crate) fn decode_entity(
         "mob" => Ok(SnapshotEntity::Mob(Box::new(
             crate::mobs::decode_snapshot_mob(chunk, value)?,
         ))),
+        "arrow" => Ok(SnapshotEntity::Arrow(crate::mobs::decode_snapshot_arrow(
+            chunk, value,
+        )?)),
+        "orb" => Ok(SnapshotEntity::Orb(crate::mobs::decode_snapshot_orb(
+            chunk, value,
+        )?)),
         _ => Err(invalid("unknown snapshot entity envelope kind")),
     }
 }
@@ -1898,5 +1997,107 @@ mod tests {
         });
         assert!(crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &smuggled).is_err());
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// docs/71: the shared dispatcher routes the two C4x-4 envelope kinds to
+    /// their decoders, and vanilla-shaped Arrow / XPOrb compounds — the real
+    /// jar field sets, the orb carrying the Short `Value`/`Age`/`Health` the
+    /// decompiled `EntityXPOrb` writes — stay fail-closed without an envelope.
+    #[test]
+    fn c4x4_kinds_dispatch_and_foreign_projectiles_refuse() {
+        let row = crate::mobs::test_arrow_export_row(500_200, 3.5, 90.0, 4.5, [0.4, -0.1, 0.2]);
+        assert_eq!(row.class, "Arrow");
+        let encoded = encode_arrow(&row).unwrap();
+        assert!(matches!(
+            decode_entity((0, 0), &encoded).unwrap(),
+            SnapshotEntity::Arrow(_)
+        ));
+        let mut crossed_row =
+            crate::mobs::test_arrow_export_row(500_201, 4.5, 90.0, 4.5, [0.7, 0.0, 0.0]);
+        crossed_row.class = "Fireball";
+        // A `Fireball` label cannot smuggle an Arrow-payload row (kind
+        // crossover refuses; the honest per-kind labels and their
+        // round-trips are pinned inside mobs.rs, where the enum lives).
+        let crossed = encode_arrow(&crossed_row).unwrap();
+        let err = crate::mobs::decode_snapshot_arrow((0, 0), &crossed).unwrap_err();
+        assert!(err.to_string().contains("class disagrees"), "{err}");
+
+        let row = crate::mobs::test_orb_export_row(500_300, 3.5, 90.0, 4.5, 120, 40);
+        let encoded = encode_orb(&row).unwrap();
+        assert!(matches!(
+            decode_entity((0, 0), &encoded).unwrap(),
+            SnapshotEntity::Orb(_)
+        ));
+        // The projection really writes the jar's Short `Value` (a Long- or
+        // Int-typed amount is not what 1.7.10 writes, and decode refuses it
+        // — see the mobs-side matrix; here just pin the encoder's type).
+        let fastnbt::Value::Compound(fields) = &encoded else {
+            panic!("encoder must produce a compound")
+        };
+        assert!(matches!(
+            fields.get("Value"),
+            Some(fastnbt::Value::Short(120))
+        ));
+
+        let vanilla_arrow = fastnbt::Value::Compound(HashMap::from([
+            (
+                "id".to_string(),
+                fastnbt::Value::String("Arrow".to_string()),
+            ),
+            (
+                "Pos".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(3.5),
+                    fastnbt::Value::Double(90.0),
+                    fastnbt::Value::Double(1.5),
+                ]),
+            ),
+            (
+                "Motion".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(0.4),
+                    fastnbt::Value::Double(-0.1),
+                    fastnbt::Value::Double(0.2),
+                ]),
+            ),
+            (
+                "Rotation".to_string(),
+                fastnbt::Value::List(vec![fastnbt::Value::Float(0.0), fastnbt::Value::Float(0.0)]),
+            ),
+            ("damage".to_string(), fastnbt::Value::Float(2.0)),
+        ]));
+        let err = decode_entity((0, 0), &vanilla_arrow).unwrap_err();
+        assert!(err.to_string().contains("IRW1"), "{err}");
+        let vanilla_orb = fastnbt::Value::Compound(HashMap::from([
+            (
+                "id".to_string(),
+                fastnbt::Value::String("XPOrb".to_string()),
+            ),
+            (
+                "Pos".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(3.5),
+                    fastnbt::Value::Double(90.0),
+                    fastnbt::Value::Double(1.5),
+                ]),
+            ),
+            (
+                "Motion".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(0.0),
+                    fastnbt::Value::Double(0.0),
+                    fastnbt::Value::Double(0.0),
+                ]),
+            ),
+            (
+                "Rotation".to_string(),
+                fastnbt::Value::List(vec![fastnbt::Value::Float(0.0), fastnbt::Value::Float(0.0)]),
+            ),
+            ("Value".to_string(), fastnbt::Value::Short(5)),
+            ("Age".to_string(), fastnbt::Value::Short(12)),
+            ("Health".to_string(), fastnbt::Value::Short(1)),
+        ]));
+        let err = decode_entity((0, 0), &vanilla_orb).unwrap_err();
+        assert!(err.to_string().contains("IRW1"), "{err}");
     }
 }

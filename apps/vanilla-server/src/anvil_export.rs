@@ -486,6 +486,31 @@ fn entity_columns(world: &World, source: &Path) -> io::Result<EntityColumns> {
             .or_default()
             .push(crate::snapshot_entities::encode_mob(&row)?);
     }
+    // Track C4x-4 (docs/71): the same store's arrow and XP-orb maps project
+    // through the same load, so `load_or_new`'s contract covers them too —
+    // including the arrow age/velocity bounds and the orb amount bound the
+    // 1.7.10 Short `Value` projection requires. Both occupy a single cell
+    // like Mobs, so no supporting columns are required.
+    for row in mobs.export_arrow_rows()? {
+        let column = (
+            (row.position.x.floor() as i32).div_euclid(16),
+            (row.position.z.floor() as i32).div_euclid(16),
+        );
+        columns
+            .entry(column)
+            .or_default()
+            .push(crate::snapshot_entities::encode_arrow(&row)?);
+    }
+    for row in mobs.export_orb_rows()? {
+        let column = (
+            (row.position.x.floor() as i32).div_euclid(16),
+            (row.position.z.floor() as i32).div_euclid(16),
+        );
+        columns
+            .entry(column)
+            .or_default()
+            .push(crate::snapshot_entities::encode_orb(&row)?);
+    }
     Ok(columns)
 }
 

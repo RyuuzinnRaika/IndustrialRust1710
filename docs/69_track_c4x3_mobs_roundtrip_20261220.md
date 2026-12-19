@@ -36,7 +36,7 @@ docs/68 §5 の「後続 C4x」の次の作業単位で、docs/63 §5 の C4x �
 
 | キー | 値 |
 | --- | --- |
-| `id` | **Java 1.7.10 `EntityList` 登録名**（docs/62 §2.2 で機械照合済みの表を `Kind::nbt_id()` として新設。`EntityHorse`・`VillagerGolem`・`LavaSlime`・`ZombiePigman`・`WitherBoss` など、プロトコル type id や death 名ではない 23 種） |
+| `id` | **Java 1.7.10 `EntityList` 登録名**（`Kind::nbt_id()`。`EntityHorse`・`VillagerGolem`・`LavaSlime`・`PigZombie`・`WitherBoss` など、プロトコル type id や death 名ではない 23 種。表は docs/71 で実サーバー jar の `EntityList` 定数プールに機械照合。当初この表は `ZombiePigman`・`Ocelot` としていたが 1.7.10 は `PigZombie`・`Ozelot` を登録しており docs/71 で是正） |
 | `Pos` | 保存 float 位置 `[x,y,z]` そのまま（3 Double） |
 | `Motion` | `[0,0,0]` — 永続行は速度を持たない（fresh summon と同一）。 knockback は `serde(skip)` の実行時値 |
 | `Rotation` | `[0,0]`（2 Float）— Mob 行は heading を保存しない |
