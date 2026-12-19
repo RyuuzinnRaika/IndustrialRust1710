@@ -38,6 +38,7 @@
 | #1413 | **hot-fix**: 0x2C 本文の x/y/z 座標 triple 欠落 (雷雨時の実クライアント desync) | N/S/wire | docs/65 エラータ |
 | #1414 | 落雷のエンティティダメージ (`Lightning` 帰属・死因メッセージ) | C/天気 | docs/65 §7 |
 | #1416 | 落雷の実ソース検証 — 検証済み AABB・クリーパー帯電 (byte 17)・豚→Pigman | C/天気 | docs/65 §8 |
+| #1418 | **Mob 6 種バッチ2** — Squid/Silverfish/Mooshroom/SnowMan/Bat/WitherSkeleton (実ソース検証・mooshroom 変換・wither melee) | C/Mob | docs/70 |
 
 \* 2 件は PR レコードなしの direct main push (管理上の異常 — §7)。
 
