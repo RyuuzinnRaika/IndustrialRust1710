@@ -411,7 +411,7 @@ pub fn export(world: &World, dest: &Path) -> io::Result<usize> {
 /// enveloped vanilla compounds; the source directory is the live world.
 pub fn export_with_storage(world: &World, dest: &Path, source: &Path) -> io::Result<usize> {
     let tiles = crate::native_tile_export::load(world, source)?;
-    export_tiles(world, dest, &tiles, &entity_columns(source)?)
+    export_tiles(world, dest, &tiles, &entity_columns(world, source)?)
 }
 
 /// Per-chunk `Entities` lists built from the live sidecar stores.
@@ -420,7 +420,7 @@ pub fn export_with_storage(world: &World, dest: &Path, source: &Path) -> io::Res
 /// export exactly as before.
 type EntityColumns = std::collections::BTreeMap<(i32, i32), Vec<fastnbt::Value>>;
 
-fn entity_columns(source: &Path) -> io::Result<EntityColumns> {
+fn entity_columns(world: &World, source: &Path) -> io::Result<EntityColumns> {
     let mut columns = drop_columns(source)?;
     let hangings = crate::hanging::Hangings::load(&crate::hanging::Hangings::location(source))?;
     for entity in hangings.iter() {
@@ -466,6 +466,25 @@ fn entity_columns(source: &Path) -> io::Result<EntityColumns> {
             .entry(column)
             .or_default()
             .push(crate::snapshot_entities::encode_minecart(&row)?);
+    }
+    // Track C4x-3 (docs/69): persisted Mobs project the same way. Loading
+    // through `Mobs::load_or_new` re-runs the store's full snapshot contract
+    // (identity, ID space, per-row bounds), so a malformed live
+    // `.mobs.json` can never reach a region file; a row whose envelope
+    // exceeds the shared bound refuses the whole export rather than
+    // dropping the Mob. Mobs occupy a single cell, so no extra columns are
+    // required, and `load_or_new`'s seed/dimension gate means a sidecar
+    // from another world fails the export fail-closed.
+    let mobs = crate::mobs::Mobs::load_or_new(world, true, 1, &source.with_extension("mobs.json"))?;
+    for row in mobs.export_entity_rows()? {
+        let column = (
+            (row.position.x.floor() as i32).div_euclid(16),
+            (row.position.z.floor() as i32).div_euclid(16),
+        );
+        columns
+            .entry(column)
+            .or_default()
+            .push(crate::snapshot_entities::encode_mob(&row)?);
     }
     Ok(columns)
 }

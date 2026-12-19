@@ -26,10 +26,10 @@ use std::io;
 const ENVELOPE_KEY: &str = "IRW1";
 /// The one envelope format this server understands. Any other `v` belongs
 /// to a newer exporter and is refused whole.
-const ENVELOPE_VERSION: u8 = 1;
+pub(crate) const ENVELOPE_VERSION: u8 = 1;
 /// One envelope is bounded before parsing, like every other untrusted
 /// snapshot structure in this crate.
-const MAX_ENVELOPE_BYTES: u64 = 4096;
+pub(crate) const MAX_ENVELOPE_BYTES: u64 = 4096;
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -71,7 +71,9 @@ struct CartEnvelope {
 /// bound before parsing, and the exact envelope version. The returned kind
 /// routes the payload to the class decoder that understands it; an unknown
 /// kind is never half-imported.
-fn envelope_of(value: &fastnbt::Value) -> io::Result<(&HashMap<String, fastnbt::Value>, String)> {
+pub(crate) fn envelope_of(
+    value: &fastnbt::Value,
+) -> io::Result<(&HashMap<String, fastnbt::Value>, String)> {
     let fastnbt::Value::Compound(fields) = value else {
         return Err(invalid("snapshot entity must be a compound"));
     };
@@ -97,7 +99,7 @@ fn envelope_of(value: &fastnbt::Value) -> io::Result<(&HashMap<String, fastnbt::
 }
 
 /// Payload text of an already-probed envelope.
-fn envelope_text(fields: &HashMap<String, fastnbt::Value>) -> io::Result<&str> {
+pub(crate) fn envelope_text(fields: &HashMap<String, fastnbt::Value>) -> io::Result<&str> {
     match fields.get(ENVELOPE_KEY) {
         Some(fastnbt::Value::String(payload)) => Ok(payload),
         _ => Err(invalid(
@@ -671,13 +673,65 @@ pub(crate) fn decode_minecart(chunk: (i32, i32), value: &fastnbt::Value) -> io::
     Ok(row)
 }
 
+/// Vanilla 1.7.10 `LivingEntity`-shaped projection of one persisted Mob
+/// (docs/69): the `EntityList` class label (`EntityHorse`, `VillagerGolem`,
+/// `LavaSlime`, `WitherBoss`, …), the stored position, a zero `Motion` and
+/// `Rotation` — the persisted row carries no motion, exactly like a freshly
+/// summoned idle Mob — plus the stored `Health`. The full engine row rides
+/// only in the envelope bytes; encode/decode validation lives in
+/// [`crate::mobs`] because `Mob` and the row contract are private there.
+pub(crate) fn encode_mob(row: &crate::mobs::MobExportRow) -> io::Result<fastnbt::Value> {
+    if row.envelope.len() as u64 > MAX_ENVELOPE_BYTES {
+        return Err(invalid("snapshot mob envelope oversized"));
+    }
+    let compound = HashMap::from([
+        (
+            "id".to_string(),
+            fastnbt::Value::String(row.class.to_string()),
+        ),
+        (
+            "Pos".to_string(),
+            fastnbt::Value::List(
+                [row.position.x, row.position.y, row.position.z]
+                    .into_iter()
+                    .map(fastnbt::Value::Double)
+                    .collect(),
+            ),
+        ),
+        (
+            "Motion".to_string(),
+            fastnbt::Value::List(vec![
+                fastnbt::Value::Double(0.0),
+                fastnbt::Value::Double(0.0),
+                fastnbt::Value::Double(0.0),
+            ]),
+        ),
+        (
+            "Rotation".to_string(),
+            fastnbt::Value::List(vec![fastnbt::Value::Float(0.0), fastnbt::Value::Float(0.0)]),
+        ),
+        (
+            "Health".to_string(),
+            fastnbt::Value::Float(f32::from(row.health)),
+        ),
+        (
+            ENVELOPE_KEY.to_string(),
+            fastnbt::Value::String(row.envelope.clone()),
+        ),
+    ]);
+    Ok(fastnbt::Value::Compound(compound))
+}
+
 /// One engine entity restored from this exporter's `Entities` envelope.
+/// The Mob row is boxed: a full `Mob` (trades, horse pack, owner UUID) is
+/// far larger than the other rows and must not inflate every decode.
 #[derive(Debug)]
 pub(crate) enum SnapshotEntity {
     Drop(GroundItem),
     Hanging(Hanging),
     Boat(StoredBoat),
     Minecart(StoredCart),
+    Mob(Box<crate::mobs::ImportedMob>),
 }
 
 /// Route one snapshot entity to the decoder for its envelope kind. Every
@@ -694,6 +748,9 @@ pub(crate) fn decode_entity(
         "hang" => Ok(SnapshotEntity::Hanging(decode_hanging(chunk, value)?)),
         "boat" => Ok(SnapshotEntity::Boat(decode_boat(chunk, value)?)),
         "cart" => Ok(SnapshotEntity::Minecart(decode_minecart(chunk, value)?)),
+        "mob" => Ok(SnapshotEntity::Mob(Box::new(
+            crate::mobs::decode_snapshot_mob(chunk, value)?,
+        ))),
         _ => Err(invalid("unknown snapshot entity envelope kind")),
     }
 }
@@ -1415,5 +1472,431 @@ mod tests {
             json["c"]["contents"][26]["count"] = serde_json::Value::from(0);
         });
         assert!(decode_minecart((0, 0), &zero).is_err());
+    }
+
+    /// Track C4x-3 (docs/69): one live-backed Mob store with real summons.
+    /// `load_or_new` on a missing file yields the fresh store starting at
+    /// BASE_ID, so ids and every default match a production world.
+    fn mob_store() -> (crate::world::World, crate::mobs::Mobs, std::path::PathBuf) {
+        let world = crate::world::World::new();
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-snapshot-mobs-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mobs = crate::mobs::Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        (world, mobs, path)
+    }
+
+    fn mob_spot(x: f64, y: f64, z: f64) -> crate::player::PlayerPosition {
+        crate::player::PlayerPosition { x, y, z }
+    }
+
+    /// Summon the six-species spread the docs/69 matrix needs: plain cow,
+    /// named zombie, tamed chested donkey, profession-pinned villager,
+    /// splitting slime and the 300-HP Wither boss.
+    fn mob_samples(
+        world: &crate::world::World,
+        mobs: &mut crate::mobs::Mobs,
+    ) -> Vec<crate::mobs::MobExportRow> {
+        use crate::mobs::SummonOptions;
+        mobs.summon_command(
+            world,
+            "Cow",
+            mob_spot(0.5, 90.0, 0.5),
+            &SummonOptions::default(),
+        )
+        .unwrap();
+        mobs.summon_command(
+            world,
+            "Zombie",
+            mob_spot(10.5, 90.0, 2.5),
+            &SummonOptions {
+                custom_name: Some("RustTester".to_string()),
+                name_visible: true,
+                ..SummonOptions::default()
+            },
+        )
+        .unwrap();
+        mobs.summon_command(
+            world,
+            "EntityHorse",
+            mob_spot(20.5, 90.0, 4.5),
+            &SummonOptions {
+                tamed: true,
+                variant: 1,
+                chested: true,
+                ..SummonOptions::default()
+            },
+        )
+        .unwrap();
+        mobs.summon_command(
+            world,
+            "Villager",
+            mob_spot(30.5, 90.0, 6.5),
+            &SummonOptions {
+                profession: Some(4),
+                ..SummonOptions::default()
+            },
+        )
+        .unwrap();
+        mobs.summon_command(
+            world,
+            "Slime",
+            mob_spot(40.5, 90.0, 8.5),
+            &SummonOptions::default(),
+        )
+        .unwrap();
+        mobs.summon_command(
+            world,
+            "WitherBoss",
+            mob_spot(50.5, 110.0, 10.5),
+            &SummonOptions::default(),
+        )
+        .unwrap();
+        mobs.export_entity_rows().unwrap()
+    }
+
+    fn chunk_of_mob(row: &crate::mobs::MobExportRow) -> (i32, i32) {
+        (
+            (row.position.x.floor() as i32).div_euclid(16),
+            (row.position.z.floor() as i32).div_euclid(16),
+        )
+    }
+
+    /// Patch one projected field of an encoded entity (or delete it with
+    /// `None`), leaving the envelope untouched — the projection-lie axis.
+    fn reproject(
+        entity_value: &fastnbt::Value,
+        edits: &[(&str, Option<fastnbt::Value>)],
+    ) -> fastnbt::Value {
+        let fastnbt::Value::Compound(fields) = entity_value else {
+            unreachable!()
+        };
+        let mut copy = fields.clone();
+        for (key, replacement) in edits {
+            match replacement {
+                Some(value) => {
+                    copy.insert((*key).to_string(), value.clone());
+                }
+                None => {
+                    copy.remove(*key);
+                }
+            }
+        }
+        fastnbt::Value::Compound(copy)
+    }
+
+    /// Rewrite the envelope payload and keep the vanilla projection in
+    /// agreement with the FORGED row, so the refusal must come from the
+    /// store contract itself — the typed-lie axis of docs/68.
+    fn repayload_mob(
+        row: &crate::mobs::MobExportRow,
+        patch: impl Fn(&mut serde_json::Value),
+    ) -> fastnbt::Value {
+        let mut json: serde_json::Value = serde_json::from_str(&row.envelope).unwrap();
+        patch(&mut json);
+        let health = json["m"]["health"]
+            .as_i64()
+            .unwrap_or(i64::from(row.health));
+        let x = json["m"]["position"]["x"]
+            .as_f64()
+            .unwrap_or(row.position.x);
+        let y = json["m"]["position"]["y"]
+            .as_f64()
+            .unwrap_or(row.position.y);
+        let z = json["m"]["position"]["z"]
+            .as_f64()
+            .unwrap_or(row.position.z);
+        fastnbt::Value::Compound(HashMap::from([
+            (
+                "id".to_string(),
+                fastnbt::Value::String(row.class.to_string()),
+            ),
+            (
+                "Pos".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(x),
+                    fastnbt::Value::Double(y),
+                    fastnbt::Value::Double(z),
+                ]),
+            ),
+            (
+                "Motion".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(0.0),
+                    fastnbt::Value::Double(0.0),
+                    fastnbt::Value::Double(0.0),
+                ]),
+            ),
+            (
+                "Rotation".to_string(),
+                fastnbt::Value::List(vec![fastnbt::Value::Float(0.0), fastnbt::Value::Float(0.0)]),
+            ),
+            ("Health".to_string(), fastnbt::Value::Float(health as f32)),
+            (
+                ENVELOPE_KEY.to_string(),
+                fastnbt::Value::String(serde_json::to_string(&json).unwrap()),
+            ),
+        ]))
+    }
+
+    #[test]
+    fn mob_envelopes_roundtrip_exactly() {
+        let (world, mut mobs, path) = mob_store();
+        let rows = mob_samples(&world, &mut mobs);
+        assert_eq!(rows.len(), 6);
+        // The class labels are the Java 1.7.10 EntityList names, not the
+        // protocol death names: docs/62 §2.2 machine-checked set.
+        let classes: Vec<&str> = rows.iter().map(|row| row.class).collect();
+        assert_eq!(
+            classes,
+            vec![
+                "Cow",
+                "Zombie",
+                "EntityHorse",
+                "Villager",
+                "Slime",
+                "WitherBoss"
+            ]
+        );
+        let mut decoded = Vec::new();
+        for row in &rows {
+            let encoded = encode_mob(row).unwrap();
+            decoded.push(crate::mobs::decode_snapshot_mob(chunk_of_mob(row), &encoded).unwrap());
+        }
+        let mut target = crate::mobs::Mobs::default();
+        let first = decoded[0].id();
+        assert_eq!(first, 500_000, "a fresh store summons at the BASE_ID floor");
+        assert_eq!(target.adopt_imported(&decoded).unwrap(), 6);
+        let rows2 = target.export_entity_rows().unwrap();
+        assert_eq!(rows2.len(), 6);
+        for (before, after) in rows.iter().zip(rows2.iter()) {
+            assert_eq!(
+                before.envelope, after.envelope,
+                "the adopted row must re-serialize byte-identically (custom name, \
+                 horse pack, profession, boss health included)"
+            );
+        }
+        // next_id advanced past the highest imported id: a live spawn on the
+        // adopted store gets a fresh id, never an imported row's.
+        let second_path = std::env::temp_dir().join(format!(
+            "ir1710-snapshot-mobs-adopt-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&second_path);
+        let mut target = crate::mobs::Mobs::load_or_new(&world, true, 2, &second_path).unwrap();
+        target.adopt_imported(&decoded).unwrap();
+        target
+            .summon_command(
+                &world,
+                "Ocelot",
+                mob_spot(60.5, 90.0, 12.5),
+                &crate::mobs::SummonOptions::default(),
+            )
+            .unwrap();
+        let fresh = target.export_entity_rows().unwrap().pop().unwrap();
+        let fresh_id: serde_json::Value = serde_json::from_str(&fresh.envelope).unwrap();
+        assert_eq!(
+            fresh_id["m"]["id"].as_i64().unwrap(),
+            500_006,
+            "the live spawn must land above the imported block of ids"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&second_path).unwrap();
+    }
+
+    #[test]
+    fn vanilla_mobs_without_the_envelope_are_refused() {
+        // A real 1.7.10 Zombie compound (EntityList id, living-entity keys,
+        // no IRW1) is exactly what a foreign world carries.
+        for class in ["Zombie", "Villager", "EntityHorse"] {
+            let vanilla = fastnbt::Value::Compound(HashMap::from([
+                ("id".to_string(), fastnbt::Value::String(class.to_string())),
+                (
+                    "Pos".to_string(),
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Double(3.5),
+                        fastnbt::Value::Double(90.0),
+                        fastnbt::Value::Double(1.5),
+                    ]),
+                ),
+                (
+                    "Motion".to_string(),
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Double(0.0),
+                        fastnbt::Value::Double(0.0),
+                        fastnbt::Value::Double(0.0),
+                    ]),
+                ),
+                (
+                    "Rotation".to_string(),
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Float(0.0),
+                        fastnbt::Value::Float(0.0),
+                    ]),
+                ),
+                ("Health".to_string(), fastnbt::Value::Float(20.0)),
+            ]));
+            let err = decode_entity((0, 0), &vanilla).unwrap_err();
+            assert!(err.to_string().contains("IRW1"), "{err}");
+            let err = crate::mobs::decode_snapshot_mob((0, 0), &vanilla).unwrap_err();
+            assert!(err.to_string().contains("IRW1"), "{err}");
+        }
+    }
+
+    #[test]
+    fn forged_mob_projections_fail_closed() {
+        let (world, mut mobs, path) = mob_store();
+        let rows = mob_samples(&world, &mut mobs);
+        let cow = &rows[0];
+        let valid = encode_mob(cow).unwrap();
+        // Class label swapped: a Skeleton projection cannot carry a Cow row.
+        let swapped = reproject(
+            &valid,
+            &[("id", Some(fastnbt::Value::String("Skeleton".to_string())))],
+        );
+        let err = crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &swapped).unwrap_err();
+        assert!(err.to_string().contains("class disagrees"), "{err}");
+        // Pos drifted 64 blocks away from the stored position.
+        let drifted = reproject(
+            &valid,
+            &[(
+                "Pos",
+                Some(fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(cow.position.x + 64.0),
+                    fastnbt::Value::Double(cow.position.y),
+                    fastnbt::Value::Double(cow.position.z),
+                ])),
+            )],
+        );
+        assert!(crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &drifted).is_err());
+        // Motion typed as Int instead of Double, and Motion erased entirely.
+        let typed = reproject(
+            &valid,
+            &[(
+                "Motion",
+                Some(fastnbt::Value::List(vec![
+                    fastnbt::Value::Int(0),
+                    fastnbt::Value::Int(0),
+                    fastnbt::Value::Int(0),
+                ])),
+            )],
+        );
+        let err = crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &typed).unwrap_err();
+        assert!(err.to_string().contains("doubles"), "{err}");
+        let erased = reproject(&valid, &[("Motion", None)]);
+        assert!(crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &erased).is_err());
+        // Rotation yaw 180 against the stored zero heading.
+        let spun = reproject(
+            &valid,
+            &[(
+                "Rotation",
+                Some(fastnbt::Value::List(vec![
+                    fastnbt::Value::Float(180.0),
+                    fastnbt::Value::Float(0.0),
+                ])),
+            )],
+        );
+        let err = crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &spun).unwrap_err();
+        assert!(err.to_string().contains("Rotation disagrees"), "{err}");
+        // Health tampered to 1.0, and Health typed as Short: the projection
+        // must show the stored health, nothing else.
+        let wounded = reproject(&valid, &[("Health", Some(fastnbt::Value::Float(1.0)))]);
+        let err = crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &wounded).unwrap_err();
+        assert!(err.to_string().contains("Health disagrees"), "{err}");
+        let typed = reproject(&valid, &[("Health", Some(fastnbt::Value::Short(10)))]);
+        assert!(crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &typed).is_err());
+        // Decoding under the wrong chunk column refuses even a self-consistent
+        // compound.
+        assert!(crate::mobs::decode_snapshot_mob((5, 5), &valid).is_err());
+        // Oversized envelope payload (bound is checked before parsing).
+        let bloated = reproject(
+            &valid,
+            &[(ENVELOPE_KEY, Some(fastnbt::Value::String("x".repeat(5000))))],
+        );
+        let err = crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &bloated).unwrap_err();
+        assert!(err.to_string().contains("oversized"), "{err}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn forged_mob_envelope_payloads_fail_closed() {
+        let (world, mut mobs, path) = mob_store();
+        let rows = mob_samples(&world, &mut mobs);
+        let cow = &rows[0];
+        let zombie = &rows[1];
+        let slime = &rows[4];
+        // Id outside the shared Protocol 5 mob space (below BASE_ID, and the
+        // 1_000_000 ceiling the store's next_id headroom requires).
+        for id in [499_999_i64, 1_000_000_i64] {
+            let forged = repayload_mob(cow, |json| {
+                json["m"]["id"] = serde_json::Value::from(id);
+            });
+            let err = crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &forged).unwrap_err();
+            assert!(err.to_string().contains("mob id space"), "{err}");
+        }
+        // Dead and over-ceiling health pass the Health cross-check (the
+        // projection was rebuilt from the forged row) but break the contract.
+        for health in [0_i64, 301_i64] {
+            let forged = repayload_mob(cow, |json| {
+                json["m"]["health"] = serde_json::Value::from(health);
+            });
+            let err = crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &forged).unwrap_err();
+            assert!(err.to_string().contains("identity invalid"), "{err}");
+        }
+        // A saddle smuggled onto a cow (only pig and horse are saddlable here).
+        let forged = repayload_mob(cow, |json| {
+            json["m"]["saddled"] = serde_json::Value::from(true);
+        });
+        assert!(crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &forged).is_err());
+        // Tame progress outside vanilla's 0..=20 window.
+        let forged = repayload_mob(cow, |json| {
+            json["m"]["tame_progress"] = serde_json::Value::from(21u8);
+        });
+        assert!(crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &forged).is_err());
+        // A splitting cube with size 3 (only 1, 2 and 4 exist).
+        let forged = repayload_mob(slime, |json| {
+            json["m"]["size"] = serde_json::Value::from(3u8);
+        });
+        assert!(crate::mobs::decode_snapshot_mob(chunk_of_mob(slime), &forged).is_err());
+        // A fence anchor on a hostile mob.
+        let forged = repayload_mob(zombie, |json| {
+            json["m"]["fence_anchor"] = serde_json::json!([1, 60, 1]);
+        });
+        assert!(crate::mobs::decode_snapshot_mob(chunk_of_mob(zombie), &forged).is_err());
+        // Kind crossover: a Skeleton payload behind the Cow class label — the
+        // projection agrees with nothing a hostile Skeleton would show.
+        let forged = repayload_mob(cow, |json| {
+            json["m"]["kind"] = serde_json::Value::from("Skeleton");
+        });
+        let err = crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &forged).unwrap_err();
+        assert!(err.to_string().contains("class disagrees"), "{err}");
+        // Envelope version and kind forgeries.
+        let future = reforge(&encode_mob(cow).unwrap(), |json| {
+            json["v"] = serde_json::Value::from(2u8);
+        });
+        let err = crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &future).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown snapshot entity envelope"),
+            "{err}"
+        );
+        let crossed = reforge(&encode_mob(cow).unwrap(), |json| {
+            json["k"] = serde_json::Value::from("dog");
+        });
+        let err = decode_entity(chunk_of_mob(cow), &crossed).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown snapshot entity envelope kind"),
+            "{err}"
+        );
+        // An unknown payload key never rides along (deny_unknown_fields).
+        let smuggled = reforge(&encode_mob(cow).unwrap(), |json| {
+            json["x"] = serde_json::Value::from(1u8);
+        });
+        assert!(crate::mobs::decode_snapshot_mob(chunk_of_mob(cow), &smuggled).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 }

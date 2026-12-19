@@ -20,7 +20,7 @@ const VANILLA_PASSIVE_CAP: usize = 10;
 // A bounded resource guard, not a per-server cap of 70: the natural mob cap
 // scales with the *union* of player-centred 17x17 chunk areas.
 const MAX_NATURAL_PER_CATEGORY: usize = 512;
-const MAX_LOADED_MOBS: usize = 1024;
+pub(crate) const MAX_LOADED_MOBS: usize = 1024;
 const ARROW_CAP: usize = 128;
 // Natural village Iron Golem approximation (see Mobs::spawn_village_golems):
 // one deterministic attempt per 600 simulated ticks (30 s) with a
@@ -110,6 +110,42 @@ impl Kind {
             Self::Wither => 64,
             Self::Wolf => 95,
             Self::Ocelot => 98,
+        }
+    }
+    /// The Java 1.7.10 `EntityList` registry name written into Anvil
+    /// `Entities` compound `id` tags (minecraft-data `data/pc/1.7`
+    /// entities.json, machine-checked in docs/62 §2.2). Distinct from the
+    /// protocol spawn packet's type id and from death messages: `EntityHorse`
+    /// not `Horse`, `VillagerGolem` not `IronGolem`, `LavaSlime` not
+    /// `MagmaCube`, `ZombiePigman` not `PigZombie`, `WitherBoss` not
+    /// `Wither`. The snapshot exporter projects exactly this name and the
+    /// importer cross-checks it against the envelope's species, so a forged
+    /// class label can never restore a different Mob than the one stored.
+    pub(crate) fn nbt_id(self) -> &'static str {
+        match self {
+            Self::Zombie => "Zombie",
+            Self::Cow => "Cow",
+            Self::Pig => "Pig",
+            Self::Horse => "EntityHorse",
+            Self::Sheep => "Sheep",
+            Self::Chicken => "Chicken",
+            Self::Skeleton => "Skeleton",
+            Self::Creeper => "Creeper",
+            Self::Spider => "Spider",
+            Self::CaveSpider => "CaveSpider",
+            Self::Enderman => "Enderman",
+            Self::Slime => "Slime",
+            Self::Witch => "Witch",
+            Self::Ghast => "Ghast",
+            Self::Blaze => "Blaze",
+            Self::ZombiePigman => "ZombiePigman",
+            Self::MagmaCube => "LavaSlime",
+            Self::Villager => "Villager",
+            Self::IronGolem => "VillagerGolem",
+            Self::EnderDragon => "EnderDragon",
+            Self::Wither => "WitherBoss",
+            Self::Wolf => "Wolf",
+            Self::Ocelot => "Ocelot",
         }
     }
     fn passive(self) -> bool {
@@ -553,6 +589,25 @@ struct Mob {
     no_ai: bool,
 }
 impl Mob {
+    /// The single persisted-row contract, shared by [`Mobs::load_or_new`] and
+    /// the Anvil `Entities` snapshot decoder (docs/69) exactly like
+    /// `Hanging::valid` (docs/66) and `StoredBoat::valid` (docs/68): tame
+    /// progress inside the vanilla 0..=20 window, the saddle flag only on
+    /// the two saddlable species this store models, fence anchors only on
+    /// passives, a finite in-bounds position, positive health inside the
+    /// boss ceiling (Wither's 300), and splitting cubes restricted to the
+    /// three real sizes. The id checks (BASE_ID floor, map-key agreement,
+    /// the 1_000_000 next-id headroom) stay with the store, which owns the
+    /// shared ID space.
+    fn valid(&self) -> bool {
+        self.tame_progress <= 20
+            && (matches!(self.kind, Kind::Pig | Kind::Horse) || !self.saddled)
+            && (self.fence_anchor.is_none() || self.kind.passive())
+            && self.position.is_valid()
+            && self.health > 0
+            && self.health <= 300
+            && (!self.kind.splitting() || matches!(self.size, 1 | 2 | 4))
+    }
     fn spawn(self) -> Event {
         let mut body = Vec::new();
         write_varint(self.id as u32, &mut body);
@@ -1206,6 +1261,125 @@ struct MobSnapshot {
     seed: Option<u64>,
     dimension: crate::dimensions::Dimension,
     state: Mobs,
+}
+/// `IRW1` envelope payload for one persisted Mob (docs/69). `m` is the exact
+/// `Mob` serialization the `.mobs.json` state map uses, so the snapshot round
+/// trip cannot drift from the persisted format; every transient `serde(skip)`
+/// field resets to its default on load exactly like a restart.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MobEnvelope {
+    v: u8,
+    k: String,
+    m: Mob,
+}
+/// One persisted Mob prepared for the Anvil `Entities` envelope (docs/69):
+/// the vanilla 1.7.10 `EntityList` class label, the stored position and
+/// health for the `Pos`/`Health` projections, and the exact store row as
+/// envelope JSON bytes.
+pub(crate) struct MobExportRow {
+    pub(crate) class: &'static str,
+    pub(crate) position: PlayerPosition,
+    pub(crate) health: i16,
+    pub(crate) envelope: String,
+}
+/// One Mob accepted by [`decode_snapshot_mob`], opaque until
+/// [`Mobs::adopt_imported`] re-runs the store contract and publishes it into
+/// the live ID space.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImportedMob(Mob);
+
+impl ImportedMob {
+    pub(crate) fn id(self) -> i32 {
+        self.0.id
+    }
+}
+/// Decode one snapshot Mob envelope (docs/69). Fail-closed on every
+/// divergence, exactly like `decode_drop`/`decode_hanging`/`decode_boat`:
+/// the shared store contract [`Mob::valid`], the Protocol 5 ID space
+/// (BASE_ID floor and the 1_000_000 headroom `next_id` needs), the chunk
+/// column of the stored position, and the full vanilla cross-check — the
+/// class label must equal the envelope species' 1.7.10 `EntityList` name
+/// (so a `Cow` payload behind a `Skeleton` label refuses), the three `Pos`
+/// doubles must sit inside 0.05 of the stored position, `Motion` doubles
+/// and `Rotation` floats inside 0.05 of the zero projection, and `Health`
+/// inside 0.05 of the stored health. A tampered snapshot can never restore
+/// a different Mob than the one its vanilla projection shows.
+pub(crate) fn decode_snapshot_mob(
+    chunk: (i32, i32),
+    value: &fastnbt::Value,
+) -> io::Result<ImportedMob> {
+    let (fields, kind_name) = crate::snapshot_entities::envelope_of(value)?;
+    if kind_name != "mob" {
+        return Err(invalid("snapshot entity is not a mob"));
+    }
+    let payload = crate::snapshot_entities::envelope_text(fields)?;
+    let envelope: MobEnvelope =
+        serde_json::from_str(payload).map_err(|_| invalid("invalid snapshot entity envelope"))?;
+    if envelope.v != crate::snapshot_entities::ENVELOPE_VERSION || envelope.k != "mob" {
+        return Err(invalid("unknown snapshot entity envelope"));
+    }
+    let mob = envelope.m;
+    if mob.id < BASE_ID || mob.id >= 1_000_000 {
+        return Err(invalid("snapshot mob id outside the shared mob id space"));
+    }
+    if !mob.valid() {
+        return Err(invalid("snapshot mob identity invalid"));
+    }
+    let at = (
+        (mob.position.x.floor() as i32).div_euclid(16),
+        (mob.position.z.floor() as i32).div_euclid(16),
+    );
+    if at != chunk {
+        return Err(invalid("snapshot mob outside its chunk column"));
+    }
+    let expected_class = mob.kind.nbt_id();
+    if !matches!(fields.get("id"), Some(fastnbt::Value::String(class)) if class == expected_class) {
+        return Err(invalid("snapshot mob class disagrees with its envelope"));
+    }
+    let coordinates = match fields.get("Pos") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 3 => entries,
+        _ => return Err(invalid("snapshot mob Pos must hold three doubles")),
+    };
+    for (index, coordinate) in coordinates.iter().enumerate() {
+        let fastnbt::Value::Double(seen) = coordinate else {
+            return Err(invalid("snapshot mob Pos entries must be doubles"));
+        };
+        let exact = [mob.position.x, mob.position.y, mob.position.z][index];
+        if (*seen - exact).abs() > 0.05 {
+            return Err(invalid("snapshot mob Pos disagrees with its envelope"));
+        }
+    }
+    let motion = match fields.get("Motion") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 3 => entries,
+        _ => return Err(invalid("snapshot mob Motion must hold three doubles")),
+    };
+    for entry in motion {
+        let fastnbt::Value::Double(seen) = entry else {
+            return Err(invalid("snapshot mob Motion entries must be doubles"));
+        };
+        if seen.abs() > 0.05 {
+            return Err(invalid("snapshot mob Motion disagrees with its envelope"));
+        }
+    }
+    let rotation = match fields.get("Rotation") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 2 => entries,
+        _ => return Err(invalid("snapshot mob Rotation must hold two floats")),
+    };
+    for entry in rotation {
+        let fastnbt::Value::Float(seen) = entry else {
+            return Err(invalid("snapshot mob Rotation entries must be floats"));
+        };
+        if f64::from(*seen).abs() > 0.05 {
+            return Err(invalid("snapshot mob Rotation disagrees with its envelope"));
+        }
+    }
+    match fields.get("Health") {
+        Some(fastnbt::Value::Float(seen))
+            if (f64::from(*seen) - f64::from(mob.health)).abs() <= 0.05 => {}
+        _ => return Err(invalid("snapshot mob Health disagrees with its envelope")),
+    }
+    Ok(ImportedMob(mob))
 }
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
@@ -1920,15 +2094,7 @@ impl Mobs {
                         || spec.spawn_range > 32
                 })
                 || value.entities.iter().any(|(&id, mob)| {
-                    id < BASE_ID
-                        || mob.tame_progress > 20
-                        || (mob.saddled && !matches!(mob.kind, Kind::Pig | Kind::Horse))
-                        || (mob.fence_anchor.is_some() && !mob.kind.passive())
-                        || id != mob.id
-                        || !mob.position.is_valid()
-                        || mob.health <= 0
-                        || mob.health > 300
-                        || (mob.kind.splitting() && !matches!(mob.size, 1 | 2 | 4))
+                    id < BASE_ID || id != mob.id || !mob.valid()
                 })
                 || value.arrows.iter().any(|(&id, arrow)| {
                     id < BASE_ID
@@ -1983,6 +2149,76 @@ impl Mobs {
         file.sync_all()?;
         fs::rename(tmp, path)?;
         Ok(())
+    }
+    /// Track C4x-3 (docs/69): every persisted Mob as one Anvil `Entities`
+    /// envelope row, in ID order. The vanilla projection carries the
+    /// 1.7.10 `EntityList` label, the stored position, a zero `Motion` and
+    /// `Rotation` (the persisted row has no motion, exactly like a freshly
+    /// summoned idle Mob) and the stored health; the full engine row rides
+    /// only in the envelope bytes, the same documented projection choice as
+    /// drops, hangings and vehicles (docs/63/66/68). The per-envelope
+    /// 4096-byte bound is enforced here, so a world whose live row cannot
+    /// fit (an extreme custom name plus a full horse pack) refuses export
+    /// whole instead of dropping the Mob silently.
+    pub(crate) fn export_entity_rows(&self) -> io::Result<Vec<MobExportRow>> {
+        self.entities
+            .values()
+            .map(|mob| {
+                let envelope = MobEnvelope {
+                    v: crate::snapshot_entities::ENVELOPE_VERSION,
+                    k: "mob".to_string(),
+                    m: *mob,
+                };
+                let payload = serde_json::to_vec(&envelope)
+                    .map_err(|_| invalid("snapshot mob envelope serialization failed"))?;
+                if payload.len() as u64 > crate::snapshot_entities::MAX_ENVELOPE_BYTES {
+                    return Err(invalid("snapshot mob envelope oversized"));
+                }
+                let text =
+                    String::from_utf8(payload).map_err(|_| invalid("envelope must be UTF-8"))?;
+                Ok(MobExportRow {
+                    class: mob.kind.nbt_id(),
+                    position: mob.position,
+                    health: mob.health,
+                    envelope: text,
+                })
+            })
+            .collect()
+    }
+    /// Publish imported Mobs into the live store (docs/69): ids are adopted
+    /// verbatim and `next_id` is advanced past the highest imported id, so a
+    /// later live spawn can never silently overwrite an imported row — the
+    /// same contract as `from_snapshot` for drops, hangings and vehicles
+    /// (docs/63/66/68). Defense in depth: the shared row contract, the
+    /// ID-space floor and the 1_000_000 headroom, and collisions against
+    /// every category sharing the Protocol 5 ID space (mobs, arrows, orbs)
+    /// all run again here, and the whole store stays inside
+    /// [`MAX_LOADED_MOBS`].
+    pub(crate) fn adopt_imported(&mut self, rows: &[ImportedMob]) -> io::Result<usize> {
+        let mut added = 0;
+        let mut max_id = self.next_id - 1;
+        for ImportedMob(mob) in rows {
+            let mob = *mob;
+            if mob.id < BASE_ID || mob.id >= 1_000_000 || !mob.valid() {
+                return Err(invalid("imported mob row violates the store contract"));
+            }
+            if self.entities.contains_key(&mob.id)
+                || self.arrows.contains_key(&mob.id)
+                || self.orbs.contains_key(&mob.id)
+            {
+                return Err(invalid("imported mob id collides with a live entity"));
+            }
+            if self.entities.len() + 1 > MAX_LOADED_MOBS {
+                return Err(invalid("imported mobs exceed the loaded-Mob cap"));
+            }
+            max_id = max_id.max(mob.id);
+            self.entities.insert(mob.id, mob);
+            added += 1;
+        }
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
+        Ok(added)
     }
     /// Attach a lossless vanilla spawner parameter override at a block
     /// position. Only Anvil import calls this: 1.7.10 survival offers no way
@@ -14442,5 +14678,85 @@ mod protocol5_facing_regression_tests {
         let deflected = mobs.arrows.get(&fireball).expect("fireball lives on");
         assert!(deflected.reflected);
         assert!(deflected.velocity[0] > 0.9, "flown back along +x");
+    }
+
+    /// docs/69: `adopt_imported` defense in depth. Rows arrive already
+    /// validated by the snapshot decoder, but the publish step re-runs the
+    /// contract and the shared-ID-space collision rules — a broken row (a
+    /// `ImportedMob` can only be built inside this module, which is exactly
+    /// why) and an id that a live entity already holds must both refuse the
+    /// whole publish, and `next_id` must end above every adopted id.
+    #[test]
+    fn adopt_imported_preserves_ids_and_refuses_collisions() {
+        let world = World::new();
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-adopt-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut source = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 90.0,
+            z: 0.5,
+        };
+        source
+            .summon_command(&world, "Cow", at, &SummonOptions::default())
+            .unwrap();
+        let rows: Vec<ImportedMob> = source
+            .export_entity_rows()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let encoded = crate::snapshot_entities::encode_mob(row).unwrap();
+                let chunk = (
+                    (row.position.x.floor() as i32).div_euclid(16),
+                    (row.position.z.floor() as i32).div_euclid(16),
+                );
+                decode_snapshot_mob(chunk, &encoded).unwrap()
+            })
+            .collect();
+        let mut target =
+            Mobs::load_or_new(&world, true, 2, &path.with_extension("target")).unwrap();
+        assert_eq!(target.adopt_imported(&rows).unwrap(), 1);
+        assert!(target.entities.contains_key(&500_000));
+        assert_eq!(target.next_id, 500_001, "next must clear the adopted id");
+        // A second adoption of the same ids collides with the live row.
+        let err = target.adopt_imported(&rows).unwrap_err();
+        assert!(err.to_string().contains("collides"), "{err}");
+        // Defense in depth: a hand-broken row (dead health) is refused even
+        // though the type system alone cannot express it from outside.
+        let mut broken = *target.entities.get(&500_000).unwrap();
+        broken.health = 0;
+        let err = target.adopt_imported(&[ImportedMob(broken)]).unwrap_err();
+        assert!(err.to_string().contains("store contract"), "{err}");
+        // An id held by an Arrow (shared Protocol 5 ID space) also refuses,
+        // and only the collision rule catches it: the id is inside the mob
+        // ID space and the row is otherwise a valid live Mob.
+        let arrow_id = 500_500;
+        let mut arrow_owner = *target.entities.get(&500_000).unwrap();
+        arrow_owner.id = arrow_id;
+        target.arrows.insert(
+            arrow_id,
+            Arrow {
+                id: arrow_id,
+                position: at,
+                velocity: [0.0; 3],
+                shooter: None,
+                shooter_kind: None,
+                hostile: false,
+                kind: ProjectileKind::Arrow,
+                age: 0,
+                damage: 1,
+                reflected: false,
+            },
+        );
+        let err = target
+            .adopt_imported(&[ImportedMob(arrow_owner)])
+            .unwrap_err();
+        assert!(err.to_string().contains("collides"), "{err}");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("target"));
     }
 }

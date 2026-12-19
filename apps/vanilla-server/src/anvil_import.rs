@@ -97,6 +97,7 @@ struct Restored {
     hangings: Vec<crate::hanging::Hanging>,
     boats: Vec<crate::vehicles::StoredBoat>,
     carts: Vec<crate::minecarts::StoredCart>,
+    mobs: Vec<crate::mobs::ImportedMob>,
 }
 
 fn reject(reason: impl std::fmt::Display) -> io::Error {
@@ -465,6 +466,19 @@ fn decode_chunk(
                 }
                 restored.carts.push(cart);
             }
+            crate::snapshot_entities::SnapshotEntity::Mob(mob) => {
+                // Track C4x-3 (docs/69): the decoded row is opaque
+                // (ImportedMob) until publish; the chunk-span duplicate check
+                // mirrors drops/hangings/vehicles, and the loaded-Mob cap is
+                // the store's own MAX_LOADED_MOBS.
+                if restored.mobs.len() + 1 > crate::mobs::MAX_LOADED_MOBS {
+                    return Err(invalid("snapshot entities exceed the mob cap"));
+                }
+                if restored.mobs.iter().any(|seen| seen.id() == mob.id()) {
+                    return Err(invalid("duplicate snapshot mob id"));
+                }
+                restored.mobs.push(*mob);
+            }
         }
     }
     if chunk.sections.len() > 16 {
@@ -714,15 +728,25 @@ fn publish_containers(destination: &Path, restored: &Restored, world: &World) ->
         write_sidecar(&Brewers::location(destination), &store.encoded()?)?;
         published += 1;
     }
-    if !restored.spawners.is_empty() {
+    if !restored.spawners.is_empty() || !restored.mobs.is_empty() {
         // Spawner overrides ride the mob snapshot: the server loads them at
         // startup and the exporter projects them back verbatim. A foreign
         // snapshot fails closed inside load_or_new (seed/dimension check).
+        // Track C4x-3 (docs/69): enveloped Mobs join the same publish step.
+        // adopt_imported re-runs the store contract, refuses ID collisions
+        // against every category sharing the Protocol 5 ID space and
+        // advances next_id past the highest imported id, so a live spawn
+        // can never silently overwrite an imported row. Mobs have no
+        // supporting-block contract (unlike boats, carts and hangings): a
+        // stored row only has to sit inside the world bounds, which the
+        // shared Mob::valid contract enforces, exactly like the store's own
+        // restart load.
         let path = destination.with_extension("mobs.json");
         let mut mobs = crate::mobs::Mobs::load_or_new(world, true, 1, &path)?;
         for (pos, spec) in &restored.spawners {
             mobs.set_spawner_spec(*pos, spec.clone())?;
         }
+        mobs.adopt_imported(&restored.mobs)?;
         mobs.save(world)?;
         published += 1;
     }
@@ -2025,6 +2049,176 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Track C4x-3 (docs/69): real `/summon`-path Mobs persisted to a live
+    /// `.mobs.json` — named Zombie, tamed chested EntityHorse, profession-4
+    /// Villager, Cow and the 300-HP Wither boss — round-trip through the
+    /// real `--export-anvil` and `--import-anvil` paths. The publish step's
+    /// republished sidecar passes the store's own full load contract, and
+    /// every entity row comes back byte-identical, ids included: the store
+    /// level fields (next_id, spawner tables) legitimately belong to the new
+    /// destination world, but not one Mob row may drift.
+    #[test]
+    fn mobs_roundtrip_through_snapshot_entities() {
+        use crate::mobs::{Mobs, SummonOptions};
+        use crate::player::PlayerPosition;
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-mobs-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.irw");
+        let world = World::new();
+        let mut mobs =
+            Mobs::load_or_new(&world, true, 2, &src.with_extension("mobs.json")).unwrap();
+        let spot = |x: f64, y: f64, z: f64| PlayerPosition { x, y, z };
+        mobs.summon_command(
+            &world,
+            "Zombie",
+            spot(0.5, 90.0, 0.5),
+            &SummonOptions {
+                custom_name: Some("RustTester".to_string()),
+                name_visible: true,
+                ..SummonOptions::default()
+            },
+        )
+        .unwrap();
+        mobs.summon_command(
+            &world,
+            "EntityHorse",
+            spot(2.5, 90.0, 0.5),
+            &SummonOptions {
+                tamed: true,
+                variant: 1,
+                chested: true,
+                ..SummonOptions::default()
+            },
+        )
+        .unwrap();
+        mobs.summon_command(
+            &world,
+            "Villager",
+            spot(4.5, 90.0, 0.5),
+            &SummonOptions {
+                profession: Some(4),
+                ..SummonOptions::default()
+            },
+        )
+        .unwrap();
+        mobs.summon_command(
+            &world,
+            "Cow",
+            spot(6.5, 90.0, 0.5),
+            &SummonOptions::default(),
+        )
+        .unwrap();
+        mobs.summon_command(
+            &world,
+            "WitherBoss",
+            spot(8.5, 110.0, 0.5),
+            &SummonOptions::default(),
+        )
+        .unwrap();
+        mobs.save(&world).unwrap();
+        let source_rows = mobs.export_entity_rows().unwrap();
+        assert_eq!(source_rows.len(), 5);
+
+        let snap = root.join("snapshot");
+        export_with_storage(&world, &snap, &src).unwrap();
+        let target = root.join("recovered.irw");
+        let imported = import(&snap, &target);
+        assert!(imported.is_ok(), "import failed: {:?}", imported.err());
+
+        // The republished sidecar satisfies the store's own contract — the
+        // same load_or_new validation a restart would run, identity gates
+        // included — and every entity row is byte-identical.
+        let recovered = World::load(&target).unwrap();
+        let loaded =
+            Mobs::load_or_new(&recovered, true, 2, &target.with_extension("mobs.json")).unwrap();
+        let restored_rows = loaded.export_entity_rows().unwrap();
+        assert_eq!(restored_rows.len(), 5);
+        for (before, after) in source_rows.iter().zip(restored_rows.iter()) {
+            assert_eq!(before.class, after.class);
+            assert_eq!(
+                before.envelope, after.envelope,
+                "the Mob row must come back byte-exact, id, custom name, horse \
+                 pack, profession and boss health included"
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A forged mob envelope never reaches publish: the decoder refuses it
+    /// inside `decode_chunk` (the store contract fires even with the
+    /// projection rebuilt to agree with the forged row), so nothing ever
+    /// lands in `Restored.mobs` for the publish step to adopt.
+    #[test]
+    fn forged_mob_envelopes_refuse_before_publish() {
+        use crate::mobs::{Mobs, SummonOptions};
+        use crate::player::PlayerPosition;
+        let world = World::new();
+        let path = std::env::temp_dir().join(format!(
+            "ir1710-anvil-mob-forge-{}-{:?}.mobs.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut mobs = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        mobs.summon_command(
+            &world,
+            "Cow",
+            PlayerPosition {
+                x: 0.5,
+                y: 90.0,
+                z: 0.5,
+            },
+            &SummonOptions::default(),
+        )
+        .unwrap();
+        let row = mobs.export_entity_rows().unwrap().pop().unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&row.envelope).unwrap();
+        json["m"]["health"] = serde_json::Value::from(0_i64);
+        let forged = fastnbt::Value::Compound(std::collections::HashMap::from([
+            (
+                "id".to_string(),
+                fastnbt::Value::String(row.class.to_string()),
+            ),
+            (
+                "Pos".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(row.position.x),
+                    fastnbt::Value::Double(row.position.y),
+                    fastnbt::Value::Double(row.position.z),
+                ]),
+            ),
+            (
+                "Motion".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(0.0),
+                    fastnbt::Value::Double(0.0),
+                    fastnbt::Value::Double(0.0),
+                ]),
+            ),
+            (
+                "Rotation".to_string(),
+                fastnbt::Value::List(vec![fastnbt::Value::Float(0.0), fastnbt::Value::Float(0.0)]),
+            ),
+            ("Health".to_string(), fastnbt::Value::Float(0.0)),
+            (
+                "IRW1".to_string(),
+                fastnbt::Value::String(serde_json::to_string(&json).unwrap()),
+            ),
+        ]));
+        let nbt = chunk_with_entities(0, 0, &[forged]);
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+        assert!(err.to_string().contains("identity invalid"), "{err}");
+        assert!(restored.mobs.is_empty());
+        fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn foreign_vanilla_entities_stay_fail_closed_in_decode() {
         // A vanilla-shaped dropped-item compound with no IRW1 envelope is
@@ -2140,6 +2334,42 @@ mod tests {
         let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
         assert!(err.to_string().contains("IRW1"), "{err}");
         assert!(restored.carts.is_empty());
+
+        // Track C4x-3 (docs/69): a real 1.7.10 Zombie and EntityHorse —
+        // full living-entity keys, no envelope — are exactly what a foreign
+        // world carries, and refuse whole like every other foreign entity.
+        for class in ["Zombie", "EntityHorse"] {
+            let mob = fastnbt::Value::Compound(
+                [
+                    ("id".to_string(), fastnbt::Value::String(class.to_string())),
+                    (
+                        "Pos".to_string(),
+                        fastnbt::Value::List(vec![
+                            fastnbt::Value::Double(1.5),
+                            fastnbt::Value::Double(90.0),
+                            fastnbt::Value::Double(1.5),
+                        ]),
+                    ),
+                    (
+                        "Motion".to_string(),
+                        fastnbt::Value::List(vec![
+                            fastnbt::Value::Double(0.0),
+                            fastnbt::Value::Double(0.0),
+                            fastnbt::Value::Double(0.0),
+                        ]),
+                    ),
+                    ("Health".to_string(), fastnbt::Value::Float(20.0)),
+                ]
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+            );
+            let nbt = chunk_with_entities(0, 0, &[mob]);
+            let mut world = World::new();
+            let mut restored = Restored::default();
+            let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+            assert!(err.to_string().contains("IRW1"), "{err}");
+            assert!(restored.mobs.is_empty());
+        }
 
         // The same position with a genuine envelope decodes cleanly.
         let item = crate::ground_items::GroundItem {
