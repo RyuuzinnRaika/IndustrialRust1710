@@ -15,9 +15,10 @@
 //! flammable set are this server's pinned gameplay values, not a
 //! bit-verified reproduction of `World.updateWeather` probabilities (the
 //! decompiled source for those numbers is not in this repository, and the
-//! protocol/persistence layers above them are 1.7.10-exact). A strike never
-//! damages entities and never charges creepers; entity-level lightning
-//! effects need the damage-origin review and stay out of scope.
+//! protocol/persistence layers above them are 1.7.10-exact). A strike
+//! damages entities through `Mobs::queue_lightning_hits` (docs/65 §7);
+//! creeper charging and the brown mooshroom stay unemulated until their
+//! metadata indices are verified for this engine.
 use crate::multiplayer::Event;
 use crate::world::World;
 use std::io;
@@ -64,6 +65,9 @@ pub struct Strike {
     /// S2C 0x2C Spawn Global Entity (Int entity id, Byte type 1, Int x/y/z
     /// fixed-point at 1/32 block).
     pub bolt: Event,
+    /// World cell the bolt struck (column x, surface y, column z). Callers
+    /// use it for the entity-damage box (docs/65 follow-up).
+    pub position: (i32, i32, i32),
     /// Cells that changed to fire and need the normal 0x23 block update.
     pub ignited: Vec<(i32, i32, i32)>,
 }
@@ -129,7 +133,11 @@ pub fn strike(
     if ignitable && world.update_and_save(path, x, surface + 1, z, 51 << 4)? {
         ignited.push((x, surface + 1, z));
     }
-    Ok(Some(Strike { bolt, ignited }))
+    Ok(Some(Strike {
+        bolt,
+        position: (x, surface, z),
+        ignited,
+    }))
 }
 
 #[cfg(test)]

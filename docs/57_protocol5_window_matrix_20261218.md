@@ -136,4 +136,4 @@
 6. ~~**A10 多ディメンション staging API の接続**~~ — 本 PR で解消済み (docs/60)。ポータル移動・死亡リスポーン・加入ルーティング・次元別 fanout は元から配線済みで、stale 化していた `allow(dead_code)` を監査・除去。唯一未配線だった `TravelCheckpoint` を意図ジャーナルとして両移動経路とログイン復旧へ接続し、失効・破損 checkpoint が二重転送しないこと (docs/33 ケース8) を add103 wire (kill -9 再現含む) で固定。実機 (#573) 確認は NOT_RUN のまま据置き。
 7. **(12-19 時点の次目標) C4x 残存エンティティ** — 車両 (`track-c4x-2-vehicles` 並行作業中) → C4d Mob エンベロープ (`mobs.json` 級フィールド×種)。C4a/b/c で確立した `IRW1` エンベロープ方式の流用で、レーン所有は並行セッション (着手前にブランチ競合確認必須)。
 8. **(12-19 時点の次目標) Mob 6 種の未実装種**: Squid/Silverfish/Mooshroom/SnowMan/WitherSkeleton (Skeleton Type:1)/Bat。1.7.10 のみ・`Kind` の網羅 match が追加を強制するため漏れはコンパイルエラーで出る。C4d と同一ファイルを触るため順序調整要。
-9. **(12-19 時点の次目標) 落雷の後続**: エンティティダメージ・クリーパー帯電・火の伝搬 (docs/65 で逸脱として明記済みの範囲。damage-origin 設計レビューが必要)。
+9. **(12-19 時点の次目標) 落雷の後続**: ~~エンティティダメージ~~ → **同日実装** (docs/65 §7・`queue_lightning_hits`・`Lightning` 由来・死因メッセージ)。残: クリーパー帯電・茶モッシュルーム (metadata index 実測待ち)・火の伝搬。

@@ -58,8 +58,10 @@
 - 600 tick の間隔・±64 の半径・燃焼表は**本サーバーの固定ゲームプレイ値**。
   `World.updateWeather` の正確な確率/範囲/燃焼伝搬表は復元ソースが
   リポジトリに無いため再現主張しない。プロトコル・永続化層は 1.7.10 正確。
-- 落雷は**エンティティへダメージを与えず**クリーパーの帯電もしない
-  (damage-origin 設計のレビューが必要 — 追跡後続)。
+- ~~落雷は**エンティティへダメージを与えず**~~ → **同日 follow-up で実装**
+  (§7。エンティティダメージ + `Lightning` 由来 + 死因メッセージ)。クリーパーの
+  帯電・茶モッシュルーム化は metadata index が本エンジンで未検証のため
+  引き続き後続。
 - 火の伝搬 (隣接燃焼) はエンジンに既存の火エンジンが無い為そのま
   ま (着火点のみ。既存の雨消火は効く)。
 
@@ -104,3 +106,29 @@
 本作業は専用 worktree `weather-lightning` へ分離して検証した。相手の
 未コミット WIP は破壊せず stash@{0} と `%TEMP%\foreign-hanging-wip-20261219.patch`
 に二重保存してある。
+
+## 7. エンティティダメージ follow-up (2026-12-19)
+
+落雷がエンティティを傷めるようにした (`Mobs::queue_lightning_hits`)。
+
+- **被弾範囲 (固定値)**: struck セル中心から Chebyshev 水平 ≤ 3.5 ブロック、
+  地表直上セルから鉛直 ≤ 2.5 ブロック (地上エンティティ向けの AABB 等価)。
+  vanilla `EntityLightningBolt` の AABB expand(3,0,3) 相当だが復元ソースが
+  無いため本サーバーの固定値として明記。
+- **ダメージ**: 発生源では一律 5 (2.5 ハート)。プレイヤーは既存の
+  blast ダメージきょうパイプライン (`pending_blast_damage`) に合流するため、
+  **このサーバーの難易度スケーリングとアーマー減算がそのまま適用される**。
+  vanilla の lightningBolt は non-blockable (アーマー/難易度非適用) で、
+  これは記録済みの逸脱 — 帰属 (`DamageOrigin::Lightning`) と死因メッセージ
+  ("was struck by lightning" = 1.7.10 の death.attack.lightning 語彙) が正確。
+  雷雨と爆発が同一 tick に当たれば従来どおり `Mixed` になる。
+- **Mob の死後処理は爆殺と完全同一**: status 2/3・health metadata・ノックバック・
+  death drop・slime 分裂・ライダー脱着・destroy。weather kill は XP orb を
+  生成しない (非戦闘キル)。 MOB 状態は packet 配信前に save (TNT と同一順序、
+  World → Mob ロック順を厳守)。
+- **テスト**: 箱内のみ被弾 (辺縁 3.5 は内 / 4.0 と鉛直 3.0 は外・一律 5 ダメージ)、
+  瀕死 Mob の死亡 + 羊の loot + XP orb なし、近接参加者に `Lightning` 由来の
+  pending、遠方参加者 0、`DeathCause::Lightning` の code/メッセージ。
+- **据え置き**: クリーパー帯電・茶モッシュルーム (metadata index 未検証 —
+  0x2C エラータと同じ過ちを避けるため実測ソースが揃うまで保留)、
+  火の伝搬。

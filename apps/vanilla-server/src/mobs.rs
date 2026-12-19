@@ -1070,6 +1070,11 @@ pub enum DamageOrigin {
         source_id: Option<i32>,
     },
     WitherEffect,
+    /// A weather bolt (docs/65). Damage enters through the same queued
+    /// pipeline as blasts, so it follows this server's difficulty scaling
+    /// and armour rules - vanilla's unblockable/unscaled lightning is a
+    /// recorded deviation, the attribution and death message are not.
+    Lightning,
     Mixed,
     Unknown,
 }
@@ -1725,6 +1730,15 @@ fn blast_damage(world: &World, blast: &Explosion, target: PlayerPosition) -> u8 
     ((impact * impact + impact) * 7.0 * blast.radius + 1.0)
         .floor()
         .clamp(0.0, 255.0) as u8
+}
+/// A bolt hits an entity whose box overlaps the strike column: pinned as
+/// Chebyshev distance at most 3.5 blocks horizontally from the struck cell
+/// centre and 2.5 vertically from the cell above the surface (see
+/// `Mobs::queue_lightning_hits`).
+fn lightning_reaches(bolt: PlayerPosition, entity: PlayerPosition) -> bool {
+    (entity.x - bolt.x).abs() <= 3.5
+        && (entity.z - bolt.z).abs() <= 3.5
+        && (entity.y - bolt.y).abs() <= 2.5
 }
 /// Shared 1.7.10 Mob collision dimensions for arrows and their tick snapshots.
 fn projectile_hitbox(mob: &Mob) -> (f64, f64) {
@@ -2649,6 +2663,70 @@ impl Mobs {
         }
         events
     }
+    /// Lightning strike damage (docs/65 follow-up). The bolt scorches every
+    /// living thing in its box: pinned as Chebyshev distance at most 3.5
+    /// horizontally from the struck cell centre and 2.5 vertically from the
+    /// cell above the surface (the AABB-equivalent for ground-level
+    /// entities). Flat 5 damage at the source through the shared queued
+    /// pipeline - see `DamageOrigin::Lightning` for the scaling deviation.
+    /// Deaths mirror explosion kills exactly (drops, splits, riders).
+    /// Charged creepers and brown mooshrooms are NOT emulated: the metadata
+    /// indices stay unverified for this engine (docs/65).
+    pub fn queue_lightning_hits(
+        &mut self,
+        at: PlayerPosition,
+        participants: &[(i32, PlayerPosition)],
+    ) -> Vec<Event> {
+        const DAMAGE: u8 = 5;
+        let mut events = Vec::new();
+        for &(id, player) in participants {
+            if !lightning_reaches(at, player) {
+                continue;
+            }
+            let entry = self
+                .pending_blast_damage
+                .entry(id)
+                .or_insert((0, DamageOrigin::Lightning));
+            entry.0 = entry.0.saturating_add(DAMAGE).min(40);
+            if entry.1 != DamageOrigin::Lightning {
+                entry.1 = DamageOrigin::Mixed;
+            }
+        }
+        let affected: Vec<_> = self
+            .entities
+            .values()
+            .filter(|mob| lightning_reaches(at, mob.position))
+            .map(|mob| mob.id)
+            .collect();
+        let mut dead = Vec::new();
+        for id in affected {
+            if let Some(mob) = self.entities.get_mut(&id) {
+                mob.health -= i16::from(DAMAGE);
+                events.push(mob.status(if mob.health <= 0 { 3 } else { 2 }));
+                if mob.health > 0 {
+                    events.push(mob.health_metadata());
+                    events.push(mob.knockback_from(at));
+                }
+                if mob.health <= 0 {
+                    dead.push(id);
+                }
+            }
+        }
+        for id in dead {
+            if let Some(mob) = self.entities.remove(&id) {
+                if let Some(drop) = mob.death_drop() {
+                    self.pending_drops.push(drop);
+                }
+                self.pending_drops.extend(mob.extra_death_drops());
+                events.push(multiplayer::destroy(id));
+                let last = mob.position;
+                events.extend(self.split(mob));
+                self.detach_riders(id, last, &mut events);
+            }
+        }
+        events
+    }
+
     /// Attack a mob with authoritative held equipment, reach and cooldown.
     pub fn player_attack(
         &mut self,
@@ -12513,6 +12591,115 @@ mod tests {
         assert_eq!(mobs.hurt_player(1, nearby, 10), 0);
         assert_eq!(mobs.hurt_player(2, nearby, 10), 0);
         assert_eq!(mobs.hurt_player(3, far, 10), 0);
+    }
+
+    #[test]
+    fn lightning_strike_damages_mobs_inside_the_box_only() {
+        let bolt = PlayerPosition {
+            x: 10.5,
+            y: 65.0,
+            z: 10.5,
+        };
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::Pig, bolt, false);
+        let struck = mobs.next_id - 1;
+        // Exactly on the pinned 3.5 Chebyshev edge, and one block beyond it.
+        mobs.insert(
+            Kind::Pig,
+            PlayerPosition {
+                x: 14.0,
+                y: 65.0,
+                z: 10.5,
+            },
+            false,
+        );
+        let edge = mobs.next_id - 1;
+        mobs.insert(
+            Kind::Pig,
+            PlayerPosition {
+                x: 14.5,
+                y: 65.0,
+                z: 10.5,
+            },
+            false,
+        );
+        let outside = mobs.next_id - 1;
+        // Same column but two storeys above: the vertical box is 2.5, and
+        // a mob at 3.0 above the bolt cell must stay untouched.
+        mobs.insert(
+            Kind::Pig,
+            PlayerPosition {
+                x: 10.5,
+                y: 68.0,
+                z: 10.5,
+            },
+            false,
+        );
+        let aloft = mobs.next_id - 1;
+
+        let events = mobs.queue_lightning_hits(bolt, &[]);
+        assert_eq!(mobs.entities[&struck].health, 5, "flat 5 damage");
+        assert_eq!(mobs.entities[&edge].health, 5, "the edge is inside");
+        assert_eq!(mobs.entities[&outside].health, 10, "beyond the box");
+        assert_eq!(mobs.entities[&aloft].health, 10, "above the box");
+        // Two victims: hurt status (0x1a value 2), health metadata and a
+        // knockback each; nobody died, so no destroy packets exist.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.id == 0x1a && event.body.last() == Some(&2))
+                .count(),
+            2
+        );
+        assert!(
+            !events.iter().any(|event| event.id == 0x13),
+            "healthy pigs survive the bolt"
+        );
+    }
+
+    #[test]
+    fn lightning_finishes_wounded_mobs_and_queues_lightning_player_hits() {
+        let bolt = PlayerPosition {
+            x: 10.5,
+            y: 65.0,
+            z: 10.5,
+        };
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::Sheep, bolt, false);
+        let id = mobs.next_id - 1;
+        mobs.entities.get_mut(&id).unwrap().health = 3;
+        let near = PlayerPosition {
+            x: 11.5,
+            y: 65.0,
+            z: 10.5,
+        };
+        let far = PlayerPosition {
+            x: 40.5,
+            y: 65.0,
+            z: 10.5,
+        };
+        let events = mobs.queue_lightning_hits(bolt, &[(7, near), (8, far)]);
+        assert!(!mobs.entities.contains_key(&id));
+        assert!(events
+            .iter()
+            .any(|event| event.id == 0x1a && event.body.last() == Some(&3)));
+        assert!(events.iter().any(|event| event.id == 0x13));
+        assert!(
+            !events.iter().any(|event| event.id == 0x11),
+            "a weather kill mints no XP orb events"
+        );
+        let drops = mobs.take_drops();
+        assert!(
+            drops.iter().any(|(stack, _)| stack.id == 35),
+            "the sheep drops its loot like any other death"
+        );
+        // The near participant carries the queued Lightning origin; the far
+        // one carries nothing.
+        let hit = mobs.hurt_player_detailed(7, near, 50, 20.0);
+        assert!(hit.amount > 0);
+        assert_eq!(hit.origin, DamageOrigin::Lightning);
+        let miss = mobs.hurt_player_detailed(8, far, 50, 20.0);
+        assert_eq!(miss.amount, 0);
     }
 
     /// ADD-049 / #473: an explosion chain that overlaps the same Mob must

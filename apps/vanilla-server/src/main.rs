@@ -3093,6 +3093,7 @@ fn play(
                         DeathCause::Explosion { kind, source_id }
                     }
                     DamageOrigin::WitherEffect => DeathCause::WitherEffect,
+                    DamageOrigin::Lightning => DeathCause::Lightning,
                     DamageOrigin::Mixed => DeathCause::Mixed,
                     DamageOrigin::Unknown => DeathCause::CombatOrExplosion,
                 };
@@ -11956,6 +11957,34 @@ fn main() -> io::Result<()> {
                             furnace_hub.broadcast(hit.bolt);
                             for (x, y, z) in hit.ignited {
                                 furnace_hub.broadcast(block_change_event(&gravity_world, x, y, z));
+                            }
+                            // Entity damage (docs/65 follow-up): the bolt
+                            // scorches Mobs and queues player hits inside
+                            // its box through the shared blast pipeline.
+                            // Entity state persists before Mob health and
+                            // death packets publish, exactly like TNT.
+                            let bolt_at = PlayerPosition {
+                                x: f64::from(hit.position.0) + 0.5,
+                                y: f64::from(hit.position.1 + 1),
+                                z: f64::from(hit.position.2) + 0.5,
+                            };
+                            if let Ok(participants) = furnace_hub.participants() {
+                                let mut creatures = match tnt_mobs.lock() {
+                                    Ok(value) => value,
+                                    Err(_) => return,
+                                };
+                                let packets =
+                                    creatures.queue_lightning_hits(bolt_at, &participants);
+                                if !packets.is_empty() {
+                                    if let Err(error) = creatures.save(&gravity_world) {
+                                        eprintln!("LIGHTNING MOB STORAGE ERROR: {error}");
+                                        return;
+                                    }
+                                }
+                                drop(creatures);
+                                for packet in packets {
+                                    furnace_hub.broadcast(packet);
+                                }
                             }
                         }
                         Ok(None) => {}

@@ -198,6 +198,8 @@ pub enum DeathCause {
     DispenserArrow,
     EnderPearl,
     Void,
+    /// Death attributed to a weather bolt (docs/65 follow-up).
+    Lightning,
     Unknown,
 }
 
@@ -221,6 +223,7 @@ impl DeathCause {
             Self::DispenserArrow => "dispenser_arrow",
             Self::EnderPearl => "ender_pearl",
             Self::Void => "void",
+            Self::Lightning => "lightning",
             Self::Unknown => "unknown",
         }
     }
@@ -283,6 +286,7 @@ impl DeathCause {
             Self::DispenserArrow => "was shot by a dispenser",
             Self::EnderPearl => "died after using an ender pearl",
             Self::Void => "fell out of the world",
+            Self::Lightning => "was struck by lightning",
             Self::Unknown => "died",
         };
         format!("{name} {description}")
@@ -974,5 +978,17 @@ mod tests {
         };
         assert_eq!(record.chat_message(), "Alex died");
         assert_eq!(record.json(0)["health_before"], Value::Null);
+    }
+
+    #[test]
+    fn lightning_death_uses_the_vanilla_message_vocabulary() {
+        // 1.7.10 death.attack.lightning: "%1$s was struck by lightning".
+        assert_eq!(DeathCause::Lightning.code(), "lightning");
+        assert_eq!(
+            DeathCause::Lightning.message("Alex"),
+            "Alex was struck by lightning"
+        );
+        assert_eq!(DeathCause::Lightning.source_type(), None);
+        assert_eq!(DeathCause::Lightning.source_entity_id(), None);
     }
 }
