@@ -4693,6 +4693,27 @@ fn native_1710_command_summon_bosses_spawn_and_wither_fires_skulls() {
     server.wait_idle();
 }
 
+/// `/effect` uses the vanilla 1.7.10 ids (minecraft-data data/pc/1.7
+/// effects.json: Slowness is 2, Weakness is 18) and relays the raw id on
+/// the 0x1D PotionEffect wire. The pre-fix alias map sent 18 for
+/// "slowness" and refused 2 outright.
+#[test]
+fn native_1710_effect_command_relays_the_vanilla_effect_ids() {
+    let mut server = NativeServer::start_with_mode(true);
+    let (mut client, _, _) = server.join("RustTester");
+    let console = |server: &mut NativeServer, command: &str| {
+        let stdin = server.process.stdin.as_mut().unwrap();
+        stdin.write_all(command.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+    };
+    for effect_id in [2u8, 18] {
+        console(&mut server, &format!("/effect RustTester {effect_id} 30\n"));
+        until_packet(&mut client, 0x1d, |b| b.len() == 8 && b[4] == effect_id);
+    }
+    drop(client);
+    server.wait_idle();
+}
+
 #[test]
 fn chest_minecart_opens_container_keeps_contents_and_drops_on_break() {
     let mut server = NativeServer::start();

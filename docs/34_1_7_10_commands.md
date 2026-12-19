@@ -85,14 +85,16 @@ These limits prevent accidental inventory loss and incorrect 1.7.10 block NBT.
 
 - `/effect <player> <id|name> [seconds=30] [amplifier=0]`, and
   `/effect <player> clear`. Seconds `0` removes just that effect.
-  Accepted IDs are `1` Speed, `6` instant Health, `7` instant Damage,
+  Accepted IDs are `1` Speed, `2` Slowness, `6` instant Health, `7` instant Damage,
   `9` Nausea, `10` Regeneration, `15` Blindness, `16` Night Vision,
-  `17` Hunger, `18` Slowness, `19` Poison, `20` Wither and `23` instant
-  Saturation: these use the existing per-session status-effect clock and
+  `17` Hunger, `18` Weakness, `19` Poison, `20` Wither and `23` instant
+  Saturation (1.7.10 ids per minecraft-data data/pc/1.7 effects.json:
+  Slowness is 2 and Weakness is 18): these use the existing per-session status-effect clock and
   Protocol 5 add/remove packets. Health/Damage/Saturation apply once and
   are never stored; Regeneration, Poison and Wither tick on the server
-  (poison floors at 1 HP, wither can kill); Nausea, Blindness and Night
-  Vision are client-rendered from the same packet. Durations are bounded to
+  (poison floors at 1 HP, wither can kill); Nausea, Blindness, Night
+  Vision, Slowness and Weakness are client-rendered from the same packet
+  (Weakness has no server-side melee penalty yet). Durations are bounded to
   1200 seconds, amplifier to 0..3. The server does not persist effects on logout.
   Absorption, Resistance, Fire Resistance, Water Breathing, Invisibility and
   1.8+ particle visibility arguments are rejected.

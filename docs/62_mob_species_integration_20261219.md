@@ -130,3 +130,41 @@ comment が自ら「Known deviations: **no villager/door requirement**」と記�
   再実行で green) / release 0 / 言語ポリシー OK /
   マトリクス 38 checks 38 PASS・spec_deviation 1 (command-block nonop のみ)・
   `protocol5.range` は表内。
+
+## 8. 効果 ID 訂正 — Slowness は 2、Weakness は 18 (`p2c-effect-ids`)
+
+`/effect` のエイリアスマッピングが **`slowness => 18`** で、ID 2 を
+「未実装」として拒否していた。vanilla 1.7.10 の権威テーブル
+(minecraft-data `data/pc/1.7/effects.json`、機械照合) は:
+
+| ID | 1.7.10 |
+|---|---|
+| 1 | Speed |
+| **2** | **Slowness** |
+| 9 / 10 | Nausea / Regeneration |
+| 15–17 | Blindness / NightVision / Hunger |
+| **18** | **Weakness** |
+| 19 / 20 | Poison / Wither |
+| 23 | Saturation |
+
+つまり `slowness => 18` は**Weakness を送る誤り**で、実クライアントでは
+灰色の粒子のみ表示され移動減速が起きない。さらに `brewing::effect` は
+ポーション meta を base 8 → effect **18** (Weakness, meta 8200)、base 10 →
+effect **2** (Slowness, meta 8202) と復号しており (飲用経路
+`main.rs` が消費)、サーバ内部で不整合だった。docs/34 と docs/37 も同じ
+誤 ID を継承していた。
+
+- 修正: `valid_effect_kind` に **2** を追加、エイリアスを `slowness => 2` に
+  訂正し **`weakness => 18`** を追加。移動/描画級 (1/2/9/15/16/18) は
+  beacon Speed と同じ 0x1D/0x1E リレーのみ (クライアント側で移動速度補正)。
+  Weakness は既存の brew 薬経路と同じく**配信のみ**で、バニラの近接ペナルティは
+  未実装 (deviation として明記)。
+- 記録上の誤り: docs/37 L276「Slowness（18)」、docs/34 L90「`18` Slowness」
+  — 両方訂正し、訂正理由を明記。
+- テスト: エイリアス表 (slowness⇒2 / weakness⇒18)、`/effect 2 10 1` の
+  数値受理、21/22 の拒否維持。e2e はコンソール `/effect <player> 2` →
+  0x1D の効果 ID バイト 2、`/effect <player> 18` → 18 の配信を検証。
+- ゲート (このコミット): fmt 0 / clippy 0 /
+  `cargo test --workspace --all-targets` 0 (1652 passed / 0 failed) /
+  release 0 / 言語ポリシー OK / マトリクス 38 checks 38 PASS・
+  spec_deviation 1 (command-block nonop のみ)・`protocol5.range` は表内。

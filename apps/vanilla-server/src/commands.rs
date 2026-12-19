@@ -786,11 +786,18 @@ pub fn clear_args(
 }
 
 /// Only effects supported by the current authoritative survival tick are
-/// accepted: 1 Speed, 6/7 instant health/damage, 9 Nausea, 10 Regeneration,
-/// 15 Blindness, 16 Night Vision, 17 Hunger, 18 Slowness, 19 Poison,
-/// 20 Wither and 23 Saturation. The remaining IDs need server-side mining,
-/// attack or damage-source rules that do not exist yet (3/4/5/11/12/13) or
-/// multi-client effect broadcast (14), so they stay refused.
+/// accepted: 1 Speed, 2 Slowness, 6/7 instant health/damage, 9 Nausea,
+/// 10 Regeneration, 15 Blindness, 16 Night Vision, 17 Hunger, 18 Weakness,
+/// 19 Poison, 20 Wither and 23 Saturation (1.7.10 ids per minecraft-data
+/// data/pc/1.7 effects.json: 2 is Slowness and 18 is Weakness). The pure
+/// movement/render kinds (1, 2, 9, 15, 16, 18) ride the same 0x1D/0x1E
+/// relay the client already consumes for beacon Speed; the remaining IDs
+/// need server-side mining, attack or damage-source rules that do not
+/// exist yet (3/4/5/11/12/13) or multi-client effect broadcast (14), so
+/// they stay refused. Weakness matches the pre-existing brewing path
+/// (`brewing::effect` decodes Weakness meta 8200 to id 18 and Slowness
+/// meta 8202 to id 2 on drinking): wire effect only, no server-side melee
+/// penalty yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EffectRequest {
     Clear,
@@ -802,7 +809,10 @@ pub enum EffectRequest {
     },
 }
 pub fn valid_effect_kind(kind: u8) -> bool {
-    matches!(kind, 1 | 6 | 7 | 9 | 10 | 15 | 16 | 17 | 18 | 19 | 20 | 23)
+    matches!(
+        kind,
+        1 | 2 | 6 | 7 | 9 | 10 | 15 | 16 | 17 | 18 | 19 | 20 | 23
+    )
 }
 /// Instant IDs apply once at the command and are never stored/expired.
 pub fn instant_effect_kind(kind: u8) -> bool {
@@ -819,12 +829,15 @@ pub fn effect_args(parts: &[&str]) -> io::Result<EffectRequest> {
     }
     let kind = match parts[0] {
         "speed" => 1,
+        // 1.7.10 ids: Slowness is 2, Weakness is 18 (minecraft-data
+        // data/pc/1.7 effects.json); brewing already uses these ids.
+        "slowness" => 2,
         "nausea" => 9,
         "regeneration" => 10,
         "blindness" => 15,
         "night_vision" => 16,
         "hunger" => 17,
-        "slowness" => 18,
+        "weakness" => 18,
         "poison" => 19,
         "wither" => 20,
         "saturation" => 23,
@@ -1321,11 +1334,15 @@ mod tests {
             }
         );
         // The expanded simulated/client-rendered set, by legacy name.
+        // 1.7.10 ids per minecraft-data data/pc/1.7 effects.json:
+        // slowness is 2 and weakness is 18.
         for (name, kind) in [
             ("nausea", 9u8),
             ("blindness", 15),
             ("night_vision", 16),
-            ("slowness", 18),
+            ("hunger", 17),
+            ("slowness", 2),
+            ("weakness", 18),
             ("wither", 20),
             ("saturation", 23),
         ] {
@@ -1339,6 +1356,20 @@ mod tests {
                 "alias {name}"
             );
         }
+        // The vanilla numeric ids reach the same gate: 2 Slowness is
+        // accepted, while unimplemented ids stay refused.
+        assert!(valid_effect_kind(2));
+        assert_eq!(
+            effect_args(&["2", "10", "1"]).unwrap(),
+            EffectRequest::Add {
+                kind: 2,
+                amplifier: 1,
+                seconds: 10
+            }
+        );
+        assert!(!valid_effect_kind(21));
+        assert!(!valid_effect_kind(22));
+        assert!(effect_args(&["21"]).is_err());
         assert!(instant_effect_kind(6));
         assert!(instant_effect_kind(7));
         assert!(instant_effect_kind(23));
