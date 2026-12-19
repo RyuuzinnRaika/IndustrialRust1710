@@ -56,6 +56,17 @@ enum Kind {
     Wither,
     Wolf,
     Ocelot,
+    /// 1.7.10 species added from EntityList + per-entity sources (docs/70):
+    /// Squid 94, Silverfish 60, Mooshroom 96 ("MushroomCow"), SnowMan 97,
+    /// Bat 65. The Wither Skeleton is a Skeleton (protocol 51) carrying
+    /// DataWatcher byte 13 = 1, modelled as its own Kind because its
+    /// hitbox, fire immunity and melee effect all derive from that type.
+    Squid,
+    Silverfish,
+    Mooshroom,
+    SnowMan,
+    Bat,
+    WitherSkeleton,
 }
 impl Kind {
     fn death_name(self) -> &'static str {
@@ -83,6 +94,12 @@ impl Kind {
             Self::Wither => "Wither",
             Self::Wolf => "Wolf",
             Self::Ocelot => "Ocelot",
+            Self::Squid => "Squid",
+            Self::Silverfish => "Silverfish",
+            Self::Mooshroom => "Mooshroom",
+            Self::SnowMan => "Snowman",
+            Self::Bat => "Bat",
+            Self::WitherSkeleton => "Wither Skeleton",
         }
     }
     fn protocol(self) -> u8 {
@@ -110,6 +127,14 @@ impl Kind {
             Self::Wither => 64,
             Self::Wolf => 95,
             Self::Ocelot => 98,
+            // EntityList addMapping IDs verified from the 1.7.10 source
+            // (docs/70); the Wither Skeleton shares the Skeleton id 51.
+            Self::Squid => 94,
+            Self::Silverfish => 60,
+            Self::Mooshroom => 96,
+            Self::SnowMan => 97,
+            Self::Bat => 65,
+            Self::WitherSkeleton => 51,
         }
     }
     /// The Java 1.7.10 `EntityList` registry name written into Anvil
@@ -146,6 +171,17 @@ impl Kind {
             Self::Wither => "WitherBoss",
             Self::Wolf => "Wolf",
             Self::Ocelot => "Ocelot",
+            // docs/70 species batch 2. The mooshroom registers as
+            // `MushroomCow` and there is no `WitherSkeleton` EntityList
+            // name: the wither skeleton is a Skeleton (its type rides the
+            // DataWatcher byte 13 / `SkeletonType` NBT byte), so the
+            // envelope label stays `Skeleton` exactly like vanilla NBT.
+            Self::Squid => "Squid",
+            Self::Silverfish => "Silverfish",
+            Self::Mooshroom => "MushroomCow",
+            Self::SnowMan => "SnowMan",
+            Self::Bat => "Bat",
+            Self::WitherSkeleton => "Skeleton",
         }
     }
     fn passive(self) -> bool {
@@ -159,6 +195,12 @@ impl Kind {
                 | Self::Villager
                 | Self::Wolf
                 | Self::Ocelot
+                | Self::Mooshroom
+                // 1.7.10 squid and bats never attack; both wander on their
+                // own (bat flight/ceiling roost and squid water steering are
+                // simplified to the shared wander, docs/70).
+                | Self::Squid
+                | Self::Bat
         )
     }
     /// Vanilla natural-spawn caps count animals and monsters, not villagers,
@@ -169,7 +211,15 @@ impl Kind {
         if passive {
             matches!(
                 self,
-                Self::Cow | Self::Pig | Self::Horse | Self::Sheep | Self::Chicken
+                Self::Cow
+                    | Self::Pig
+                    | Self::Horse
+                    | Self::Sheep
+                    | Self::Chicken
+                    // Vanilla counts squid and mooshrooms toward the animal
+                    // budget (EntityCreature); ambient bats are excluded.
+                    | Self::Squid
+                    | Self::Mooshroom
             )
         } else {
             matches!(
@@ -186,11 +236,17 @@ impl Kind {
                     | Self::Blaze
                     | Self::ZombiePigman
                     | Self::MagmaCube
+                    // EntitySilverfish and the wither skeleton extend
+                    // EntityMob, so vanilla's monster cap counts them.
+                    | Self::Silverfish
+                    | Self::WitherSkeleton
             )
         }
     }
     fn peaceful_safe(self) -> bool {
-        self.passive() || matches!(self, Self::IronGolem)
+        // The snow golem is a constructed guardian like the iron golem: it
+        // stays when Peaceful clears every hostile Mob.
+        self.passive() || matches!(self, Self::IronGolem | Self::SnowMan)
     }
     /// Bosses and constructed guardians are persistent; they must never be
     /// culled by the ordinary hostile 32/128-block distance despawn rules.
@@ -224,6 +280,14 @@ impl Kind {
             Self::Zombie => 20,
             Self::Wolf => 20,
             Self::Ocelot => 10,
+            // Verified 1.7.10 applyEntityAttributes maxima (docs/70):
+            // silverfish 8, bat 6, snow golem 4; squid/mooshroom are 10.
+            Self::Squid => 10,
+            Self::Silverfish => 8,
+            Self::Mooshroom => 10,
+            Self::SnowMan => 4,
+            Self::Bat => 6,
+            Self::WitherSkeleton => 20,
         }
     }
     fn drop(self, size: u8) -> Option<Stack> {
@@ -249,7 +313,20 @@ impl Kind {
             Self::IronGolem => 265,
             // Vanilla 1.7.10 Wither boss always drops one Nether Star.
             Self::Wither => 399,
-            Self::Villager | Self::EnderDragon | Self::Wolf | Self::Ocelot => return None,
+            // 1.7.10 dropFewItems (docs/70): squid 1-3 ink sacs (dye 351
+            // damage 0), mooshroom the cow's beef, snow golem 0-15
+            // snowballs (332), wither skeleton bones. Silverfish and bats
+            // drop nothing.
+            Self::Squid => 351,
+            Self::Mooshroom => 363,
+            Self::SnowMan => 332,
+            Self::WitherSkeleton => 352,
+            Self::Villager
+            | Self::EnderDragon
+            | Self::Wolf
+            | Self::Ocelot
+            | Self::Silverfish
+            | Self::Bat => return None,
         };
         Some(Stack {
             id,
@@ -261,6 +338,8 @@ impl Kind {
     fn breeding_food(self, held: i16) -> bool {
         match self {
             Self::Cow | Self::Sheep => held == 296,
+            // 1.7.10 EntityMooshroom extends EntityCow: wheat breeds it.
+            Self::Mooshroom => held == 296,
             Self::Pig => held == 391,
             // Java 1.7.10 horses enter love mode only with golden apples
             // or golden carrots; ordinary apples, wheat and sugar heal/tame.
@@ -469,6 +548,12 @@ pub struct SummonOptions {
     /// `Profession` int, so an explicit tag must pin the trade table. An
     /// absent tag keeps vanilla's random per-spawn assignment.
     pub profession: Option<u8>,
+    /// 1.7.10 `/summon Skeleton ... {SkeletonType:n}` (0 skeleton, 1 wither
+    /// skeleton); vanilla EntitySkeleton#readEntityFromNBT reads the
+    /// `SkeletonType` byte. Skeletons only 窶・every other entity ignores the
+    /// tag. Type 1 renders the wither skeleton, stands 2.34 tall, is immune
+    /// to fire and burns its melee victims.
+    pub skeleton_type: Option<u8>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 struct Mob {
@@ -653,6 +738,14 @@ impl Mob {
                 // charged. Uncharged spawn packets stay byte-identical.
                 body.extend_from_slice(&[17, 1]);
             }
+        }
+        if self.kind == Kind::WitherSkeleton {
+            // EntitySkeleton DataWatcher byte 13 = skeleton type
+            // (verified 1.7.10, docs/70): 1 renders the black wither
+            // skeleton. Squid/silverfish/snow golem/bat have no non-default
+            // watcher entries here, so their spawns stay byte-plain.
+            body.push(13);
+            body.push(1);
         }
         if self.kind == Kind::Sheep {
             body.push(16); // sheep colour + sheared bit (byte metadata)
@@ -951,12 +1044,18 @@ impl Mob {
         // Looting, rare drops and cooked loot are tracked separately in C26.
         let roll = hash(self.id as u64 ^ self.hit_tick.rotate_left(17) ^ 0x2f56a163);
         stack.count = match self.kind {
-            Kind::Cow | Kind::Pig => (1 + roll % 3) as u8,
+            Kind::Cow | Kind::Pig | Kind::Mooshroom => (1 + roll % 3) as u8,
             Kind::Horse => ((roll >> 4) % 3) as u8, // 0-2 leather, not guaranteed
             Kind::Zombie | Kind::Skeleton | Kind::Creeper | Kind::Spider | Kind::CaveSpider => {
                 ((roll >> 4) % 3) as u8
             }
             Kind::Enderman | Kind::Ghast | Kind::Blaze => ((roll >> 6) % 2) as u8,
+            // dropFewItems loops (docs/70): squid rand(3)+1 = 1-3 ink sacs,
+            // snow golem rand(16) = 0-15 snowballs, wither skeleton 0-2
+            // bones like the ordinary skeleton.
+            Kind::Squid => (1 + roll % 3) as u8,
+            Kind::SnowMan => (roll % 16) as u8,
+            Kind::WitherSkeleton => ((roll >> 4) % 3) as u8,
             _ => stack.count,
         };
         (stack.count > 0).then_some(self.drop_stack(stack))
@@ -1018,9 +1117,13 @@ impl Mob {
         }
         let roll = hash(self.id as u64 ^ self.hit_tick.rotate_left(17) ^ 0xb52c8c91);
         let (id, count) = match self.kind {
-            Kind::Cow => (334, (roll % 3) as u8),      // 0–2 leather
-            Kind::Chicken => (288, (roll % 3) as u8),  // 0–2 feathers
-            Kind::Skeleton => (262, (roll % 3) as u8), // 0–2 arrows
+            Kind::Cow | Kind::Mooshroom => (334, (roll % 3) as u8), // 0-2 leather
+            Kind::Chicken => (288, (roll % 3) as u8),               // 0–2 feathers
+            Kind::Skeleton => (262, (roll % 3) as u8),              // 0–2 arrows
+            // 1.7.10 EntitySkeleton type 1 also drops one coal on 1-in-3
+            // (dropFewItems `rand.nextInt(3) == 0`); the stone sword is
+            // spawn equipment this engine does not model (docs/70).
+            Kind::WitherSkeleton => (263, u8::from(roll.is_multiple_of(3))),
             _ => return Vec::new(),
         };
         if count == 0 {
@@ -1653,6 +1756,15 @@ fn natural_spawn_body_dimensions(kind: Kind, size: u8) -> (f64, f64) {
         Kind::Cow | Kind::Pig | Kind::Sheep => 0.45,
         Kind::CaveSpider => 0.35,
         Kind::Chicken => 0.2,
+        // 1.7.10 setSize halves (docs/70). These hulls keep a summoned
+        // squid or wither skeleton from being overlapped away by a later
+        // natural-spawn clearance pass.
+        Kind::Mooshroom => 0.45,
+        Kind::Silverfish => 0.15,
+        Kind::Squid => 0.475,
+        Kind::SnowMan => 0.2,
+        Kind::Bat => 0.25,
+        Kind::WitherSkeleton => 0.36,
         _ => 0.3,
     };
     // Use each species' 1.7.10 Entity#setSize height. A blanket two-block
@@ -1671,6 +1783,14 @@ fn natural_spawn_body_dimensions(kind: Kind, size: u8) -> (f64, f64) {
         Kind::Spider | Kind::Pig => 0.9,
         Kind::Chicken => 0.7,
         Kind::CaveSpider => 0.5,
+        // setSize heights (docs/70): the mooshroom box is exactly the
+        // cow's, the wither skeleton stands 2.34 tall.
+        Kind::Mooshroom => 1.3,
+        Kind::Silverfish => 0.7,
+        Kind::Squid => 0.95,
+        Kind::SnowMan => 1.8,
+        Kind::Bat => 0.9,
+        Kind::WitherSkeleton => 2.34,
         _ => 2.0,
     };
     (half_width, height)
@@ -1958,6 +2078,15 @@ fn projectile_hitbox(mob: &Mob) -> (f64, f64) {
         Kind::Spider | Kind::CaveSpider => (0.7, 0.9),
         Kind::Chicken => (0.3, 0.7),
         Kind::Cow | Kind::Pig | Kind::Sheep => (0.55, 1.4),
+        // 1.7.10 setSize values (docs/70): silverfish 0.3x0.7, squid
+        // 0.95x0.95, snow golem 0.4x1.8, bat 0.5x0.9 and the wither
+        // skeleton's large 0.72x2.34 box (EntitySkeleton.setSkeletonType).
+        Kind::Silverfish => (0.15, 0.7),
+        Kind::Squid => (0.475, 0.95),
+        Kind::Mooshroom => (0.55, 1.4),
+        Kind::SnowMan => (0.2, 1.8),
+        Kind::Bat => (0.25, 0.9),
+        Kind::WitherSkeleton => (0.36, 2.34),
         Kind::Zombie => {
             // Reuse the verified 1.7.10 spawn dimensions: adult 0.6x1.8,
             // baby 0.3x0.9. Current-version wiki sizes are not 1.7.10.
@@ -2274,6 +2403,20 @@ impl Mobs {
         baby: bool,
         size: u8,
     ) -> Event {
+        self.insert_sized_health(kind, position, baby, size, None)
+    }
+    /// Insert with an explicit health value. The 1.7.10 mooshroom shear
+    /// replacement copies the original mob's health (`setHealth`) before it
+    /// is ever seen, so the value must be set before the spawn packet is
+    /// built 窶・a post-insert adjustment would broadcast the wrong watcher.
+    fn insert_sized_health(
+        &mut self,
+        kind: Kind,
+        position: PlayerPosition,
+        baby: bool,
+        size: u8,
+        health: Option<i16>,
+    ) -> Event {
         let size = if kind.splitting() {
             size.clamp(1, 4)
         } else {
@@ -2285,11 +2428,11 @@ impl Mobs {
             id,
             kind,
             position,
-            health: if kind.splitting() {
+            health: health.unwrap_or(if kind.splitting() {
                 i16::from(size) * i16::from(size)
             } else {
                 kind.health()
-            },
+            }),
             hit_tick: 0,
             knockback: [0.0; 3],
             far_from_player_ticks: 0,
@@ -2378,7 +2521,7 @@ impl Mobs {
         at: PlayerPosition,
         nbt: &SummonOptions,
     ) -> io::Result<Event> {
-        let kind = match entity {
+        let mut kind = match entity {
             "Zombie" => Kind::Zombie,
             "Skeleton" => Kind::Skeleton,
             "Creeper" => Kind::Creeper,
@@ -2408,6 +2551,16 @@ impl Mobs {
             // 1.7.10 name and stays rejected.
             "EnderDragon" => Kind::EnderDragon,
             "WitherBoss" => Kind::Wither,
+            // EntityList addMapping names verified from the 1.7.10 source
+            // (docs/70). The mooshroom registers as `MushroomCow`; plain
+            // "Mooshroom" is not a 1.7.10 name and stays rejected. The
+            // wither skeleton has no name of its own 窶・it arrives as a
+            // Skeleton with the `SkeletonType` tag below.
+            "Squid" => Kind::Squid,
+            "Silverfish" => Kind::Silverfish,
+            "MushroomCow" => Kind::Mooshroom,
+            "SnowMan" => Kind::SnowMan,
+            "Bat" => Kind::Bat,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -2415,6 +2568,12 @@ impl Mobs {
                 ))
             }
         };
+        // EntitySkeleton#readEntityFromNBT reads `SkeletonType` (verified
+        // 1.7.10): 1 = wither skeleton. Every other entity ignores the tag,
+        // and commands refuses values outside {0, 1} up front.
+        if kind == Kind::Skeleton && nbt.skeleton_type == Some(1) {
+            kind = Kind::WitherSkeleton;
+        }
         // Explicit /summon is distinct from *natural* spawning. Flat worlds
         // must still run AI for summoned mobs even with natural spawning off.
         if !at.is_valid()
@@ -3250,10 +3409,62 @@ impl Mobs {
     /// persistence belong to the authenticated player session.
     pub fn can_milk(&self, id: i32, at: PlayerPosition, held: Option<Stack>) -> bool {
         held.is_some_and(|item| item.id == 325)
+            && self.entities.get(&id).is_some_and(|mob| {
+                // EntityMooshroom#interact delegates everything that is
+                // neither bowl nor shears to EntityCow#interact, so a
+                // mooshroom accepts the cow's bucket exactly like a cow.
+                matches!(mob.kind, Kind::Cow | Kind::Mooshroom) && !mob.baby && mob.nearby(at, 3.0)
+            })
+    }
+    /// 1.7.10 EntityMooshroom#interact bowl branch: an adult mooshroom
+    /// turns one held bowl (281) into mushroom stew (282). The caller
+    /// performs the atomic inventory exchange (`exchange_one_held`), so a
+    /// stacked bowl is never consumed when the inventory has no room.
+    pub fn can_mushroom_stew(&self, id: i32, at: PlayerPosition, held: Option<Stack>) -> bool {
+        held.is_some_and(|item| item.id == 281)
             && self
                 .entities
                 .get(&id)
-                .is_some_and(|mob| mob.kind == Kind::Cow && !mob.baby && mob.nearby(at, 3.0))
+                .is_some_and(|mob| mob.kind == Kind::Mooshroom && !mob.baby && mob.nearby(at, 3.0))
+    }
+    /// 1.7.10 EntityMooshroom#interact shears branch: the mooshroom is
+    /// destroyed on the spot, a fresh adult cow takes its place at the
+    /// same position with the same health, and five red mushroom (40)
+    /// items pop out. Shears durability wear is caller-owned, exactly as
+    /// for sheep shearing. Returns the destroy/spawn events plus drops.
+    pub fn shear_mooshroom(
+        &mut self,
+        id: i32,
+        at: PlayerPosition,
+        held: Option<Stack>,
+    ) -> Option<(Vec<Event>, Vec<Stack>)> {
+        let mob = self.entities.get(&id)?;
+        if mob.kind != Kind::Mooshroom
+            || mob.baby
+            || held?.id != 359
+            || !mob.nearby(at, 3.0)
+            || self.next_id >= 1_000_000
+        {
+            return None;
+        }
+        let position = mob.position;
+        // Vanilla copies the current health onto the replacement cow.
+        let health = mob.health.clamp(1, Kind::Cow.health());
+        self.entities.remove(&id)?;
+        let mut events = vec![multiplayer::destroy(id)];
+        // A rider could not exist in this engine (mooshrooms are not
+        // mountable), but mirror the pig-conversion detach defensively.
+        self.detach_riders(id, position, &mut events);
+        events.push(self.insert_sized_health(Kind::Cow, position, false, 1, Some(health)));
+        let drops = (0..5)
+            .map(|_| Stack {
+                id: 40,
+                count: 1,
+                damage: 0,
+                nbt: None,
+            })
+            .collect();
+        Some((events, drops))
     }
     /// Sheep shearing is server-authoritative and changes the shared entity metadata.
     pub fn shear(
@@ -5678,10 +5889,14 @@ impl Mobs {
                 if self.difficulty != Some(0) {
                     self.pending_melee_animations.push(mob.attack_animation());
                 }
-                let points = if matches!(mob.kind, Kind::Spider | Kind::CaveSpider) {
-                    2
-                } else {
-                    3
+                let points = match mob.kind {
+                    // Verified 1.7.10 attackDamage attributes (docs/70):
+                    // spider 2, silverfish 1, skeleton family 2; everything
+                    // else keeps this server's pinned 3 points.
+                    Kind::Spider | Kind::CaveSpider => 2,
+                    Kind::Silverfish => 1,
+                    Kind::WitherSkeleton => 2,
+                    _ => 3,
                 };
                 accumulate(
                     points,
@@ -5699,6 +5914,13 @@ impl Mobs {
                 if poison_duration > 0 {
                     self.pending_target_effects
                         .insert(player_id, (19, poison_duration, tick));
+                }
+                // EntitySkeleton.attackEntityAsMob type 1 (verified 1.7.10):
+                // a wither skeleton melee hit always adds Wither I for 200
+                // ticks (10 s) to the struck living target.
+                if mob.kind == Kind::WitherSkeleton {
+                    self.pending_target_effects
+                        .insert(player_id, (20, 200, tick));
                 }
                 break;
             }
@@ -14758,5 +14980,370 @@ mod protocol5_facing_regression_tests {
         assert!(err.to_string().contains("collides"), "{err}");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("target"));
+    }
+
+    #[test]
+    fn new_species_wire_identity_defaults_and_hitboxes() {
+        // EntityList addMapping IDs and applyEntityAttributes maxima, plus
+        // the Entity#setSize hulls, all verified from 1.7.10 sources
+        // (docs/70). The wither skeleton shares the Skeleton protocol id.
+        let expected = [
+            (Kind::Squid, 94u8, 10i16, (0.475, 0.95)),
+            (Kind::Silverfish, 60, 8, (0.15, 0.7)),
+            (Kind::Mooshroom, 96, 10, (0.55, 1.4)),
+            (Kind::SnowMan, 97, 4, (0.2, 1.8)),
+            (Kind::Bat, 65, 6, (0.25, 0.9)),
+            (Kind::WitherSkeleton, 51, 20, (0.36, 2.34)),
+        ];
+        for (kind, protocol, health, hull) in expected {
+            assert_eq!(kind.protocol(), protocol, "{kind:?}");
+            assert_eq!(kind.health(), health, "{kind:?}");
+            let mut mobs = Mobs::default();
+            mobs.insert(kind, PlayerPosition::default(), false);
+            let mob = mobs.entities.values().next().unwrap();
+            assert_eq!(projectile_hitbox(mob), hull, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn new_species_spawn_watchers_match_1710() {
+        // Only the wither skeleton carries a species watcher at spawn
+        // (EntitySkeleton byte 13 = 1). The other five have no non-default
+        // DataWatcher entries in 1.7.10, so their packets must stay free of
+        // creeper/skeleton/zombie-villager flags.
+        let mut mobs = Mobs::default();
+        for kind in [
+            Kind::Squid,
+            Kind::Silverfish,
+            Kind::Mooshroom,
+            Kind::SnowMan,
+            Kind::Bat,
+        ] {
+            mobs.insert(kind, PlayerPosition::default(), false);
+        }
+        for mob in mobs.entities.values() {
+            let body = mob.spawn().body;
+            assert!(
+                !body
+                    .windows(2)
+                    .any(|pair| pair == [13, 1] || pair == [17, 1]),
+                "{:?} must spawn without type/charged watchers",
+                mob.kind
+            );
+        }
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::WitherSkeleton, PlayerPosition::default(), false);
+        let body = mobs.entities.values().next().unwrap().spawn().body;
+        assert!(
+            body.windows(2).any(|pair| pair == [13, 1]),
+            "wither skeletons must send skeleton type byte 13 = 1"
+        );
+    }
+
+    #[test]
+    fn summon_resolves_verified_species_names_and_skeleton_type() {
+        let world = World::new();
+        let at = PlayerPosition {
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        for (name, kind) in [
+            ("Squid", Kind::Squid),
+            ("Silverfish", Kind::Silverfish),
+            ("MushroomCow", Kind::Mooshroom),
+            ("SnowMan", Kind::SnowMan),
+            ("Bat", Kind::Bat),
+        ] {
+            let mut mobs = Mobs::default();
+            mobs.summon_command(&world, name, at, &SummonOptions::default())
+                .expect(name);
+            assert_eq!(mobs.entities.values().next().unwrap().kind, kind, "{name}");
+        }
+        // 1.7.10 registers the mooshroom only as MushroomCow, and the wither
+        // skeleton has no name of its own at all.
+        let mut mobs = Mobs::default();
+        for name in ["Mooshroom", "WitherSkeleton"] {
+            assert!(
+                mobs.summon_command(&world, name, at, &SummonOptions::default())
+                    .is_err(),
+                "{name} is not a 1.7.10 EntityList name"
+            );
+        }
+        // EntitySkeleton#readEntityFromNBT reads the SkeletonType byte.
+        let mut mobs = Mobs::default();
+        mobs.summon_command(
+            &world,
+            "Skeleton",
+            at,
+            &SummonOptions {
+                skeleton_type: Some(1),
+                ..SummonOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            mobs.entities.values().next().unwrap().kind,
+            Kind::WitherSkeleton
+        );
+        let mut mobs = Mobs::default();
+        mobs.summon_command(
+            &world,
+            "Skeleton",
+            at,
+            &SummonOptions {
+                skeleton_type: Some(0),
+                ..SummonOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mobs.entities.values().next().unwrap().kind, Kind::Skeleton);
+        // Every other entity ignores the tag exactly like vanilla NBT.
+        let mut mobs = Mobs::default();
+        mobs.summon_command(
+            &world,
+            "MushroomCow",
+            at,
+            &SummonOptions {
+                skeleton_type: Some(1),
+                ..SummonOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(mobs.entities.values().next().unwrap().kind, Kind::Mooshroom);
+    }
+
+    #[test]
+    fn wither_skeleton_melee_applies_wither_for_200_ticks() {
+        // EntitySkeleton#attackEntityAsMob type 1: unconditional
+        // PotionEffect(Potion.wither.id, 200) on the struck target.
+        let at = PlayerPosition::default();
+        for difficulty in [1u8, 2, 3] {
+            let mut mobs = Mobs {
+                difficulty: Some(difficulty),
+                ..Mobs::default()
+            };
+            mobs.insert(Kind::WitherSkeleton, at, false);
+            assert!(mobs.hurt_player_with_health(17, at, 40, 20.0) > 0);
+            let events = mobs.take_player_effects(17, at, 41);
+            assert_eq!(events.len(), 1, "difficulty {difficulty}");
+            assert_eq!(events[0].id, 0x1d);
+            assert_eq!(&events[0].body[..4], &17i32.to_be_bytes());
+            assert_eq!(events[0].body[4], 20, "Potion.wither id");
+            assert_eq!(events[0].body[5], 0, "amplifier 0");
+            assert_eq!(&events[0].body[6..8], &200i16.to_be_bytes());
+        }
+    }
+
+    #[test]
+    fn wither_skeleton_never_burns_in_daylight() {
+        // setSkeletonType sets isImmuneToFire; sunlight burning is the
+        // observable consequence, so the wither variant must keep full HP
+        // while an ordinary zombie burns.
+        let world = World::new();
+        let pos = PlayerPosition {
+            x: 0.5,
+            y: 65.0,
+            z: 0.5,
+        };
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::WitherSkeleton, pos, false);
+        mobs.insert(Kind::Skeleton, pos, false);
+        let wither_id = mobs.next_id - 2;
+        mobs.last_tick = 199;
+        mobs.tick_at_daytime(200, 6000, &world, &[]);
+        assert_eq!(mobs.entities[&wither_id].health, 20, "immune to sunburn");
+        assert_eq!(
+            mobs.entities
+                .values()
+                .filter(|m| m.kind == Kind::Skeleton)
+                .map(|m| m.health)
+                .max(),
+            Some(19),
+            "control skeleton burns"
+        );
+    }
+
+    #[test]
+    fn new_species_population_peaceful_and_hostile_rules() {
+        // EntityCreature squid/mooshroom count toward the animal budget,
+        // EntitySilverfish and the wither skeleton toward the monster cap;
+        // ambient bats count toward neither. The snow golem is a golem:
+        // never capped, never cleared by Peaceful, never player-hostile.
+        assert!(Kind::Squid.counts_toward_natural_cap(true));
+        assert!(Kind::Mooshroom.counts_toward_natural_cap(true));
+        assert!(!Kind::Squid.counts_toward_natural_cap(false));
+        assert!(Kind::Silverfish.counts_toward_natural_cap(false));
+        assert!(Kind::WitherSkeleton.counts_toward_natural_cap(false));
+        assert!(!Kind::Bat.counts_toward_natural_cap(true));
+        assert!(!Kind::Bat.counts_toward_natural_cap(false));
+        assert!(!Kind::SnowMan.counts_toward_natural_cap(false));
+        assert!(Kind::SnowMan.peaceful_safe());
+        assert!(!Kind::SnowMan.hostile_to_players());
+        assert!(!Kind::Silverfish.peaceful_safe());
+        assert!(Kind::Silverfish.hostile_to_players());
+        assert!(Kind::WitherSkeleton.hostile_to_players());
+        assert!(Kind::Squid.passive() && Kind::Bat.passive());
+        // Peaceful clearing keeps constructed guardians and animals only.
+        let mut mobs = Mobs {
+            difficulty: Some(0),
+            ..Mobs::default()
+        };
+        mobs.insert(Kind::SnowMan, PlayerPosition::default(), false);
+        mobs.insert(Kind::Silverfish, PlayerPosition::default(), false);
+        mobs.insert(Kind::Squid, PlayerPosition::default(), false);
+        mobs.insert(Kind::Bat, PlayerPosition::default(), false);
+        let kept: Vec<_> = mobs
+            .entities
+            .values()
+            .filter(|mob| mob.kind.peaceful_safe())
+            .map(|mob| mob.kind)
+            .collect();
+        assert!(kept.contains(&Kind::SnowMan));
+        assert!(kept.contains(&Kind::Squid));
+        assert!(kept.contains(&Kind::Bat));
+        assert!(!kept.contains(&Kind::Silverfish));
+    }
+
+    #[test]
+    fn new_species_death_loot_follows_drop_few_items() {
+        // Deterministic per-id rolls; the ranges mirror the verified 1.7.10
+        // dropFewItems loops (docs/70).
+        let mut counts = vec![];
+        for id in 1..40 {
+            let mut mobs = Mobs::default();
+            mobs.insert(Kind::Squid, PlayerPosition::default(), false);
+            let mob = mobs.entities.values_mut().next().unwrap();
+            mob.id = id;
+            mob.hit_tick = (id as u64) * 7;
+            let drop = mob.death_drop().expect("squid always drops ink");
+            assert_eq!(drop.0.id, 351);
+            assert_eq!(drop.0.damage, 0, "ink sac is dye metadata 0");
+            counts.push(drop.0.count);
+        }
+        assert!(counts.iter().all(|count| (1..=3).contains(count)));
+        assert!(counts.len() > 1);
+
+        let mut snowballs = vec![];
+        let mut zero = false;
+        for id in 1..60 {
+            let mut mobs = Mobs::default();
+            mobs.insert(Kind::SnowMan, PlayerPosition::default(), false);
+            let mob = mobs.entities.values_mut().next().unwrap();
+            mob.id = id;
+            mob.hit_tick = (id as u64) * 11;
+            match mob.death_drop() {
+                Some(drop) => {
+                    assert_eq!(drop.0.id, 332);
+                    snowballs.push(drop.0.count);
+                }
+                None => zero = true,
+            }
+        }
+        assert!(snowballs.iter().all(|count| (1..=15).contains(count)));
+        assert!(zero, "rand(16) must produce empty drops for some kills");
+
+        for kind in [Kind::Silverfish, Kind::Bat] {
+            let mut mobs = Mobs::default();
+            mobs.insert(kind, PlayerPosition::default(), false);
+            let mob = mobs.entities.values().next().unwrap();
+            assert!(mob.death_drop().is_none(), "{kind:?} drops nothing");
+            assert!(mob.extra_death_drops().is_empty());
+        }
+
+        // Mooshroom loot is exactly the cow's: beef 1-3 plus leather 0-2.
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::Mooshroom, PlayerPosition::default(), false);
+        let mob = mobs.entities.values_mut().next().unwrap();
+        mob.id = 5;
+        mob.hit_tick = 40;
+        let beef = mob.death_drop().expect("adult mooshroom beef");
+        assert_eq!(beef.0.id, 363);
+        assert!((1..=3).contains(&beef.0.count));
+        let extras = mob.extra_death_drops();
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].0.id, 334);
+        assert!(extras[0].0.count <= 2);
+
+        // Wither skeleton: bones 0-2 primary, coal on one in three.
+        let mut coal = 0;
+        for id in 1..60 {
+            let mut mobs = Mobs::default();
+            mobs.insert(Kind::WitherSkeleton, PlayerPosition::default(), false);
+            let mob = mobs.entities.values_mut().next().unwrap();
+            mob.id = id;
+            mob.hit_tick = (id as u64) * 13;
+            if let Some(drop) = mob.death_drop() {
+                assert_eq!(drop.0.id, 352);
+                assert!(drop.0.count <= 2);
+            }
+            let extras = mob.extra_death_drops();
+            assert!(extras.len() <= 1);
+            if let Some(extra) = extras.first() {
+                assert_eq!((extra.0.id, extra.0.count), (263, 1), "coal");
+                coal += 1;
+            }
+        }
+        assert!(coal > 0 && coal < 60, "coal must be an uncommon roll");
+    }
+
+    #[test]
+    fn mooshroom_interactions_follow_entitymooshroom_interact() {
+        let at = PlayerPosition::default();
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::Mooshroom, at, false);
+        let id = mobs.next_id - 1;
+        // Bowl gives stew; a bucket milks through EntityCow#interact.
+        let bowl = Some(Stack {
+            id: 281,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        });
+        let bucket = Some(Stack {
+            id: 325,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        });
+        assert!(mobs.can_mushroom_stew(id, at, bowl));
+        assert!(!mobs.can_mushroom_stew(id, at, bucket));
+        assert!(mobs.can_milk(id, at, bucket));
+        assert!(!mobs.can_milk(id, at, bowl));
+        // Shearing swaps in a cow with the SAME current health and pops
+        // five red mushrooms; the mooshroom is gone.
+        mobs.entities.get_mut(&id).unwrap().health = 4;
+        let shears = Some(Stack {
+            id: 359,
+            count: 1,
+            damage: 0,
+            nbt: None,
+        });
+        let (events, drops) = mobs.shear_mooshroom(id, at, shears).expect("sheared");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].id, 0x13);
+        assert_eq!(events[1].id, 0x0f);
+        assert_eq!(drops.len(), 5);
+        assert!(drops
+            .iter()
+            .all(|stack| (stack.id, stack.count, stack.damage) == (40, 1, 0)));
+        assert!(!mobs.entities.contains_key(&id));
+        let cow = mobs.entities.values().next().expect("replacement cow");
+        assert_eq!(cow.kind, Kind::Cow);
+        assert_eq!(cow.health, 4, "vanilla copies the live health");
+        assert_eq!(cow.position, at);
+        // A plain cow or a baby mooshroom cannot be shear-converted.
+        assert!(mobs.shear_mooshroom(cow.id, at, shears).is_none());
+        mobs.insert(Kind::Mooshroom, at, true);
+        let baby = mobs.next_id - 1;
+        assert!(mobs.shear_mooshroom(baby, at, shears).is_none());
+        assert!(!mobs.can_mushroom_stew(baby, at, bowl));
+        assert!(!mobs.can_milk(baby, at, bucket));
+    }
+
+    #[test]
+    fn mooshroom_breeds_with_wheat_like_cows() {
+        assert!(Kind::Mooshroom.breeding_food(296));
+        assert!(!Kind::Mooshroom.breeding_food(331));
     }
 }

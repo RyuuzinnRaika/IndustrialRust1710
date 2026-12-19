@@ -4206,6 +4206,25 @@ fn play(
                         }
                         continue;
                     }
+                    // Protocol 5 Use Entity: adult mooshroom + held bowl
+                    // (281). 1.7.10 EntityMooshroom#interact swaps in
+                    // mushroom stew (282); `exchange_one_held` is the same
+                    // atomic bowl-for-stew rule as the bucket milk path, so
+                    // a stacked bowl is never consumed on a full inventory.
+                    if creatures.can_mushroom_stew(target_id, *player, inventory.held()) {
+                        let mut candidate = inventory.clone();
+                        if candidate.exchange_one_held(Stack {
+                            id: 282,
+                            count: 1,
+                            damage: 0,
+                            nbt: None,
+                        }) {
+                            candidate.save(inventory_path)?;
+                            *inventory = candidate;
+                            send(s, 0x30, &inventory.window_items())?;
+                        }
+                        continue;
+                    }
                     // Shears, a sheep's shared metadata, inventory durability and
                     // spawned wool are all decided by the server.
                     if inventory.held().is_some_and(|item| item.id == 359) {
@@ -4237,6 +4256,52 @@ fn play(
                                     }
                                 }
                                 hub.broadcast(event);
+                            }
+                            continue;
+                        }
+                        // Protocol 5 Use Entity: adult mooshroom + shears.
+                        // 1.7.10 EntityMooshroom#interact kills the
+                        // mooshroom, places a fresh cow with the same
+                        // health at the same spot, and pops five red
+                        // mushrooms (block item 40). The mob swap is
+                        // persisted before broadcast, mirroring the
+                        // lightning pig conversion.
+                        if let Some((events, mushrooms)) =
+                            creatures.shear_mooshroom(target_id, *player, inventory.held())
+                        {
+                            let mut next_inventory = inventory.clone();
+                            if next_inventory.wear_held_tool() {
+                                next_inventory.save(inventory_path)?;
+                                *inventory = next_inventory;
+                                send(s, 0x2f, &inventory.set_slot(inventory.held_slot())?)?;
+                                let guard =
+                                    world.lock().map_err(|_| bad("world mutex poisoned"))?;
+                                creatures.save(&guard)?;
+                                for event in events {
+                                    hub.broadcast(event);
+                                }
+                                let mut ground = ground_items
+                                    .lock()
+                                    .map_err(|_| bad("ground items mutex poisoned"))?;
+                                let at = (
+                                    player.x.floor() as i32,
+                                    player.y.floor() as i32,
+                                    player.z.floor() as i32,
+                                );
+                                for mushroom in mushrooms {
+                                    if !ground.is_full() {
+                                        break;
+                                    }
+                                    let dropped = ground.put(
+                                        ground_path,
+                                        mushroom,
+                                        at,
+                                        DropSource::BlockBreak,
+                                    )?;
+                                    for packet in dropped.spawn() {
+                                        hub.broadcast(packet);
+                                    }
+                                }
                             }
                             continue;
                         }

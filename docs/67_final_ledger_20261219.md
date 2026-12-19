@@ -121,7 +121,9 @@
 
 1. **C4x-2 車両往復** (track-c4x-2-vehicles — 並行セッション進行中)
 2. **C4d Mob エンベロープ** (`mobs.json` 50 級フィールド×種、`k` 拡張)
-3. Mob 6 種 (Squid/Silverfish/Mooshroom/SnowMan/WitherSkeleton/Bat)
+3. Mob 6 種 (Squid/Silverfish/Mooshroom/SnowMan/WitherSkeleton/Bat) —
+   **12-20 完了** (docs/70: 実ソース検証・wire・ドロップ・mooshroom 変換・
+   wither melee。自然湧きと mob-vs-mob AI は設計判断で見送り、逸脱記録済み)
 4. 実機 #573 (OPERATOR) — §4 の唯一残ゲート
 5. H 項目の管理者判断 (§3)
 
