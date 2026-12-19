@@ -6069,7 +6069,16 @@ fn native_1710_toggledownfall_and_thunder_lightning_bolt() {
     console(&mut server, "/weather thunder\n");
     until_packet(&mut client, 0x2b, |b| b == [8, 0x3f, 0x80, 0, 0]);
     until_packet(&mut client, 0x2c, |b| {
-        b.len() == 5 && b[4] == 1 && i32::from_be_bytes(b[..4].try_into().unwrap()) < 0
+        // 0x2C Spawn Global Entity: Int id (negative range) + Byte type 1
+        // + the x/y/z triple at 1/32 block (x/z are cell centres so they
+        // are congruent to 16, y is an integer surface height so 0).
+        let coord = |i: usize| i32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        b.len() == 17
+            && b[4] == 1
+            && coord(0) < 0
+            && coord(5).rem_euclid(32) == 16
+            && coord(9).rem_euclid(32) == 0
+            && coord(13).rem_euclid(32) == 16
     });
     console(&mut server, "/toggledownfall\n");
     until_packet(&mut client, 0x2b, |b| b == [2, 0, 0, 0, 0]);

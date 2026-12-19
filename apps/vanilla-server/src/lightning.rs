@@ -5,8 +5,11 @@
 //! what was missing was the storm's visible strike. During thunder this
 //! module places one deterministic bolt per fixed cadence into the loaded
 //! spawn region and projects it as the exact Java 1.7.10 S2C
-//! `Spawn Global Entity` packet (0x2C: Int entity id, Byte type, 1 = bolt),
-//! which the 1.7.10 client renders and plays the thunder sound for.
+//! `Spawn Global Entity` packet (0x2C: Int entity id, Byte type 1, then
+//! the Int x/y/z triple at 1/32-block fixed-point), which the 1.7.10
+//! client renders and plays the thunder sound for. The original merged
+//! body omitted the coordinate triple and desynced client streams; this
+//! is the hot-fix (docs/65 errata).
 //!
 //! Deliberate, recorded deviations (docs/65): the strike cadence and the
 //! flammable set are this server's pinned gameplay values, not a
@@ -58,7 +61,8 @@ impl LightningState {
 
 /// One strike's outward effects, already encoded for the session hub.
 pub struct Strike {
-    /// S2C 0x2C Spawn Global Entity (Int entity id, Byte type 1).
+    /// S2C 0x2C Spawn Global Entity (Int entity id, Byte type 1, Int x/y/z
+    /// fixed-point at 1/32 block).
     pub bolt: Event,
     /// Cells that changed to fire and need the normal 0x23 block update.
     pub ignited: Vec<(i32, i32, i32)>,
@@ -74,11 +78,19 @@ fn mix(mut value: u64) -> u64 {
 }
 
 /// The exact Java 1.7.10 Spawn Global Entity body for a lightning bolt:
-/// big-endian Int entity id followed by Byte type 1.
-fn bolt_event(entity_id: i32) -> Event {
-    let mut body = Vec::with_capacity(5);
+/// big-endian Int entity id, Byte type 1, then Int x/y/z at 1/32-block
+/// fixed-point (`floor(coord * 32)` — the MCP packet writes the coordinate
+/// triple right after the type byte; a body without it desynchronizes the
+/// client's stream). The triple is part of S2CPacketSpawnGlobalEntity in
+/// both 1.7.10 and 1.8.9; the 1.7.10 entity id is a plain Int, not a VarInt.
+fn bolt_event(entity_id: i32, x: i32, y: i32, z: i32) -> Event {
+    let mut body = Vec::with_capacity(17);
     body.extend_from_slice(&entity_id.to_be_bytes());
     body.push(1);
+    // Cell centres horizontally, the surface top vertically, in 1/32 blocks.
+    body.extend_from_slice(&(x * 32 + 16).to_be_bytes());
+    body.extend_from_slice(&(y * 32).to_be_bytes());
+    body.extend_from_slice(&(z * 32 + 16).to_be_bytes());
     Event { id: 0x2c, body }
 }
 
@@ -108,7 +120,7 @@ pub fn strike(
     let Some(surface) = world.surface_height_at(x, z) else {
         return Ok(None);
     };
-    let bolt = bolt_event(state.take_id());
+    let bolt = bolt_event(state.take_id(), x, surface + 1, z);
     // Ignite only a flammable surface with air directly above it, so fire
     // never replaces a block the player placed nor floats unsupported.
     let surface_id = world.get(x, surface, z) >> 4;
@@ -195,9 +207,22 @@ mod tests {
 
     #[test]
     fn bolt_packet_matches_1_7_10_spawn_global_entity() {
-        let event = bolt_event(-2_147_483_648);
+        // S2CPacketSpawnGlobalEntity: Int entity id, Byte type, then the
+        // x/y/z triple at 1/32 block fixed-point. Dropping the triple would
+        // leave the client's packet reader 12 bytes short and desync every
+        // connection during a storm, so the exact bytes are pinned.
+        let event = bolt_event(-2_147_483_648, 10, 64, -20);
         assert_eq!(event.id, 0x2c);
-        assert_eq!(event.body, vec![0x80, 0, 0, 0, 1]);
+        assert_eq!(
+            event.body,
+            vec![
+                0x80, 0, 0, 0, // entity id i32::MIN
+                1, // type: lightning bolt
+                0, 0, 1, 0x50, // x = 10 -> (10*32+16) = 336
+                0, 0, 8, 0, // y = 64 -> 2048
+                0xFF, 0xFF, 0xFD, 0x90, // z = -20 -> -624 (two's complement BE)
+            ]
+        );
         // Ids stay strictly inside the negative range no store uses.
         let mut state = LightningState::default();
         let first = state.take_id();

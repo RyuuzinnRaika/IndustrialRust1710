@@ -35,6 +35,7 @@
 | e12421ec* | **C4c** hanging (絵・額縁) 往復 | E41–E50 | docs/66 |
 | #1410 | 週期完了台帳 (本 docs) | 台帳 | docs/67 |
 | #1411 | console ワーキングセット・スパークライン (160 部リング) | F/ops | docs/47 追補 |
+| #1413 | **hot-fix**: 0x2C 本文の x/y/z 座標 triple 欠落 (雷雨時の実クライアント desync) | N/S/wire | docs/65 エラータ |
 
 \* 2 件は PR レコードなしの direct main push (管理上の異常 — §7)。
 

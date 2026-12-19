@@ -29,9 +29,22 @@
   ±64 ブロック (view distance 5 chunk の内側なのでスポーン付近のプレーヤー
   に必ず視認される)。カラムの地表は `World::surface_height_at`。
 - **ワイヤ (1.7.10 正確)**: S2C 0x2C Spawn Global Entity =
-  `Int entity id (BE) + Byte type`、type 1 = lightning bolt。1.7.10 クライ
+  `Int entity id (BE) + Byte type (1 = bolt) + Int x + Int y + Int z`、
+  座標は 1/32 ブロック固定小数点 (`floor(coord*32)`; x/z はセル中心なので
+  `x*32+16`)。S2CPacketSpawnGlobalEntity の writePacketData は type の直後
+  に座標 3 個を書く (1.7.10/1.8.9 共通・MCP 実測)。**座標省略はクライアント
+  のストリームを 12 バイト不足させて desync するため必須**。1.7.10 クライ
   アントは global entity を描画し雷音を再生後、自律的に破棄する (後続
   packet 不要)。
+  - **エラータ (同日 hot-fix)**: 初回統合 (e165386f) は本文を
+    `Int + Byte` の 5 バイトとしていた。単体テスト・e2e とも同じ誤った
+    形状を固定していたためローカルゲートを素通りし、実クライアントでは
+    雷雨の落雷ごとに接続が壊れるレベルの欠陥だった。正しい 17 バイト
+    本文へ修正し (`lightning.rs bolt_event`)、単体テストは 17 バイト固定、
+    e2e `native_1710_toggledownfall_and_thunder_lightning_bolt` は
+    本文長 17・x/z ≡ 16 (mod 32)・y ≡ 0 (mod 32) を検証。
+    教訓: ハーネスはフレーム単位で読むため本文セマンティクスの欠落を
+    検出できない — ワイヤ形状は MCP ソース実測値で固定する。
 - **ID**: 全エンジンストア (player 小正数 / mob・arrow・orb 正数 / drop
   1,000,000,001〜) が正範囲のみを割当てるため、落雷 ID は **負範囲**
   (`i32::MIN` からの単調割当) を使用 — 生存中の衝突があり得ない。
@@ -65,8 +78,8 @@
   別 seed は位相がずれる。
 - `storm_onset_opens_with_a_bolt_off_cadence` — 雷雨開始 tick は cadence
   外でも必ず落ち、直後の通常 tick は静か。
-- `bolt_packet_matches_1_7_10_spawn_global_entity` — 0x2C、
-  `[-2147483648 BE, 1]` のバイト列と負 ID 単調割当。
+- `bolt_packet_matches_1_7_10_spawn_global_entity` — 0x2C の 17 バイト本文
+  (`[-2147483648 BE, 1, x*32+16 BE, y*32 BE, z*32+16 BE]`) と負 ID 単調割当。
 - `strike_ignites_flammable_surfaces_only` — 板材地表+直上空気 → fire 51 が
   永続保存される/石材地表は着火せず bolt のみ。
 - `toggledownfall_flips_rain_and_clears_thunder` (`clock`) / `command_completion` `/tog` 補完・権限分離 / `native_1710_toggledownfall_and_thunder_lightning_bolt` (`protocol5_e2e`: `IRW3` シード世界で `/weather thunder` -> `0x2B`＋`0x2C` 負 ID 落雷 -> `/toggledownfall` 停止・再開)。
