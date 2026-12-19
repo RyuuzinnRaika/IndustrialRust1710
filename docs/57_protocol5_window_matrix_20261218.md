@@ -113,9 +113,16 @@
   (汎用台帳ネイティブ実装は却下 / `.irw` 形式変更不要 = H ゲート動かさず /
   chunk NBT 往復は Track C へ引き継ぎ / 溶岩 4-tick 位相 ≤3 tick 差のみ容認・テスト固定)。
 - **Track B (ノイズ基盤)**: 変化なし。golden 95 本ビット一致は維持、noise 実接続は未接続のまま。
-- **Track C (Anvil 無損)**: C2/C3 に加え Parity U (看板・スカル) が統合 (#1388)。復元の実機確認は #573。台帳 (TileTicks) の自己スナップショット往復は C4a で実装済み (docs/61・#1404)。`Entities` は C4b 第一段階としてグラウンドドロップのみ `IRW1` エンベロープ方式で往復開始 (docs/63)、Mob 等は後続 C4x で、エンベロープなしエンティティ (バニラワールド吸收) は引き続き全面拒否。
+- **Track C (Anvil 無損)**: C2/C3 に加え Parity U (看板・スカル) が統合 (#1388)。復元の実機確認は #573。台帳 (TileTicks) の自己スナップショット往復は C4a で実装済み (docs/61・#1404)。`Entities` は C4b 第一段階としてグラウンドドロップのみ `IRW1` エンベロープ方式で往復開始 (docs/63)、Mob 等は後続 C4x で、エンベロープなしエンティティ (バニラワールド吸收) は引き続き全面拒否。→ **C4c 統合済み** (hanging 絵・額縁、docs/66・direct push)。残: 車両 (`track-c4x-2-vehicles` 並行セッション作業中) と C4d Mob エンベロープ。
 - **Track D (Rust ops)**: #635 移行済み・既定化は承認待ちのまま。branch-prune ハーネスの
   オフライン再生 (#1389) で証跡ロジックはローカル検証可能になった (live parity は資格情報ゲート)。
+  → 12-19 追補: console のワーキングセット・スパークライン (C# GUI 最後の未実装要素) を
+  実装 (#1411・docs/47 追補)。TUI 実機表示は NOT_RUN のまま。
+- **天気 (雷雨)**: 0x2C Spawn Global Entity (Int eid・Byte type 1) による落雷と
+  `/toggledownfall` を統合 (docs/65・direct push)。0x2C は本エンジンの global entity
+  初使用チャネルで、§4 の窓マトリクスは entity 系を確認対象外 — ワイヤ形状は
+  `lightning.rs` の単体テストで固定 (負範囲 ID・燃焼表 8 ID・600 tick 間隔は
+  本サーバー固定値として逸脱明記済み)。エンティティダメージ・帯電・火の伝搬は後続。
 - **Track G (台帳)**: 本レポート §4 が窓・永続の U 級証拠を拡大。docs/55 の N 11 項目の A 昇格は
   いずれも #573 (OPERATOR) ブロッカーのまま。
 
@@ -127,3 +134,6 @@
 4. ~~**商人=0x3F / ビーコン=0x31 への vanilla チャネル化**~~ — 両側解消。商人は 0x3F `MC|TrList` / C17 `MC|TrSel`、ビーコンは C17 `MC|Beacon` + 0x35 action 3 (Levels 付き全文 NBT)。当初想定の 0x31 window property は vanilla 1.7.10 のビーコン送信経路ではないことが復元ソース (GuiBeacon/NetHandlerPlayClient) で確認できたため、実測仕様どおりに実装した。
 5. ~~**X-4 TileTicks 台帳**~~ — docs/59 で判断済み (却下理由・Track C 引き継ぎ仕様・容認差のテスト固定)。エンチャント 0x31 結果属性の実装可否判断は #573 (E42 実機) ゲートで残務。
 6. ~~**A10 多ディメンション staging API の接続**~~ — 本 PR で解消済み (docs/60)。ポータル移動・死亡リスポーン・加入ルーティング・次元別 fanout は元から配線済みで、stale 化していた `allow(dead_code)` を監査・除去。唯一未配線だった `TravelCheckpoint` を意図ジャーナルとして両移動経路とログイン復旧へ接続し、失効・破損 checkpoint が二重転送しないこと (docs/33 ケース8) を add103 wire (kill -9 再現含む) で固定。実機 (#573) 確認は NOT_RUN のまま据置き。
+7. **(12-19 時点の次目標) C4x 残存エンティティ** — 車両 (`track-c4x-2-vehicles` 並行作業中) → C4d Mob エンベロープ (`mobs.json` 級フィールド×種)。C4a/b/c で確立した `IRW1` エンベロープ方式の流用で、レーン所有は並行セッション (着手前にブランチ競合確認必須)。
+8. **(12-19 時点の次目標) Mob 6 種の未実装種**: Squid/Silverfish/Mooshroom/SnowMan/WitherSkeleton (Skeleton Type:1)/Bat。1.7.10 のみ・`Kind` の網羅 match が追加を強制するため漏れはコンパイルエラーで出る。C4d と同一ファイルを触るため順序調整要。
+9. **(12-19 時点の次目標) 落雷の後続**: エンティティダメージ・クリーパー帯電・火の伝搬 (docs/65 で逸脱として明記済みの範囲。damage-origin 設計レビューが必要)。
