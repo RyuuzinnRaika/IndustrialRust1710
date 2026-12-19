@@ -1,5 +1,6 @@
 //! Bounded, world-owned hanging entities for Java 1.7.10 (Protocol 5).
-//! Storage is an IRW JSON sidecar and is not yet Anvil Entities NBT.
+//! Storage is an IRW JSON sidecar; Track C4x (docs/66) additionally projects
+//! these entities through this server's Anvil snapshot `Entities` lists.
 use crate::inventory::Stack;
 use crate::multiplayer::Event;
 use crate::world::{self, World};
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 type Position = (i32, i32, i32);
 const VERSION: u8 = 1;
-const MAX_HANGING: usize = 256;
+pub(crate) const MAX_HANGING: usize = 256;
 const MAX_BYTES: u64 = 128 * 1024;
 const FIRST_ENTITY_ID: i32 = 1_600_000_000;
 
@@ -109,6 +110,40 @@ pub struct Hanging {
     kind: Kind,
 }
 impl Hanging {
+    /// Everything the store contract requires of one persisted entity. The
+    /// store's `validate()` and the Anvil snapshot decoder (docs/66) share
+    /// this single contract so a snapshot can never import a row the store
+    /// itself would refuse to save.
+    pub(crate) fn valid(&self) -> bool {
+        self.id >= FIRST_ENTITY_ID
+            && facing(self.face).is_some()
+            && world::in_bounds(self.at[0], self.at[1], self.at[2])
+            && match &self.kind {
+                Kind::Frame { item, rotation } => {
+                    *rotation <= 7
+                        && !item.is_some_and(|stack| !stack.is_valid() || stack.count != 1)
+                }
+                Kind::Painting {
+                    title,
+                    width,
+                    height,
+                } => PAINTINGS.iter().any(|&(t, w, h)| {
+                    t == title && w == i32::from(*width) && h == i32::from(*height)
+                }),
+            }
+    }
+    /// The air cell the entity occupies in front of its supporting wall.
+    pub(crate) fn anchor(&self) -> [i32; 3] {
+        self.at
+    }
+    pub(crate) fn kind(&self) -> &Kind {
+        &self.kind
+    }
+    /// The vanilla 1.7.10 `Direction` int for this entity's stored face
+    /// (0 +Z, 1 -X, 2 -Z, 3 +X); `valid()` already guarantees a face.
+    pub(crate) fn direction(&self) -> i32 {
+        facing(self.face).unwrap_or(0)
+    }
     fn chunk(&self) -> (i32, i32) {
         (self.at[0].div_euclid(16), self.at[2].div_euclid(16))
     }
@@ -254,32 +289,8 @@ impl Hangings {
             return Err(invalid("invalid hanging version/capacity"));
         }
         for (id, entity) in &self.entities {
-            if *id != entity.id
-                || *id < FIRST_ENTITY_ID
-                || facing(entity.face).is_none()
-                || !world::in_bounds(entity.at[0], entity.at[1], entity.at[2])
-            {
+            if *id != entity.id || !entity.valid() {
                 return Err(invalid("invalid hanging entity"));
-            }
-            match &entity.kind {
-                Kind::Frame { item, rotation } => {
-                    if *rotation > 7
-                        || item.is_some_and(|stack| !stack.is_valid() || stack.count != 1)
-                    {
-                        return Err(invalid("invalid frame item or rotation"));
-                    }
-                }
-                Kind::Painting {
-                    title,
-                    width,
-                    height,
-                } => {
-                    if !PAINTINGS.iter().any(|&(t, w, h)| {
-                        t == title && w == i32::from(*width) && h == i32::from(*height)
-                    }) {
-                        return Err(invalid("invalid painting motif"));
-                    }
-                }
             }
         }
         Ok(())
@@ -366,6 +377,57 @@ impl Hangings {
     }
     pub fn get(&self, id: i32) -> Option<&Hanging> {
         self.entities.get(&id)
+    }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Hanging> {
+        self.entities.values()
+    }
+    /// Track C4x (docs/66): build a store from entities decoded out of this
+    /// server's own Anvil snapshot. Ids are kept verbatim so the round trip
+    /// restores the exact store rows; `next` advances past the highest id so
+    /// the next live placement cannot overwrite an imported entity. Ids beyond
+    /// the u16 placement space clamp `next` to its terminal value, where
+    /// `stage_place` already refuses to allocate (never a silent overwrite).
+    /// The store's own `validate()` runs before anything is returned.
+    pub(crate) fn from_snapshot(entries: &[Hanging]) -> io::Result<Self> {
+        let mut map = BTreeMap::new();
+        for entity in entries {
+            if map.insert(entity.id, entity.clone()).is_some() {
+                return Err(invalid("duplicate snapshot hanging id"));
+            }
+        }
+        let next = map
+            .keys()
+            .next_back()
+            .map(|&highest| u16::try_from(highest - FIRST_ENTITY_ID + 1).unwrap_or(u16::MAX))
+            .unwrap_or(0);
+        let state = Self {
+            version: VERSION,
+            next,
+            entities: map,
+        };
+        state.validate()?;
+        Ok(state)
+    }
+    /// Chunk columns a correct import must hold so every persisted entity's
+    /// footprint and supporting wall exist: the Anvil exporter pulls these
+    /// into the snapshot even when no block edit or entity anchor lives
+    /// there (a 4x4 painting's wall can sit entirely in the neighbouring
+    /// column).
+    pub(crate) fn required_columns(&self) -> BTreeSet<(i32, i32)> {
+        let mut columns = BTreeSet::new();
+        for entity in self.entities.values() {
+            let (width, height) = match &entity.kind {
+                Kind::Frame { .. } => (1, 1),
+                Kind::Painting { width, height, .. } => (i32::from(*width), i32::from(*height)),
+            };
+            let (dx, dz) = offset(entity.face);
+            let at = entity.anchor();
+            for (x, _y, z) in occupied_cells((at[0], at[1], at[2]), entity.face, width, height) {
+                columns.insert((x.div_euclid(16), z.div_euclid(16)));
+                columns.insert(((x - dx).div_euclid(16), (z - dz).div_euclid(16)));
+            }
+        }
+        columns
     }
     /// Spawn only entities in newly loaded chunks. Replaying every hanging
     /// entity at login or never replaying on a chunk transition is incorrect:
@@ -765,5 +827,100 @@ mod tests {
         for ((placed, _, _), event) in paintings.iter().zip(&spawns) {
             assert_eq!(event.body, placed.spawn().unwrap()[0].body);
         }
+    }
+
+    /// Track C4x (docs/66): a store rebuilt from snapshot rows keeps the
+    /// exact ids and moves the placement counter past them, so the first
+    /// live placement after an import can never overwrite an entity that
+    /// the snapshot restored.
+    #[test]
+    fn snapshot_rebuild_keeps_ids_and_moves_past_the_placement_counter() {
+        let mut world = World::new();
+        world.import_block(0, 64, 0, 1 << 4).unwrap();
+        world.import_block(9, 64, 0, 1 << 4).unwrap();
+        world.import_block(5, 64, 0, 1 << 4).unwrap();
+        let (state, first) = Hangings::default()
+            .stage_place(&world, (0, 64, 0), 3, 389)
+            .unwrap()
+            .unwrap();
+        let (state, second) = state
+            .stage_place(&world, (9, 64, 0), 3, 321)
+            .unwrap()
+            .unwrap();
+        let rows: Vec<_> = state.iter().cloned().collect();
+        let rebuilt = Hangings::from_snapshot(&rows).unwrap();
+        assert_eq!(rebuilt.encoded().unwrap(), state.encoded().unwrap());
+        // The counter sits one past the highest imported id, and the next
+        // placement therefore gets a fresh id.
+        let (later, third) = rebuilt
+            .stage_place(&world, (5, 64, 0), 3, 389)
+            .unwrap()
+            .unwrap();
+        assert!(third.id > first.id && third.id > second.id);
+        assert_eq!(later.iter().count(), 3);
+        // Duplicate rows refuse the rebuild instead of silently merging.
+        assert!(Hangings::from_snapshot(&[first.clone(), first]).is_err());
+    }
+
+    /// The store contract rejects rows the snapshot decoder must also
+    /// reject (docs/66 keeps both sides on the same `Hanging::valid`).
+    #[test]
+    fn store_contract_rejects_forged_rows() {
+        let forged_id = Hanging {
+            id: FIRST_ENTITY_ID - 1,
+            at: [0, 64, 1],
+            face: 3,
+            kind: Kind::Frame {
+                item: None,
+                rotation: 0,
+            },
+        };
+        assert!(!forged_id.valid());
+        let forged_motif = Hanging {
+            id: FIRST_ENTITY_ID,
+            at: [0, 64, 1],
+            face: 3,
+            kind: Kind::Painting {
+                title: "Backplant".to_owned(), // 1.8+ art, not 1.7.10
+                width: 1,
+                height: 1,
+            },
+        };
+        assert!(!forged_motif.valid());
+        let forged_spin = Hanging {
+            id: FIRST_ENTITY_ID,
+            at: [0, 64, 1],
+            face: 3,
+            kind: Kind::Frame {
+                item: None,
+                rotation: 8,
+            },
+        };
+        assert!(!forged_spin.valid());
+        let store = Hangings {
+            version: VERSION,
+            next: 1,
+            entities: BTreeMap::from([(FIRST_ENTITY_ID, forged_motif)]),
+        };
+        assert!(store.encoded().is_err());
+    }
+
+    /// A painting anchored in one chunk column with its supporting wall in
+    /// the neighbour must pull both columns into an Anvil snapshot (docs/66
+    /// §2), or the imported world would lose the wall and refuse the row.
+    #[test]
+    fn required_columns_cover_anchors_walls_and_neighbours() {
+        let mut world = World::new();
+        world.import_block(15, 64, 3, 4 << 4).unwrap();
+        let (state, painting) = Hangings::default()
+            .stage_place(&world, (15, 64, 3), 5, 321)
+            .unwrap()
+            .unwrap();
+        assert_eq!(painting.anchor(), [16, 64, 3]);
+        assert_eq!(
+            state.required_columns(),
+            BTreeSet::from([(1, 0), (0, 0)]),
+            "anchor column 1 and wall column 0 both required"
+        );
     }
 }

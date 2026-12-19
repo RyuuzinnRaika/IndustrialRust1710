@@ -94,6 +94,7 @@ struct Restored {
     signs: BTreeMap<Position, [String; 4]>,
     skulls: BTreeMap<Position, u8>,
     drops: Vec<crate::ground_items::GroundItem>,
+    hangings: Vec<crate::hanging::Hanging>,
 }
 
 fn reject(reason: impl std::fmt::Display) -> io::Error {
@@ -418,19 +419,33 @@ fn decode_chunk(
             "Anvil chunk NBT coordinates do not match region header",
         ));
     }
-    // Track C4b (docs/63): the only accepted entities are this exporter's
-    // own `IRW1`-enveloped projections. decode_drop fails closed on every
-    // foreign, tampered or out-of-bounds compound, so vanilla-world entity
-    // absorption stays refused; mob entities arrive with later envelopes.
-    if restored.drops.len() + chunk.entities.len() > crate::ground_items::MAX_DROPS {
-        return Err(invalid("snapshot entities exceed the ground-item cap"));
-    }
+    // Track C4b/C4x (docs/63, docs/66): the only accepted entities are this
+    // exporter's own `IRW1`-enveloped projections. decode_entity routes the
+    // envelope kind to a verifying decoder, and every foreign, tampered or
+    // out-of-bounds compound - including any envelope kind this build does
+    // not implement yet - fails the whole import, so vanilla-world entity
+    // absorption stays refused.
     for entity in &chunk.entities {
-        let item = crate::snapshot_entities::decode_drop((cx, cz), entity)?;
-        if restored.drops.iter().any(|seen| seen.id == item.id) {
-            return Err(invalid("duplicate snapshot ground-item id"));
+        match crate::snapshot_entities::decode_entity((cx, cz), entity)? {
+            crate::snapshot_entities::SnapshotEntity::Drop(item) => {
+                if restored.drops.len() + 1 > crate::ground_items::MAX_DROPS {
+                    return Err(invalid("snapshot entities exceed the ground-item cap"));
+                }
+                if restored.drops.iter().any(|seen| seen.id == item.id) {
+                    return Err(invalid("duplicate snapshot ground-item id"));
+                }
+                restored.drops.push(item);
+            }
+            crate::snapshot_entities::SnapshotEntity::Hanging(hanging) => {
+                if restored.hangings.len() + 1 > crate::hanging::MAX_HANGING {
+                    return Err(invalid("snapshot entities exceed the hanging cap"));
+                }
+                if restored.hangings.iter().any(|seen| seen.id == hanging.id) {
+                    return Err(invalid("duplicate snapshot hanging id"));
+                }
+                restored.hangings.push(hanging);
+            }
         }
-        restored.drops.push(item);
     }
     if chunk.sections.len() > 16 {
         return Err(invalid("too many Anvil sections"));
@@ -717,6 +732,23 @@ fn publish_containers(destination: &Path, restored: &Restored, world: &World) ->
         let store = crate::ground_items::GroundItems::from_snapshot(&restored.drops)?;
         write_sidecar(
             &crate::ground_items::GroundItems::location(destination),
+            &store.encoded()?,
+        )?;
+        published += 1;
+    }
+    if !restored.hangings.is_empty() {
+        // Track C4x (docs/66): paintings and frames come back as the exact
+        // `.hanging.json` rows. Beyond the store's own contract the rows
+        // must also agree with the blocks this import just wrote: every
+        // footprint cell is air and every supporting wall exists, so a
+        // snapshot can never restore art onto a wall the world does not
+        // have. The exporter keeps footprints and walls inside the written
+        // columns (Hangings::required_columns), so a genuine round trip
+        // always passes.
+        let store = crate::hanging::Hangings::from_snapshot(&restored.hangings)?;
+        store.verify_world_references(world)?;
+        write_sidecar(
+            &crate::hanging::Hangings::location(destination),
             &store.encoded()?,
         )?;
         published += 1;
@@ -1668,6 +1700,96 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Track C4x (docs/66): a painting and a framed item must survive the
+    /// whole pipeline: live `.hanging.json` -> exporter `Entities`
+    /// projection -> importer decode -> published `.hanging.json`, with the
+    /// exact store rows and ids. The framed item anchors in the chunk east
+    /// of its supporting wall, so the export also proves the importer sees
+    /// the supporting-wall columns the restored rows reference.
+    #[test]
+    fn hangings_roundtrip_through_snapshot_entities() {
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-hangings-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.irw");
+        let mut world = World::new();
+        world.update_and_save(&src, 1, 64, 1, 4 << 4).unwrap();
+        world.update_and_save(&src, 15, 64, 3, 4 << 4).unwrap();
+        let mut store = crate::hanging::Hangings::default();
+        let (next, _painting) = store
+            .stage_place(&world, (1, 64, 1), 3, 321)
+            .unwrap()
+            .unwrap();
+        store = next;
+        let (next, frame) = store
+            .stage_place(&world, (15, 64, 3), 5, 389)
+            .unwrap()
+            .unwrap();
+        store = next;
+        let (next, _debit, _packet) = store
+            .stage_frame_use(frame.id, Some(stack(276, 1)))
+            .unwrap()
+            .unwrap();
+        store = next;
+        store
+            .save(&crate::hanging::Hangings::location(&src))
+            .unwrap();
+
+        let snap = root.join("snapshot");
+        export_with_storage(&world, &snap, &src).unwrap();
+        let target = root.join("recovered.irw");
+        let imported = import(&snap, &target);
+        assert!(imported.is_ok(), "import failed: {:?}", imported.err());
+
+        let restored =
+            crate::hanging::Hangings::load(&crate::hanging::Hangings::location(&target)).unwrap();
+        assert_eq!(
+            restored.encoded().unwrap(),
+            store.encoded().unwrap(),
+            "the hanging rows must come back byte-exact, ids included"
+        );
+        // And the recovered world still passes the observational reference
+        // check the live verifier runs on a stopped IRW.
+        let back = World::load(&target).unwrap();
+        restored.verify_world_references(&back).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A restored hanging may not sit on a wall the imported world does not
+    /// have: the publish-time reference check refuses it whole.
+    #[test]
+    fn hangings_without_their_supporting_blocks_refuse_publish() {
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-hanging-orphan-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("w.irw");
+        // Row wants a wall at (1, 64, 1); the publish world is empty there.
+        let mut builder = World::new();
+        builder.import_block(1, 64, 1, 4 << 4).unwrap();
+        let (_store, row) = crate::hanging::Hangings::default()
+            .stage_place(&builder, (1, 64, 1), 3, 389)
+            .unwrap()
+            .unwrap();
+        let mut restored = Restored::default();
+        restored.hangings.push(row);
+        let world = World::new();
+        let err = publish_containers(&destination, &restored, &world).unwrap_err();
+        assert!(err.to_string().contains("orphaned hanging"), "{err}");
+        assert!(
+            !crate::hanging::Hangings::location(&destination).exists(),
+            "a refused publish leaves no sidecar behind"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn foreign_vanilla_entities_stay_fail_closed_in_decode() {
         // A vanilla-shaped dropped-item compound with no IRW1 envelope is
@@ -1694,6 +1816,39 @@ mod tests {
         let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
         assert!(err.to_string().contains("IRW1"), "{err}");
         assert!(restored.drops.is_empty());
+
+        // The same holds for vanilla hanging compounds (docs/66): a real
+        // 1.7.10 Painting carries id/Pos/Direction/Motive and no envelope,
+        // exactly what a foreign world exports.
+        let painting = fastnbt::Value::Compound(
+            [
+                (
+                    "id".to_string(),
+                    fastnbt::Value::String("Painting".to_string()),
+                ),
+                (
+                    "Pos".to_string(),
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Double(1.5),
+                        fastnbt::Value::Double(64.5),
+                        fastnbt::Value::Double(2.5),
+                    ]),
+                ),
+                ("Direction".to_string(), fastnbt::Value::Int(0)),
+                (
+                    "Motive".to_string(),
+                    fastnbt::Value::String("Graham".to_string()),
+                ),
+            ]
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>(),
+        );
+        let nbt = chunk_with_entities(0, 0, &[painting]);
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+        assert!(err.to_string().contains("IRW1"), "{err}");
+        assert!(restored.hangings.is_empty());
 
         // The same position with a genuine envelope decodes cleanly.
         let item = crate::ground_items::GroundItem {

@@ -405,18 +405,40 @@ pub fn export(world: &World, dest: &Path) -> io::Result<usize> {
 
 /// Offline exported worlds include persisted native container slots when
 /// requested by the CLI; ordinary test exports remain side-effect free.
-/// Track C4b (docs/63) additionally projects this server's persisted ground
-/// drops into the chunks' `Entities` lists as enveloped vanilla `Item`
-/// compounds; the source directory is the live world holding `.drops.json`.
+/// Track C4b/C4x (docs/63, docs/66) additionally projects this server's
+/// persisted ground drops and hanging entities into the chunks' `Entities`
+/// lists as enveloped vanilla compounds; the source directory is the live
+/// world holding `.drops.json` and `.hanging.json`.
 pub fn export_with_storage(world: &World, dest: &Path, source: &Path) -> io::Result<usize> {
     let tiles = crate::native_tile_export::load(world, source)?;
-    export_tiles(world, dest, &tiles, &drop_columns(source)?)
+    export_tiles(world, dest, &tiles, &entity_columns(source)?)
 }
 
-/// Per-chunk `Entities` lists built from the live `.drops.json` sidecar.
-/// `GroundItems::load` on a missing file yields the empty store, so worlds
-/// without drops export exactly as before.
+/// Per-chunk `Entities` lists built from the live sidecar stores.
+/// `GroundItems::load` / `Hangings::load` on a missing file yield the empty
+/// store, so worlds without entities export exactly as before.
 type EntityColumns = std::collections::BTreeMap<(i32, i32), Vec<fastnbt::Value>>;
+
+fn entity_columns(source: &Path) -> io::Result<EntityColumns> {
+    let mut columns = drop_columns(source)?;
+    let hangings = crate::hanging::Hangings::load(&crate::hanging::Hangings::location(source))?;
+    for entity in hangings.iter() {
+        let at = entity.anchor();
+        let column = (at[0].div_euclid(16), at[2].div_euclid(16));
+        columns
+            .entry(column)
+            .or_default()
+            .push(crate::snapshot_entities::encode_hanging(entity)?);
+    }
+    // Footprints and supporting walls may sit in columns that hold neither
+    // an edit nor an anchor (a wall behind a chunk-edge painting). Pull the
+    // whole set in as (possibly empty) columns so the importer can verify
+    // every restored entity against real blocks.
+    for column in hangings.required_columns() {
+        columns.entry(column).or_default();
+    }
+    Ok(columns)
+}
 
 fn drop_columns(source: &Path) -> io::Result<EntityColumns> {
     let drops = crate::ground_items::GroundItems::load(
