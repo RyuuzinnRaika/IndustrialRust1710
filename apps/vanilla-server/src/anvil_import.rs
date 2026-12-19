@@ -95,6 +95,8 @@ struct Restored {
     skulls: BTreeMap<Position, u8>,
     drops: Vec<crate::ground_items::GroundItem>,
     hangings: Vec<crate::hanging::Hanging>,
+    boats: Vec<crate::vehicles::StoredBoat>,
+    carts: Vec<crate::minecarts::StoredCart>,
 }
 
 fn reject(reason: impl std::fmt::Display) -> io::Error {
@@ -419,12 +421,12 @@ fn decode_chunk(
             "Anvil chunk NBT coordinates do not match region header",
         ));
     }
-    // Track C4b/C4x (docs/63, docs/66): the only accepted entities are this
-    // exporter's own `IRW1`-enveloped projections. decode_entity routes the
-    // envelope kind to a verifying decoder, and every foreign, tampered or
-    // out-of-bounds compound - including any envelope kind this build does
-    // not implement yet - fails the whole import, so vanilla-world entity
-    // absorption stays refused.
+    // Track C4b/C4x (docs/63, docs/66, docs/68): the only accepted entities
+    // are this exporter's own `IRW1`-enveloped projections. decode_entity
+    // routes the envelope kind to a verifying decoder, and every foreign,
+    // tampered or out-of-bounds compound - including any envelope kind this
+    // build does not implement yet - fails the whole import, so vanilla-world
+    // entity absorption stays refused.
     for entity in &chunk.entities {
         match crate::snapshot_entities::decode_entity((cx, cz), entity)? {
             crate::snapshot_entities::SnapshotEntity::Drop(item) => {
@@ -444,6 +446,24 @@ fn decode_chunk(
                     return Err(invalid("duplicate snapshot hanging id"));
                 }
                 restored.hangings.push(hanging);
+            }
+            crate::snapshot_entities::SnapshotEntity::Boat(boat) => {
+                if restored.boats.len() + 1 > crate::vehicles::LIMIT {
+                    return Err(invalid("snapshot entities exceed the boat cap"));
+                }
+                if restored.boats.iter().any(|seen| seen.id == boat.id) {
+                    return Err(invalid("duplicate snapshot boat id"));
+                }
+                restored.boats.push(boat);
+            }
+            crate::snapshot_entities::SnapshotEntity::Minecart(cart) => {
+                if restored.carts.len() + 1 > crate::minecarts::MAX_CARTS {
+                    return Err(invalid("snapshot entities exceed the minecart cap"));
+                }
+                if restored.carts.iter().any(|seen| seen.id == cart.id) {
+                    return Err(invalid("duplicate snapshot minecart id"));
+                }
+                restored.carts.push(cart);
             }
         }
     }
@@ -749,6 +769,43 @@ fn publish_containers(destination: &Path, restored: &Restored, world: &World) ->
         store.verify_world_references(world)?;
         write_sidecar(
             &crate::hanging::Hangings::location(destination),
+            &store.encoded()?,
+        )?;
+        published += 1;
+    }
+    if !restored.boats.is_empty() {
+        // Track C4x (docs/68): boats come back as the exact `.boats.json`
+        // rows. Every hull must float on a water cell this import actually
+        // wrote, so a forged snapshot can never strand a boat on dry land.
+        for row in &restored.boats {
+            if !crate::vehicles::Boats::floats_on_water(world, row.position) {
+                return Err(invalid(
+                    "orphaned boat: its water cell is missing from the imported world",
+                ));
+            }
+        }
+        let store = crate::vehicles::Boats::from_snapshot(&restored.boats)?;
+        write_sidecar(
+            &crate::vehicles::Boats::location(destination),
+            &store.encoded()?,
+        )?;
+        published += 1;
+    }
+    if !restored.carts.is_empty() {
+        // Track C4x (docs/68): carts come back as the exact `.minecarts.json`
+        // rows, chest contents included (they ride inside the envelope).
+        // Every cart must rest on a connected rail this import actually
+        // wrote, so a snapshot can never restore a cart onto removed track.
+        for row in &restored.carts {
+            if !crate::minecarts::Minecarts::rests_on_rail(world, row.position) {
+                return Err(invalid(
+                    "orphaned minecart: its rail cell is missing from the imported world",
+                ));
+            }
+        }
+        let store = crate::minecarts::Minecarts::from_snapshot(&restored.carts)?;
+        write_sidecar(
+            &crate::minecarts::Minecarts::location(destination),
             &store.encoded()?,
         )?;
         published += 1;
@@ -1790,6 +1847,184 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// Track C4x (docs/68): a boat, a chest cart with contents and a
+    /// rideable cart must survive the whole pipeline: live `.boats.json` /
+    /// `.minecarts.json` -> exporter `Entities` projection -> importer
+    /// decode -> published sidecars, with the exact store rows, ids and
+    /// chest containers.
+    #[test]
+    fn vehicles_roundtrip_through_snapshot_entities() {
+        use crate::player::PlayerPosition;
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-vehicles-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.irw");
+        let mut world = World::new();
+        // A straight east-west rail line for two carts...
+        for x in 0..8 {
+            world
+                .update_and_save(&src, x, 65, 0, (66 << 4) | 1)
+                .unwrap();
+        }
+        // ...and a short water channel for one boat.
+        for x in 10..13 {
+            world.update_and_save(&src, x, 64, 0, 8 << 4).unwrap();
+        }
+        let mut carts = crate::minecarts::Minecarts::default();
+        carts
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 0.5,
+                    y: 65.5,
+                    z: 0.5,
+                },
+                0,
+                true,
+            )
+            .unwrap();
+        carts
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 4.5,
+                    y: 65.5,
+                    z: 0.5,
+                },
+                0,
+                false,
+            )
+            .unwrap();
+        let mut slots = vec![None; 27];
+        slots[0] = Some(stack(267, 1));
+        slots[26] = Some(stack(331, 64));
+        assert!(carts.set_slots(1_500_000, &slots));
+        fs::write(
+            crate::minecarts::Minecarts::location(&src),
+            carts.encoded().unwrap(),
+        )
+        .unwrap();
+
+        let mut boats = crate::vehicles::Boats::default();
+        boats
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 10.5,
+                    y: 64.45,
+                    z: 0.5,
+                },
+                0,
+            )
+            .unwrap();
+        fs::write(
+            crate::vehicles::Boats::location(&src),
+            boats.encoded().unwrap(),
+        )
+        .unwrap();
+
+        let snap = root.join("snapshot");
+        export_with_storage(&world, &snap, &src).unwrap();
+        let target = root.join("recovered.irw");
+        let imported = import(&snap, &target);
+        assert!(imported.is_ok(), "import failed: {:?}", imported.err());
+
+        let restored_carts =
+            crate::minecarts::Minecarts::load(&crate::minecarts::Minecarts::location(&target), 0)
+                .unwrap();
+        assert_eq!(
+            restored_carts.encoded().unwrap(),
+            carts.encoded().unwrap(),
+            "the cart rows must come back byte-exact, ids and containers included"
+        );
+        // The imported sidecars carry the chest contents verbatim.
+        assert_eq!(restored_carts.slots(1_500_000).unwrap(), slots);
+        assert_eq!(
+            crate::vehicles::Boats::load(&crate::vehicles::Boats::location(&target), 0)
+                .unwrap()
+                .encoded()
+                .unwrap(),
+            boats.encoded().unwrap(),
+            "the boat rows must come back byte-exact, ids included"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A restored vehicle may not sit on rail or water the imported world
+    /// does not have: the publish-time reference check refuses it whole and
+    /// leaves no sidecar behind, exactly like orphaned hangings.
+    #[test]
+    fn vehicles_without_their_supporting_blocks_refuse_publish() {
+        use crate::player::PlayerPosition;
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-vehicle-orphan-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let destination = root.join("w.irw");
+        let world = World::new();
+
+        // Cart row whose rail exists only in the builder world.
+        let mut builder = World::new();
+        builder
+            .import_block(0, 65, 0, (66 << 4) | 1)
+            .expect("builder rail");
+        let mut carts = crate::minecarts::Minecarts::default();
+        carts
+            .place(
+                &builder,
+                PlayerPosition {
+                    x: 0.5,
+                    y: 65.5,
+                    z: 0.5,
+                },
+                0,
+                false,
+            )
+            .unwrap();
+        let mut restored = Restored::default();
+        restored.carts.push(carts.rows().unwrap().remove(0));
+        let err = publish_containers(&destination, &restored, &world).unwrap_err();
+        assert!(err.to_string().contains("orphaned minecart"), "{err}");
+        assert!(
+            !crate::minecarts::Minecarts::location(&destination).exists(),
+            "a refused publish leaves no sidecar behind"
+        );
+
+        // Boat row whose water cell is gone from the publish world.
+        let mut builder = World::new();
+        builder
+            .import_block(2, 64, 0, 8 << 4)
+            .expect("builder water");
+        let mut boats = crate::vehicles::Boats::default();
+        boats
+            .place(
+                &builder,
+                PlayerPosition {
+                    x: 2.5,
+                    y: 64.45,
+                    z: 0.5,
+                },
+                0,
+            )
+            .unwrap();
+        let mut restored = Restored::default();
+        restored.boats.push(boats.rows().unwrap().remove(0));
+        let err = publish_containers(&destination, &restored, &world).unwrap_err();
+        assert!(err.to_string().contains("orphaned boat"), "{err}");
+        assert!(
+            !crate::vehicles::Boats::location(&destination).exists(),
+            "a refused publish leaves no sidecar behind"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn foreign_vanilla_entities_stay_fail_closed_in_decode() {
         // A vanilla-shaped dropped-item compound with no IRW1 envelope is
@@ -1849,6 +2084,62 @@ mod tests {
         let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
         assert!(err.to_string().contains("IRW1"), "{err}");
         assert!(restored.hangings.is_empty());
+
+        // Track C4x (docs/68): a real 1.7.10 Boat compound (and a vanilla
+        // MinecartChest) carry the ordinary keys but no envelope, exactly
+        // like every other foreign-world entity: refused whole.
+        let boat = fastnbt::Value::Compound(
+            [
+                ("id".to_string(), fastnbt::Value::String("Boat".to_string())),
+                (
+                    "Pos".to_string(),
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Double(2.5),
+                        fastnbt::Value::Double(64.45),
+                        fastnbt::Value::Double(1.5),
+                    ]),
+                ),
+                (
+                    "Rotation".to_string(),
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Float(0.0),
+                        fastnbt::Value::Float(0.0),
+                    ]),
+                ),
+            ]
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>(),
+        );
+        let nbt = chunk_with_entities(0, 0, &[boat]);
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+        assert!(err.to_string().contains("IRW1"), "{err}");
+        assert!(restored.boats.is_empty());
+        let minecart = fastnbt::Value::Compound(
+            [
+                (
+                    "id".to_string(),
+                    fastnbt::Value::String("MinecartChest".to_string()),
+                ),
+                (
+                    "Pos".to_string(),
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Double(0.5),
+                        fastnbt::Value::Double(65.5),
+                        fastnbt::Value::Double(0.5),
+                    ]),
+                ),
+            ]
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>(),
+        );
+        let nbt = chunk_with_entities(0, 0, &[minecart]);
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+        assert!(err.to_string().contains("IRW1"), "{err}");
+        assert!(restored.carts.is_empty());
 
         // The same position with a genuine envelope decodes cleanly.
         let item = crate::ground_items::GroundItem {

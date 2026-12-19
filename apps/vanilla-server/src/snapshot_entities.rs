@@ -1,5 +1,5 @@
 //! Track C4b/C4x: engine-owned entity envelopes inside this server's Anvil
-//! snapshots (docs/63, docs/66). Every exported entity compound is a valid
+//! snapshots (docs/63, docs/66, docs/68). Every exported entity compound is a valid
 //! vanilla 1.7.10 `Entities` projection (class `id`, `Pos`, `Motion`,
 //! `Rotation` and the class-specific fields) plus one `IRW1` String tag
 //! carrying the exact engine state as JSON. External readers see an ordinary
@@ -15,6 +15,8 @@
 //! sidecar's own cross-process behavior.
 use crate::ground_items::GroundItem;
 use crate::hanging::{Hanging, Kind};
+use crate::minecarts::StoredCart;
+use crate::vehicles::StoredBoat;
 use crate::world::WORLD_LIMIT;
 use std::collections::HashMap;
 use std::io;
@@ -47,6 +49,22 @@ struct HangEnvelope {
     v: u8,
     k: String,
     h: Hanging,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoatEnvelope {
+    v: u8,
+    k: String,
+    b: StoredBoat,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CartEnvelope {
+    v: u8,
+    k: String,
+    c: StoredCart,
 }
 
 /// Read the shared `IRW1` envelope: compound shape, String payload, size
@@ -384,11 +402,282 @@ pub(crate) fn decode_hanging(chunk: (i32, i32), value: &fastnbt::Value) -> io::R
     Ok(entity)
 }
 
+/// Vanilla 1.7.10 `Boat` projection of one persisted boat, with the exact
+/// engine row in the `IRW1` envelope (docs/68). `Pos` is the stored float
+/// position, `Motion` the stored x/z drift and `Rotation` the stored yaw,
+/// so the vanilla compound renders the same vessel the engine restores.
+pub(crate) fn encode_boat(row: &StoredBoat) -> io::Result<fastnbt::Value> {
+    let envelope = BoatEnvelope {
+        v: ENVELOPE_VERSION,
+        k: "boat".to_string(),
+        b: row.clone(),
+    };
+    let payload = serde_json::to_vec(&envelope)
+        .map_err(|_| invalid("snapshot boat envelope serialization failed"))?;
+    if payload.len() as u64 > MAX_ENVELOPE_BYTES {
+        return Err(invalid("snapshot boat envelope oversized"));
+    }
+    let text = String::from_utf8(payload).map_err(|_| invalid("envelope must be UTF-8"))?;
+    let doubles = |values: [f64; 3]| {
+        fastnbt::Value::List(values.into_iter().map(fastnbt::Value::Double).collect())
+    };
+    let compound = HashMap::from([
+        ("id".to_string(), fastnbt::Value::String("Boat".to_string())),
+        (
+            "Pos".to_string(),
+            doubles([row.position.x, row.position.y, row.position.z]),
+        ),
+        (
+            "Motion".to_string(),
+            doubles([row.velocity[0], 0.0, row.velocity[1]]),
+        ),
+        (
+            "Rotation".to_string(),
+            fastnbt::Value::List(vec![
+                fastnbt::Value::Float(row.heading),
+                fastnbt::Value::Float(0.0),
+            ]),
+        ),
+        (ENVELOPE_KEY.to_string(), fastnbt::Value::String(text)),
+    ]);
+    Ok(fastnbt::Value::Compound(compound))
+}
+
+/// Decode one snapshot boat back into the exact store row. Fail-closed on
+/// every divergence between envelope and vanilla projection, exactly like
+/// [`decode_drop`]: the registry's own row contract, the chunk column, the
+/// class label and all three projected lists must agree before the row is
+/// kept.
+pub(crate) fn decode_boat(chunk: (i32, i32), value: &fastnbt::Value) -> io::Result<StoredBoat> {
+    let (fields, kind) = envelope_of(value)?;
+    if kind != "boat" {
+        return Err(invalid("snapshot entity is not a boat"));
+    }
+    let payload = envelope_text(fields)?;
+    let envelope: BoatEnvelope =
+        serde_json::from_str(payload).map_err(|_| invalid("invalid snapshot entity envelope"))?;
+    if envelope.v != ENVELOPE_VERSION || envelope.k != "boat" {
+        return Err(invalid("unknown snapshot entity envelope"));
+    }
+    let row = envelope.b;
+    // The store's own row contract (id floor, bounded position/velocity,
+    // heading inside 0..360) runs before anything is kept.
+    if !row.valid() {
+        return Err(invalid("snapshot boat identity invalid"));
+    }
+    let at = (
+        (row.position.x.floor() as i32).div_euclid(16),
+        (row.position.z.floor() as i32).div_euclid(16),
+    );
+    if at != chunk {
+        return Err(invalid("snapshot boat outside its chunk column"));
+    }
+    // The vanilla projection must agree with the payload: a tampered
+    // snapshot can never render a different vessel than the one restored.
+    if !matches!(fields.get("id"), Some(fastnbt::Value::String(class)) if class == "Boat") {
+        return Err(invalid("snapshot boat class disagrees with its envelope"));
+    }
+    let coordinates = match fields.get("Pos") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 3 => entries,
+        _ => return Err(invalid("snapshot boat Pos must hold three doubles")),
+    };
+    for (index, coordinate) in coordinates.iter().enumerate() {
+        let fastnbt::Value::Double(seen) = coordinate else {
+            return Err(invalid("snapshot boat Pos entries must be doubles"));
+        };
+        let exact = [row.position.x, row.position.y, row.position.z][index];
+        if (*seen - exact).abs() > 0.05 {
+            return Err(invalid("snapshot boat Pos disagrees with its envelope"));
+        }
+    }
+    let expected_motion = [row.velocity[0], 0.0, row.velocity[1]];
+    let motion = match fields.get("Motion") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 3 => entries,
+        _ => return Err(invalid("snapshot boat Motion must hold three doubles")),
+    };
+    for (index, entry) in motion.iter().enumerate() {
+        let fastnbt::Value::Double(seen) = entry else {
+            return Err(invalid("snapshot boat Motion entries must be doubles"));
+        };
+        if (*seen - expected_motion[index]).abs() > 0.05 {
+            return Err(invalid("snapshot boat Motion disagrees with its envelope"));
+        }
+    }
+    let rotation = match fields.get("Rotation") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 2 => entries,
+        _ => return Err(invalid("snapshot boat Rotation must hold two floats")),
+    };
+    for (index, entry) in rotation.iter().enumerate() {
+        let fastnbt::Value::Float(seen) = entry else {
+            return Err(invalid("snapshot boat Rotation entries must be floats"));
+        };
+        let exact = if index == 0 {
+            f64::from(row.heading)
+        } else {
+            0.0
+        };
+        if (f64::from(*seen) - exact).abs() > 0.05 {
+            return Err(invalid(
+                "snapshot boat Rotation disagrees with its envelope",
+            ));
+        }
+    }
+    Ok(row)
+}
+
+/// Vanilla 1.7.10 `MinecartRideable` / `MinecartChest` projection of one
+/// persisted cart, with the exact engine row in the `IRW1` envelope
+/// (docs/68). `Motion` carries the stored speed along the cart's rail axis,
+/// so the vanilla compound drifts the way the engine will move it. The
+/// chest cart's 27-slot container rides only in the envelope bytes - the
+/// same documented projection choice as item stacks on drops and frames
+/// (docs/63, docs/66).
+pub(crate) fn encode_minecart(row: &StoredCart) -> io::Result<fastnbt::Value> {
+    let envelope = CartEnvelope {
+        v: ENVELOPE_VERSION,
+        k: "cart".to_string(),
+        c: row.clone(),
+    };
+    let payload = serde_json::to_vec(&envelope)
+        .map_err(|_| invalid("snapshot minecart envelope serialization failed"))?;
+    if payload.len() as u64 > MAX_ENVELOPE_BYTES {
+        return Err(invalid("snapshot minecart envelope oversized"));
+    }
+    let text = String::from_utf8(payload).map_err(|_| invalid("envelope must be UTF-8"))?;
+    let along = row.speed * f64::from(row.direction);
+    let motion = if row.east_west {
+        [along, 0.0, 0.0]
+    } else {
+        [0.0, 0.0, along]
+    };
+    let compound = HashMap::from([
+        (
+            "id".to_string(),
+            fastnbt::Value::String(
+                if row.chest {
+                    "MinecartChest"
+                } else {
+                    "MinecartRideable"
+                }
+                .to_string(),
+            ),
+        ),
+        (
+            "Pos".to_string(),
+            fastnbt::Value::List(
+                [row.position.x, row.position.y, row.position.z]
+                    .into_iter()
+                    .map(fastnbt::Value::Double)
+                    .collect(),
+            ),
+        ),
+        (
+            "Motion".to_string(),
+            fastnbt::Value::List(motion.into_iter().map(fastnbt::Value::Double).collect()),
+        ),
+        (
+            "Rotation".to_string(),
+            fastnbt::Value::List(vec![fastnbt::Value::Float(0.0), fastnbt::Value::Float(0.0)]),
+        ),
+        (ENVELOPE_KEY.to_string(), fastnbt::Value::String(text)),
+    ]);
+    Ok(fastnbt::Value::Compound(compound))
+}
+
+/// Decode one snapshot minecart back into the exact store row, including
+/// the chest cart's container (which travels in the envelope). Fail-closed
+/// on every divergence, exactly like [`decode_boat`].
+pub(crate) fn decode_minecart(chunk: (i32, i32), value: &fastnbt::Value) -> io::Result<StoredCart> {
+    let (fields, kind) = envelope_of(value)?;
+    if kind != "cart" {
+        return Err(invalid("snapshot entity is not a minecart"));
+    }
+    let payload = envelope_text(fields)?;
+    let envelope: CartEnvelope =
+        serde_json::from_str(payload).map_err(|_| invalid("invalid snapshot entity envelope"))?;
+    if envelope.v != ENVELOPE_VERSION || envelope.k != "cart" {
+        return Err(invalid("unknown snapshot entity envelope"));
+    }
+    let row = envelope.c;
+    // The store's own row contract (id floor, bounded position/speed,
+    // -1|1 direction, chest container shape, valid stacks) runs first.
+    if !row.valid() {
+        return Err(invalid("snapshot minecart identity invalid"));
+    }
+    let at = (
+        (row.position.x.floor() as i32).div_euclid(16),
+        (row.position.z.floor() as i32).div_euclid(16),
+    );
+    if at != chunk {
+        return Err(invalid("snapshot minecart outside its chunk column"));
+    }
+    let expected_class = if row.chest {
+        "MinecartChest"
+    } else {
+        "MinecartRideable"
+    };
+    if !matches!(fields.get("id"), Some(fastnbt::Value::String(class)) if class == expected_class) {
+        return Err(invalid(
+            "snapshot minecart class disagrees with its envelope",
+        ));
+    }
+    let coordinates = match fields.get("Pos") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 3 => entries,
+        _ => return Err(invalid("snapshot minecart Pos must hold three doubles")),
+    };
+    for (index, coordinate) in coordinates.iter().enumerate() {
+        let fastnbt::Value::Double(seen) = coordinate else {
+            return Err(invalid("snapshot minecart Pos entries must be doubles"));
+        };
+        let exact = [row.position.x, row.position.y, row.position.z][index];
+        if (*seen - exact).abs() > 0.05 {
+            return Err(invalid("snapshot minecart Pos disagrees with its envelope"));
+        }
+    }
+    let along = row.speed * f64::from(row.direction);
+    let expected_motion = if row.east_west {
+        [along, 0.0, 0.0]
+    } else {
+        [0.0, 0.0, along]
+    };
+    let motion = match fields.get("Motion") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 3 => entries,
+        _ => return Err(invalid("snapshot minecart Motion must hold three doubles")),
+    };
+    for (index, entry) in motion.iter().enumerate() {
+        let fastnbt::Value::Double(seen) = entry else {
+            return Err(invalid("snapshot minecart Motion entries must be doubles"));
+        };
+        if (*seen - expected_motion[index]).abs() > 0.05 {
+            return Err(invalid(
+                "snapshot minecart Motion disagrees with its envelope",
+            ));
+        }
+    }
+    let rotation = match fields.get("Rotation") {
+        Some(fastnbt::Value::List(entries)) if entries.len() == 2 => entries,
+        _ => return Err(invalid("snapshot minecart Rotation must hold two floats")),
+    };
+    for entry in rotation {
+        let fastnbt::Value::Float(seen) = entry else {
+            return Err(invalid("snapshot minecart Rotation entries must be floats"));
+        };
+        if f64::from(*seen).abs() > 0.05 {
+            return Err(invalid(
+                "snapshot minecart Rotation disagrees with its envelope",
+            ));
+        }
+    }
+    Ok(row)
+}
+
 /// One engine entity restored from this exporter's `Entities` envelope.
 #[derive(Debug)]
 pub(crate) enum SnapshotEntity {
     Drop(GroundItem),
     Hanging(Hanging),
+    Boat(StoredBoat),
+    Minecart(StoredCart),
 }
 
 /// Route one snapshot entity to the decoder for its envelope kind. Every
@@ -403,6 +692,8 @@ pub(crate) fn decode_entity(
     match kind.as_str() {
         "drop" => Ok(SnapshotEntity::Drop(decode_drop(chunk, value)?)),
         "hang" => Ok(SnapshotEntity::Hanging(decode_hanging(chunk, value)?)),
+        "boat" => Ok(SnapshotEntity::Boat(decode_boat(chunk, value)?)),
+        "cart" => Ok(SnapshotEntity::Minecart(decode_minecart(chunk, value)?)),
         _ => Err(invalid("unknown snapshot entity envelope kind")),
     }
 }
@@ -628,7 +919,7 @@ mod tests {
             // And the dispatcher routes it to the hanging variant.
             match decode_entity(chunk_of(&entity), &encoded).unwrap() {
                 SnapshotEntity::Hanging(routed) => assert_eq!(routed, entity),
-                SnapshotEntity::Drop(_) => panic!("envelope kind misrouted"),
+                other => panic!("envelope kind misrouted: {other:?}"),
             }
         }
     }
@@ -815,5 +1106,314 @@ mod tests {
             json["h"]["kind"]["title"] = serde_json::Value::from("Backplant")
         });
         assert!(decode_hanging(chunk_of(&painting), &forged).is_err());
+    }
+
+    /// Track C4x (docs/68): the rows are parsed from the stores' own
+    /// persisted JSON contract, proving the envelope carries exactly the
+    /// `.boats.json` / `.minecarts.json` bytes: a drifting boat, a rideable
+    /// cart moving along the east-west axis and a chest cart carrying two
+    /// stacks inside its full 27-slot container.
+    fn boat_sample() -> StoredBoat {
+        serde_json::from_str(
+            r#"{"id":1400000,"position":{"x":2.5,"y":64.45,"z":1.5},"velocity":[0.12,-0.3],"heading":123.5}"#,
+        )
+        .unwrap()
+    }
+
+    fn cart_samples() -> Vec<(StoredCart, &'static str)> {
+        let rideable: StoredCart = serde_json::from_str(
+            r#"{"id":1500000,"position":{"x":0.5,"y":65.5,"z":0.5},"speed":0.25,"direction":-1,"east_west":true,"chest":false,"contents":[]}"#,
+        )
+        .unwrap();
+        let mut chest = String::from(
+            r#"{"id":1500001,"position":{"x":4.5,"y":65.5,"z":0.5},"speed":0.0,"direction":1,"east_west":false,"chest":true,"contents":["#,
+        );
+        for slot in 0..27 {
+            if slot > 0 {
+                chest.push(',');
+            }
+            match slot {
+                0 => chest.push_str(r#"{"id":267,"count":1,"damage":0}"#),
+                26 => chest.push_str(r#"{"id":331,"count":64,"damage":0}"#),
+                _ => chest.push_str("null"),
+            }
+        }
+        chest.push_str("]}");
+        let chest: StoredCart = serde_json::from_str(&chest).unwrap();
+        vec![(rideable, "MinecartRideable"), (chest, "MinecartChest")]
+    }
+
+    #[test]
+    fn vehicle_envelopes_roundtrip_exactly() {
+        let boat = boat_sample();
+        let encoded = encode_boat(&boat).unwrap();
+        assert_eq!(
+            decode_boat((0, 0), &encoded).unwrap(),
+            boat,
+            "the envelope must restore the exact store row"
+        );
+        match decode_entity((0, 0), &encoded).unwrap() {
+            SnapshotEntity::Boat(routed) => assert_eq!(routed, boat),
+            other => panic!("envelope kind misrouted: {other:?}"),
+        }
+        for (cart, class) in cart_samples() {
+            let encoded = encode_minecart(&cart).unwrap();
+            assert_eq!(
+                decode_minecart((0, 0), &encoded).unwrap(),
+                cart,
+                "the {class} envelope must restore the exact store row, contents included"
+            );
+            match decode_entity((0, 0), &encoded).unwrap() {
+                SnapshotEntity::Minecart(routed) => assert_eq!(routed, cart),
+                other => panic!("envelope kind misrouted: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn vanilla_vehicles_without_the_envelope_are_refused() {
+        // A real vanilla 1.7.10 Boat compound: correct keys, no IRW1. This
+        // is exactly what a foreign world carries; it must never import.
+        let boat = HashMap::from([
+            ("id".to_string(), fastnbt::Value::String("Boat".to_string())),
+            (
+                "Pos".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(2.5),
+                    fastnbt::Value::Double(64.45),
+                    fastnbt::Value::Double(1.5),
+                ]),
+            ),
+            (
+                "Motion".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Double(0.12),
+                    fastnbt::Value::Double(0.0),
+                    fastnbt::Value::Double(-0.3),
+                ]),
+            ),
+            (
+                "Rotation".to_string(),
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Float(123.5),
+                    fastnbt::Value::Float(0.0),
+                ]),
+            ),
+        ]);
+        let value = fastnbt::Value::Compound(boat);
+        assert!(decode_boat((0, 0), &value).is_err());
+        assert!(decode_entity((0, 0), &value).is_err());
+        // And both minecart classes the store projects.
+        for class in ["MinecartRideable", "MinecartChest"] {
+            let cart = HashMap::from([
+                ("id".to_string(), fastnbt::Value::String(class.to_string())),
+                (
+                    "Pos".to_string(),
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Double(0.5),
+                        fastnbt::Value::Double(65.5),
+                        fastnbt::Value::Double(0.5),
+                    ]),
+                ),
+                (
+                    "Rotation".to_string(),
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Float(0.0),
+                        fastnbt::Value::Float(0.0),
+                    ]),
+                ),
+            ]);
+            let value = fastnbt::Value::Compound(cart);
+            assert!(decode_minecart((0, 0), &value).is_err(), "{class}");
+            assert!(decode_entity((0, 0), &value).is_err(), "{class}");
+        }
+    }
+
+    #[test]
+    fn forged_vehicle_projections_fail_closed() {
+        let doubles = |values: [f64; 3]| {
+            fastnbt::Value::List(values.into_iter().map(fastnbt::Value::Double).collect())
+        };
+        let boat = boat_sample();
+        let valid = encode_boat(&boat).unwrap();
+        let fastnbt::Value::Compound(fields) = &valid else {
+            unreachable!()
+        };
+        let rebuild = |overrides: Vec<(&str, fastnbt::Value)>| {
+            let mut copy = fields.clone();
+            for (key, value) in overrides {
+                copy.insert(key.to_string(), value);
+            }
+            fastnbt::Value::Compound(copy)
+        };
+        // Class label swapped against another engine class.
+        assert!(decode_boat(
+            (0, 0),
+            &rebuild(vec![(
+                "id",
+                fastnbt::Value::String("MinecartRideable".to_owned()),
+            )])
+        )
+        .is_err());
+        // Pos drifted sixty-four blocks across the map.
+        assert!(decode_boat((0, 0), &rebuild(vec![("Pos", doubles([66.5, 64.45, 1.5]))])).is_err());
+        // Motion wiped the stored drift.
+        assert!(decode_boat((0, 0), &rebuild(vec![("Motion", doubles([0.0, 0.0, 0.0]))])).is_err());
+        // Motion typed as Ints is a typed lie, not a rounding difference.
+        assert!(decode_boat(
+            (0, 0),
+            &rebuild(vec![(
+                "Motion",
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Int(0),
+                    fastnbt::Value::Int(0),
+                    fastnbt::Value::Int(0),
+                ]),
+            )])
+        )
+        .is_err());
+        // Rotation drifted away from the stored heading.
+        assert!(decode_boat(
+            (0, 0),
+            &rebuild(vec![(
+                "Rotation",
+                fastnbt::Value::List(vec![
+                    fastnbt::Value::Float(44.0),
+                    fastnbt::Value::Float(0.0),
+                ]),
+            )])
+        )
+        .is_err());
+        // The entity must live in the chunk column it was stored under.
+        assert!(decode_boat((1, 0), &valid).is_err());
+        // Oversized payloads are refused before parsing.
+        let huge = rebuild(vec![(
+            ENVELOPE_KEY,
+            fastnbt::Value::String("x".repeat(5_000)),
+        )]);
+        assert!(decode_boat((0, 0), &huge).is_err());
+
+        for (cart, class) in cart_samples() {
+            let valid = encode_minecart(&cart).unwrap();
+            let fastnbt::Value::Compound(fields) = &valid else {
+                unreachable!()
+            };
+            let rebuild = |overrides: Vec<(&str, fastnbt::Value)>| {
+                let mut copy = fields.clone();
+                for (key, value) in overrides {
+                    copy.insert(key.to_string(), value);
+                }
+                fastnbt::Value::Compound(copy)
+            };
+            let swapped = if class == "MinecartChest" {
+                "MinecartRideable"
+            } else {
+                "MinecartChest"
+            };
+            assert!(
+                decode_minecart(
+                    (0, 0),
+                    &rebuild(vec![("id", fastnbt::Value::String(swapped.to_owned()))])
+                )
+                .is_err(),
+                "{swapped} label must not match this envelope"
+            );
+            assert!(decode_minecart(
+                (0, 0),
+                &rebuild(vec![("Pos", doubles([9_000.5, 65.5, 0.5]))])
+            )
+            .is_err());
+            // Motion that disagrees with the rail axis (the stored along-axis
+            // velocity is -0.25 or 0, so this constant is always forged).
+            assert!(
+                decode_minecart((0, 0), &rebuild(vec![("Motion", doubles([0.5, 0.0, 0.5]))]))
+                    .is_err()
+            );
+            // Carts carry no heading: a non-zero Rotation is forged.
+            assert!(decode_minecart(
+                (0, 0),
+                &rebuild(vec![(
+                    "Rotation",
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Float(90.0),
+                        fastnbt::Value::Float(0.0),
+                    ]),
+                )])
+            )
+            .is_err());
+            assert!(decode_minecart((1, 0), &valid).is_err());
+            let huge = rebuild(vec![(
+                ENVELOPE_KEY,
+                fastnbt::Value::String("x".repeat(5_000)),
+            )]);
+            assert!(decode_minecart((0, 0), &huge).is_err());
+        }
+    }
+
+    #[test]
+    fn forged_vehicle_envelope_payloads_fail_closed() {
+        // Boat payload: id below the registry floor, velocity beyond the
+        // physics cap, heading outside the 0..360 row contract.
+        let boat = boat_sample();
+        let valid = encode_boat(&boat).unwrap();
+        let low = reforge(&valid, |json| {
+            json["b"]["id"] = serde_json::Value::from(1_399_999_i64);
+        });
+        assert!(decode_boat((0, 0), &low).is_err());
+        let fast = reforge(&valid, |json| {
+            json["b"]["velocity"][0] = serde_json::Value::from(9.0_f64);
+        });
+        assert!(decode_boat((0, 0), &fast).is_err());
+        let spun = reforge(&valid, |json| {
+            json["b"]["heading"] = serde_json::Value::from(400.0_f64);
+        });
+        assert!(decode_boat((0, 0), &spun).is_err());
+        // A newer envelope version never half-imports, decoder or dispatcher.
+        let future = reforge(&valid, |json| json["v"] = serde_json::Value::from(2));
+        assert!(decode_boat((0, 0), &future).is_err());
+        assert!(decode_entity((0, 0), &future).is_err());
+        // Payload routed under another kind: decode_boat refuses, and the
+        // dispatcher's own decoder then fails the shape check.
+        let crossed = reforge(&valid, |json| {
+            json["k"] = serde_json::Value::from("cart");
+        });
+        assert!(decode_boat((0, 0), &crossed).is_err());
+        assert!(decode_entity((0, 0), &crossed).is_err());
+
+        let mut carts = cart_samples();
+        let rideable = carts.remove(0).0;
+        let chest = carts.pop().expect("chest cart sample").0;
+        let cart = encode_minecart(&rideable).unwrap();
+        // A direction byte outside -1|1 breaks the row contract.
+        let turned = reforge(&cart, |json| {
+            json["c"]["direction"] = serde_json::Value::from(3);
+        });
+        assert!(decode_minecart((0, 0), &turned).is_err());
+        // Speed beyond the physics cap.
+        let runaway = reforge(&cart, |json| {
+            json["c"]["speed"] = serde_json::Value::from(99.0_f64);
+        });
+        assert!(decode_minecart((0, 0), &runaway).is_err());
+        // A rideable cart may never smuggle a container...
+        let smuggled = reforge(&cart, |json| {
+            json["c"]["contents"] = serde_json::json!([{ "id": 267, "count": 1, "damage": 0 }]);
+        });
+        assert!(decode_minecart((0, 0), &smuggled).is_err());
+        // ...and an id below the minecart floor (inside the boat range)
+        // violates the store contract.
+        let low = reforge(&cart, |json| {
+            json["c"]["id"] = serde_json::Value::from(1_499_999_i64);
+        });
+        assert!(decode_minecart((0, 0), &low).is_err());
+        // A chest cart must keep exactly one full container of valid stacks.
+        let chest_value = encode_minecart(&chest).unwrap();
+        let emptied = reforge(&chest_value, |json| {
+            json["c"]["contents"] = serde_json::json!([])
+        });
+        assert!(decode_minecart((0, 0), &emptied).is_err());
+        let zero = reforge(&chest_value, |json| {
+            json["c"]["contents"][26]["count"] = serde_json::Value::from(0);
+        });
+        assert!(decode_minecart((0, 0), &zero).is_err());
     }
 }

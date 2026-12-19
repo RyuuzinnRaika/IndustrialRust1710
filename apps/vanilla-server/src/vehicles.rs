@@ -1,5 +1,7 @@
 //! Bounded, server-authoritative Minecraft 1.7.10 boats (object type 1).
 //! Player session owns movement/consumption; client steering never supplies entity IDs.
+//! Track C4x (docs/68) additionally projects the persisted registry through
+//! this server's Anvil snapshot `Entities` lists.
 use crate::multiplayer::{self, Event};
 use crate::player::PlayerPosition;
 use crate::world::World;
@@ -11,7 +13,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
 const FIRST_ID: i32 = 1_400_000;
-const LIMIT: usize = 64;
+pub(crate) const LIMIT: usize = 64;
 const SAVE_VERSION: u8 = 1;
 const MAX_SAVE_BYTES: u64 = 128 * 1024;
 
@@ -64,17 +66,78 @@ struct BoatSave {
     next: i32,
     boats: Vec<StoredBoat>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredBoat {
-    id: i32,
-    position: PlayerPosition,
-    velocity: [f64; 2],
-    heading: f32,
+pub(crate) struct StoredBoat {
+    pub(crate) id: i32,
+    pub(crate) position: PlayerPosition,
+    pub(crate) velocity: [f64; 2],
+    pub(crate) heading: f32,
+}
+impl StoredBoat {
+    /// Row contract shared by the snapshot validator below and the Anvil
+    /// snapshot decoder (docs/68): one stored boat is exactly what the
+    /// registry refuses to persist otherwise (the caller separately owns
+    /// the `next`-derived id ceiling and the id ordering).
+    pub(crate) fn valid(&self) -> bool {
+        self.id >= FIRST_ID
+            && self.position.is_valid()
+            && self
+                .velocity
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= 0.35)
+            && self.heading.is_finite()
+            && (0.0..360.0).contains(&self.heading)
+    }
 }
 impl Boats {
     pub fn location(world_path: &Path) -> PathBuf {
         world_path.with_extension("boats.json")
+    }
+
+    /// Validated persisted rows for the Anvil snapshot exporter (docs/68).
+    /// Runs the same `stored_snapshot` validation the save path uses.
+    pub(crate) fn rows(&self) -> io::Result<Vec<StoredBoat>> {
+        Ok(self.stored_snapshot()?.boats)
+    }
+
+    /// Track C4x (docs/68): rebuild the registry from rows decoded out of
+    /// this server's own Anvil snapshot. Ids are kept verbatim and `next`
+    /// advances past the highest id, so a live placement can never reuse an
+    /// imported identifier; the store's full snapshot validation (ordering,
+    /// row contract, capacity) runs before anything is returned. Riders are
+    /// session-local and, exactly like `load`, never survive.
+    pub(crate) fn from_snapshot(rows: &[StoredBoat]) -> io::Result<Self> {
+        let mut active = BTreeMap::new();
+        for row in rows {
+            if active
+                .insert(
+                    row.id,
+                    Boat {
+                        id: row.id,
+                        position: row.position,
+                        velocity: row.velocity,
+                        heading: row.heading,
+                        rider: None,
+                        forward: 0.0,
+                        strafe: 0.0,
+                        last_tick: 0,
+                    },
+                )
+                .is_some()
+            {
+                return Err(invalid("duplicate snapshot boat id"));
+            }
+        }
+        let next = match active.keys().next_back() {
+            Some(&highest) => (highest - FIRST_ID)
+                .checked_add(1)
+                .ok_or_else(|| invalid("boat identifier overflow"))?,
+            None => 0,
+        };
+        let state = Self { next, active };
+        state.stored_snapshot()?;
+        Ok(state)
     }
 
     fn stored_snapshot(&self) -> io::Result<BoatSave> {
@@ -108,17 +171,7 @@ impl Boats {
             .ok_or_else(|| invalid("boat identifier overflow"))?;
         let mut previous = FIRST_ID - 1;
         for boat in &snapshot.boats {
-            if boat.id <= previous
-                || boat.id < FIRST_ID
-                || boat.id >= next
-                || !boat.position.is_valid()
-                || boat
-                    .velocity
-                    .iter()
-                    .any(|v| !v.is_finite() || v.abs() > 0.35)
-                || !boat.heading.is_finite()
-                || !(0.0..360.0).contains(&boat.heading)
-            {
+            if boat.id <= previous || boat.id >= next || !boat.valid() {
                 return Err(invalid("invalid or duplicate saved boat"));
             }
             previous = boat.id;
@@ -181,18 +234,24 @@ impl Boats {
         self.active.len() < LIMIT
             && self.next.checked_add(FIRST_ID).is_some()
             && at.is_valid()
-            && matches!(
-                world.get(
-                    at.x.floor() as i32,
-                    (at.y - 0.25).floor() as i32,
-                    at.z.floor() as i32
-                ) >> 4,
-                8 | 9
-            )
+            && Self::floats_on_water(world, at)
             && self
                 .active
                 .values()
                 .all(|b| (b.position.x - at.x).hypot(b.position.z - at.z) > 1.4)
+    }
+    /// True when the boat position floats on a water cell of the given
+    /// world. The Anvil importer re-checks every restored row against the
+    /// blocks it actually wrote (docs/68).
+    pub(crate) fn floats_on_water(world: &World, position: PlayerPosition) -> bool {
+        matches!(
+            world.get(
+                position.x.floor() as i32,
+                (position.y - 0.25).floor() as i32,
+                position.z.floor() as i32,
+            ) >> 4,
+            8 | 9
+        )
     }
     pub fn place(&mut self, world: &World, at: PlayerPosition, tick: u64) -> Option<Event> {
         if !self.can_place(world, at) {
@@ -631,5 +690,74 @@ mod tests {
             id as u32
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Track C4x (docs/68): the Anvil snapshot path keeps identifiers
+    /// verbatim, advances `next` past the highest imported id so a live
+    /// placement can never reuse one, and refuses duplicate rows and any
+    /// row that breaks the store contract before anything is kept.
+    #[test]
+    fn snapshot_import_preserves_ids_and_blocks_next_collision() {
+        let mut world = World::new();
+        for x in 0..6 {
+            world.import_block(x, 64, 0, 8 << 4).unwrap();
+        }
+        let mut boats = Boats::default();
+        boats
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 0.5,
+                    y: 64.45,
+                    z: 0.5,
+                },
+                3,
+            )
+            .unwrap();
+        boats
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 4.5,
+                    y: 64.45,
+                    z: 0.5,
+                },
+                3,
+            )
+            .unwrap();
+        boats.active.get_mut(&FIRST_ID).unwrap().heading = 45.0;
+        boats.active.get_mut(&FIRST_ID).unwrap().velocity = [0.2, -0.1];
+        let rows = boats.rows().unwrap();
+        let mut restored = Boats::from_snapshot(&rows).unwrap();
+        assert_eq!(
+            restored.rows().unwrap(),
+            rows,
+            "the registry must re-serialize the imported rows verbatim"
+        );
+        assert_eq!(restored.next, 2);
+        // A later live placement continues above the imported ids.
+        world.import_block(20, 64, 0, 8 << 4).unwrap();
+        restored
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 20.5,
+                    y: 64.45,
+                    z: 0.5,
+                },
+                9,
+            )
+            .unwrap();
+        assert!(restored.active.contains_key(&(FIRST_ID + 2)));
+        // A duplicate row is refused whole, exactly like the sidecar loader.
+        let mut doubled = rows.clone();
+        doubled.push(rows[0].clone());
+        assert!(Boats::from_snapshot(&doubled).is_err());
+        // So is a row outside the contract (velocity past the physics cap).
+        let mut runaway = rows.clone();
+        runaway[0].velocity = [0.9, 0.0];
+        assert!(Boats::from_snapshot(&runaway).is_err());
+        // An empty snapshot yields an empty registry.
+        assert!(Boats::from_snapshot(&[]).unwrap().active.is_empty());
     }
 }

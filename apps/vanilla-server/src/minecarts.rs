@@ -2,7 +2,9 @@
 //! Straight/sloped rails, corners, collision guards, powered-rail junction
 //! switching and same-axis momentum exchange are supported. Chest minecarts
 //! carry a persistent 27-slot container opened by right-click; furnace,
-//! hopper and TNT contents carts remain out of scope.
+//! hopper and TNT contents carts remain out of scope. Track C4x (docs/68)
+//! additionally projects the persisted registry through this server's Anvil
+//! snapshot `Entities` lists.
 use crate::inventory::Stack;
 use crate::multiplayer::{self, Event};
 use crate::physics;
@@ -17,7 +19,7 @@ use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 const FIRST_ID: i32 = 1_500_000;
-const MAX_CARTS: usize = 64;
+pub(crate) const MAX_CARTS: usize = 64;
 // Version 2 adds the chest-cart flag and its 27-slot contents; version 1
 // files (rideable carts only) still load and re-save as version 2.
 const SAVE_VERSION: u8 = 2;
@@ -189,20 +191,38 @@ impl Cart {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredCart {
-    id: i32,
-    position: PlayerPosition,
-    speed: f64,
-    direction: i8,
-    east_west: bool,
+pub(crate) struct StoredCart {
+    pub(crate) id: i32,
+    pub(crate) position: PlayerPosition,
+    pub(crate) speed: f64,
+    pub(crate) direction: i8,
+    pub(crate) east_west: bool,
     // Version 1 files predate chest carts; every default keeps them
     // loadable byte-for-byte unchanged.
     #[serde(default)]
-    chest: bool,
+    pub(crate) chest: bool,
     #[serde(default)]
-    contents: Vec<Option<Stack>>,
+    pub(crate) contents: Vec<Option<Stack>>,
+}
+impl StoredCart {
+    /// Row contract shared by the snapshot validator below and the Anvil
+    /// snapshot decoder (docs/68): the caller separately owns the
+    /// `next`-derived id ceiling and the id ordering.
+    pub(crate) fn valid(&self) -> bool {
+        self.id >= FIRST_ID
+            && self.position.is_valid()
+            && self.speed.is_finite()
+            && self.speed.abs() <= 0.4
+            && matches!(self.direction, -1 | 1)
+            // A chest cart saves exactly one full container; a rideable
+            // cart must not smuggle slots. Item IDs and counts face the
+            // same 1.7.10 bounds as every other persisted container.
+            && self.contents.len() <= CART_SLOTS
+            && self.contents.len() == usize::from(self.chest) * CART_SLOTS
+            && self.contents.iter().flatten().all(|stack| stack.is_valid())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -241,6 +261,15 @@ impl Minecarts {
     /// Persist only permanent vehicle data. Rider entity IDs are session-local
     /// and must never attach a new player to a cart after a server restart.
     pub fn encoded(&self) -> io::Result<Vec<u8>> {
+        let snapshot = self.stored_snapshot()?;
+        let bytes = serde_json::to_vec(&snapshot)?;
+        if bytes.len() as u64 > MAX_SAVE_BYTES {
+            return Err(invalid("minecart snapshot is too large"));
+        }
+        Ok(bytes)
+    }
+
+    fn stored_snapshot(&self) -> io::Result<CartSave> {
         if self.carts.len() > MAX_CARTS
             || self.next < 0
             || FIRST_ID.checked_add(self.next).is_none()
@@ -266,11 +295,59 @@ impl Minecarts {
             carts,
         };
         Self::validate_snapshot(&snapshot)?;
-        let bytes = serde_json::to_vec(&snapshot)?;
-        if bytes.len() as u64 > MAX_SAVE_BYTES {
-            return Err(invalid("minecart snapshot is too large"));
+        Ok(snapshot)
+    }
+
+    /// Validated persisted rows for the Anvil snapshot exporter (docs/68).
+    pub(crate) fn rows(&self) -> io::Result<Vec<StoredCart>> {
+        Ok(self.stored_snapshot()?.carts)
+    }
+
+    /// Track C4x (docs/68): rebuild the registry from rows decoded out of
+    /// this server's own Anvil snapshot. Ids are kept verbatim and `next`
+    /// advances past the highest id, so a live placement can never reuse an
+    /// imported identifier; the store's full snapshot validation (ordering,
+    /// row contract, capacity) runs before anything is returned. Riders are
+    /// session-local and, exactly like `load`, never survive.
+    pub(crate) fn from_snapshot(rows: &[StoredCart]) -> io::Result<Self> {
+        let mut carts = BTreeMap::new();
+        for row in rows {
+            if carts
+                .insert(
+                    row.id,
+                    Cart {
+                        id: row.id,
+                        position: row.position,
+                        speed: row.speed,
+                        direction: row.direction,
+                        east_west: row.east_west,
+                        rider: None,
+                        last_tick: 0,
+                        chest: row.chest,
+                        contents: row.contents.clone(),
+                    },
+                )
+                .is_some()
+            {
+                return Err(invalid("duplicate snapshot minecart id"));
+            }
         }
-        Ok(bytes)
+        let next = match carts.keys().next_back() {
+            Some(&highest) => (highest - FIRST_ID)
+                .checked_add(1)
+                .ok_or_else(|| invalid("minecart identifier overflow"))?,
+            None => 0,
+        };
+        let state = Self { next, carts };
+        state.stored_snapshot()?;
+        Ok(state)
+    }
+
+    /// True when the cart position rests on a rail block of the given
+    /// world. The Anvil importer re-checks every restored row against the
+    /// blocks it actually wrote (docs/68).
+    pub(crate) fn rests_on_rail(world: &World, position: PlayerPosition) -> bool {
+        rail(world, position).is_some()
     }
 
     fn validate_snapshot(snapshot: &CartSave) -> io::Result<()> {
@@ -285,28 +362,8 @@ impl Minecarts {
             .ok_or_else(|| invalid("minecart identifier overflow"))?;
         let mut previous = FIRST_ID - 1;
         for cart in &snapshot.carts {
-            if cart.id <= previous
-                || cart.id < FIRST_ID
-                || cart.id >= next
-                || !cart.position.is_valid()
-                || !cart.speed.is_finite()
-                || cart.speed.abs() > 0.4
-                || !matches!(cart.direction, -1 | 1)
-            {
+            if cart.id <= previous || cart.id >= next || !cart.valid() {
                 return Err(invalid("invalid or duplicate saved minecart"));
-            }
-            // A chest cart saves exactly one full container; a rideable
-            // cart must not smuggle slots. Item IDs and counts face the
-            // same 1.7.10 bounds as every other persisted container.
-            if cart.contents.len() > CART_SLOTS
-                || cart.contents.len() != usize::from(cart.chest) * CART_SLOTS
-                || cart
-                    .contents
-                    .iter()
-                    .flatten()
-                    .any(|stack| !stack.is_valid())
-            {
-                return Err(invalid("invalid saved minecart container"));
             }
             previous = cart.id;
         }
@@ -1586,5 +1643,89 @@ mod tests {
             carts.carts[&FIRST_ID].position.x < 1.5,
             "runner kept rolling past the collision point"
         );
+    }
+
+    /// Track C4x (docs/68): the Anvil snapshot path keeps identifiers
+    /// verbatim (chest contents included), advances `next` past the highest
+    /// imported id so a live placement can never reuse one, and refuses
+    /// duplicate or contract-breaking rows before anything is kept.
+    #[test]
+    fn snapshot_import_preserves_ids_and_blocks_next_collision() {
+        let mut world = World::new();
+        for x in 0..8 {
+            world.import_block(x, 65, 0, (66 << 4) | 1).unwrap();
+        }
+        let mut carts = Minecarts::default();
+        carts
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 0.5,
+                    y: 65.5,
+                    z: 0.5,
+                },
+                0,
+                true,
+            )
+            .unwrap();
+        carts
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 4.5,
+                    y: 65.5,
+                    z: 0.5,
+                },
+                0,
+                false,
+            )
+            .unwrap();
+        let mut slots = vec![None; CART_SLOTS];
+        slots[5] = Some(Stack {
+            id: 264,
+            count: 2,
+            damage: 0,
+            nbt: None,
+        });
+        assert!(carts.set_slots(FIRST_ID, &slots));
+        carts.carts.get_mut(&(FIRST_ID + 1)).unwrap().speed = 0.3;
+        let rows = carts.rows().unwrap();
+        let mut restored = Minecarts::from_snapshot(&rows).unwrap();
+        assert_eq!(
+            restored.rows().unwrap(),
+            rows,
+            "the registry must re-serialize the imported rows verbatim"
+        );
+        assert_eq!(
+            restored.slots(FIRST_ID).unwrap(),
+            slots,
+            "chest contents must come back through the snapshot path"
+        );
+        assert_eq!(restored.next, 2);
+        assert_eq!(restored.next_cart_id(), Some(FIRST_ID + 2));
+        // A later live placement continues above the imported ids.
+        restored
+            .place(
+                &world,
+                PlayerPosition {
+                    x: 7.5,
+                    y: 65.5,
+                    z: 0.5,
+                },
+                0,
+                false,
+            )
+            .unwrap();
+        assert!(restored.carts.contains_key(&(FIRST_ID + 2)));
+        // Duplicate rows are refused whole.
+        let mut doubled = rows.clone();
+        doubled.push(rows[0].clone());
+        assert!(Minecarts::from_snapshot(&doubled).is_err());
+        // So is a rideable row smuggling container slots.
+        let mut smuggled = rows.clone();
+        smuggled[1].contents = vec![None; CART_SLOTS];
+        assert!(Minecarts::from_snapshot(&smuggled).is_err());
+        // An empty snapshot yields an empty registry.
+        assert!(Minecarts::from_snapshot(&[]).unwrap().carts.is_empty());
     }
 }

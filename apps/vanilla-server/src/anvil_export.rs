@@ -405,18 +405,19 @@ pub fn export(world: &World, dest: &Path) -> io::Result<usize> {
 
 /// Offline exported worlds include persisted native container slots when
 /// requested by the CLI; ordinary test exports remain side-effect free.
-/// Track C4b/C4x (docs/63, docs/66) additionally projects this server's
-/// persisted ground drops and hanging entities into the chunks' `Entities`
-/// lists as enveloped vanilla compounds; the source directory is the live
-/// world holding `.drops.json` and `.hanging.json`.
+/// Track C4b/C4x (docs/63, docs/66, docs/68) additionally projects this
+/// server's persisted ground drops, hanging entities and vehicle registries
+/// (`.boats.json` / `.minecarts.json`) into the chunks' `Entities` lists as
+/// enveloped vanilla compounds; the source directory is the live world.
 pub fn export_with_storage(world: &World, dest: &Path, source: &Path) -> io::Result<usize> {
     let tiles = crate::native_tile_export::load(world, source)?;
     export_tiles(world, dest, &tiles, &entity_columns(source)?)
 }
 
 /// Per-chunk `Entities` lists built from the live sidecar stores.
-/// `GroundItems::load` / `Hangings::load` on a missing file yield the empty
-/// store, so worlds without entities export exactly as before.
+/// `GroundItems::load` / `Hangings::load` / `Boats::load` / `Minecarts::load`
+/// on a missing file yield the empty store, so worlds without entities
+/// export exactly as before.
 type EntityColumns = std::collections::BTreeMap<(i32, i32), Vec<fastnbt::Value>>;
 
 fn entity_columns(source: &Path) -> io::Result<EntityColumns> {
@@ -436,6 +437,35 @@ fn entity_columns(source: &Path) -> io::Result<EntityColumns> {
     // every restored entity against real blocks.
     for column in hangings.required_columns() {
         columns.entry(column).or_default();
+    }
+    // Track C4x (docs/68): vehicles occupy a single cell, and their
+    // supporting block (the water cell under a hull, the rail cell under a
+    // cart) always sits in the entity's own column, so no extra columns are
+    // required beyond the entity anchor itself. `rows()` re-runs each
+    // store's snapshot validation, so a malformed live sidecar can never
+    // reach a region file.
+    let boats = crate::vehicles::Boats::load(&crate::vehicles::Boats::location(source), 0)?;
+    for row in boats.rows()? {
+        let column = (
+            (row.position.x.floor() as i32).div_euclid(16),
+            (row.position.z.floor() as i32).div_euclid(16),
+        );
+        columns
+            .entry(column)
+            .or_default()
+            .push(crate::snapshot_entities::encode_boat(&row)?);
+    }
+    let carts =
+        crate::minecarts::Minecarts::load(&crate::minecarts::Minecarts::location(source), 0)?;
+    for row in carts.rows()? {
+        let column = (
+            (row.position.x.floor() as i32).div_euclid(16),
+            (row.position.z.floor() as i32).div_euclid(16),
+        );
+        columns
+            .entry(column)
+            .or_default()
+            .push(crate::snapshot_entities::encode_minecart(&row)?);
     }
     Ok(columns)
 }
