@@ -22,7 +22,7 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const MAX_DROPS: usize = 512;
+pub(crate) const MAX_DROPS: usize = 512;
 const MAX_BYTES: u64 = 128 * 1024;
 /// 1.7.10 pickup delays: block-break and other world-owned drops become
 /// collectable after 10 game ticks, Q / Ctrl+Q throws after 40 ticks.
@@ -209,6 +209,38 @@ impl Default for GroundItems {
 impl GroundItems {
     pub fn location(world: &Path) -> PathBuf {
         world.with_extension("drops.json")
+    }
+    /// Track C4b (docs/63): build a store from entities decoded out of this
+    /// server's own Anvil snapshot. Ids are kept verbatim so a round trip
+    /// restores the exact store rows; `next_id` is set to the highest id so
+    /// the next live drop cannot collide. All entries run the store's own
+    /// `validate()` before anything is returned.
+    pub(crate) fn from_snapshot(entries: &[GroundItem]) -> io::Result<Self> {
+        let mut map = BTreeMap::new();
+        for item in entries {
+            if map.insert(item.id, item.clone()).is_some() {
+                return Err(invalid("duplicate snapshot ground-item id"));
+            }
+        }
+        let next_id = map
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(1_000_000_000)
+            .max(1_000_000_000);
+        let state = Self {
+            version: VERSION,
+            next_id,
+            entries: map,
+            eligible_after: BTreeMap::new(),
+            falls: BTreeMap::new(),
+            #[cfg(test)]
+            test_hold_pickups: false,
+            #[cfg(test)]
+            test_blocked_pickups: std::cell::Cell::new(0),
+        };
+        state.validate()?;
+        Ok(state)
     }
     fn validate(&self) -> io::Result<()> {
         if self.version != VERSION
@@ -1425,7 +1457,7 @@ mod tests {
         }
         let final_items: std::collections::BTreeMap<i32, &GroundItem> =
             ground.items().map(|item| (item.id, item)).collect();
-        // Water drop floats on the TOP fluid cell centre (66.5 → 2128).
+        // Water drop floats on the TOP fluid cell centre (66.5 ↁE2128).
         assert_eq!(
             final_items[&floater.id].position[1],
             66 * 32 + FLOOR_OFFSET,

@@ -2904,7 +2904,7 @@ impl World {
         let next_irw = next.encoded()?;
         // Reuse the same 1.7.10 section/heightmap encoder as the offline
         // exporter. Flat pristine chunks contain no existing native tiles.
-        let encoded_chunk = crate::anvil_export::nbt_for_chunk(&next, cx, cz, &[])?;
+        let encoded_chunk = crate::anvil_export::nbt_for_chunk(&next, cx, cz, &[], &[])?;
         let mut chunk = crate::legacy_nbt::parse_chunk(&encoded_chunk, cx, cz)?;
         // Export's constant lighting placeholders are NOT a live relight.
         chunk

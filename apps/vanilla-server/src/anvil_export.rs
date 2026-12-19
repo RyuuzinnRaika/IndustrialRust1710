@@ -244,6 +244,7 @@ pub(crate) fn nbt_for_chunk(
     cx: i32,
     cz: i32,
     tiles: &[fastnbt::Value],
+    entities: &[fastnbt::Value],
 ) -> io::Result<Vec<u8>> {
     let mut sections = Vec::new();
     let base_x = cx * 16;
@@ -294,7 +295,7 @@ pub(crate) fn nbt_for_chunk(
             biomes: signed_bytes(vec![1; 256]),
             height_map: IntArray::new(heights),
             sections,
-            entities: Vec::new(),
+            entities: entities.to_vec(),
             tile_ticks: snapshot_tile_ticks(world, cx, cz),
             tile_entities: {
                 let mut collected = tiles.to_vec();
@@ -343,6 +344,7 @@ fn write_snapshot(
     stage: &Path,
     chunks: &BTreeSet<(i32, i32)>,
     tiles: &crate::native_tile_export::TileColumns,
+    entities: &EntityColumns,
 ) -> io::Result<()> {
     let regions_dir = stage.join("region");
     fs::create_dir(&regions_dir)?;
@@ -367,6 +369,7 @@ fn write_snapshot(
                 cx,
                 cz,
                 tiles.get(&(cx, cz)).map_or(&[], Vec::as_slice),
+                entities.get(&(cx, cz)).map_or(&[], Vec::as_slice),
             )?;
             region
                 .write_chunk(
@@ -397,20 +400,47 @@ fn write_snapshot(
 /// staging tree rather than exposing a partially written Minecraft world.
 #[cfg(test)]
 pub fn export(world: &World, dest: &Path) -> io::Result<usize> {
-    export_tiles(world, dest, &Default::default())
+    export_tiles(world, dest, &Default::default(), &Default::default())
 }
 
 /// Offline exported worlds include persisted native container slots when
 /// requested by the CLI; ordinary test exports remain side-effect free.
+/// Track C4b (docs/63) additionally projects this server's persisted ground
+/// drops into the chunks' `Entities` lists as enveloped vanilla `Item`
+/// compounds; the source directory is the live world holding `.drops.json`.
 pub fn export_with_storage(world: &World, dest: &Path, source: &Path) -> io::Result<usize> {
     let tiles = crate::native_tile_export::load(world, source)?;
-    export_tiles(world, dest, &tiles)
+    export_tiles(world, dest, &tiles, &drop_columns(source)?)
+}
+
+/// Per-chunk `Entities` lists built from the live `.drops.json` sidecar.
+/// `GroundItems::load` on a missing file yields the empty store, so worlds
+/// without drops export exactly as before.
+type EntityColumns = std::collections::BTreeMap<(i32, i32), Vec<fastnbt::Value>>;
+
+fn drop_columns(source: &Path) -> io::Result<EntityColumns> {
+    let drops = crate::ground_items::GroundItems::load(
+        &crate::ground_items::GroundItems::location(source),
+    )?;
+    let mut columns: EntityColumns = std::collections::BTreeMap::new();
+    for item in drops.items() {
+        let column = (
+            item.position[0].div_euclid(32).div_euclid(16),
+            item.position[2].div_euclid(32).div_euclid(16),
+        );
+        columns
+            .entry(column)
+            .or_default()
+            .push(crate::snapshot_entities::encode_drop(item)?);
+    }
+    Ok(columns)
 }
 
 fn export_tiles(
     world: &World,
     dest: &Path,
     tiles: &crate::native_tile_export::TileColumns,
+    entities: &EntityColumns,
 ) -> io::Result<usize> {
     let mut chunks: BTreeSet<(i32, i32)> = world.edited_chunks();
     for z in -VIEW_DISTANCE..=VIEW_DISTANCE {
@@ -419,6 +449,7 @@ fn export_tiles(
         }
     }
     chunks.extend(tiles.keys().copied());
+    chunks.extend(entities.keys().copied());
     if chunks.len() > MAX_EXPORT_CHUNKS {
         return Err(invalid("Anvil snapshot exceeds 256 chunk limit"));
     }
@@ -450,7 +481,7 @@ fn export_tiles(
     ));
     fs::create_dir(&stage)?;
     let result = (|| {
-        write_snapshot(world, &stage, &chunks, tiles)?;
+        write_snapshot(world, &stage, &chunks, tiles, entities)?;
         // Do not rename over a world that appeared during export. The check
         // prevents accidental overwrite during normal operation; concurrent
         // uncooperative directory creation still requires external locking.

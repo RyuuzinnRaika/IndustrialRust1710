@@ -93,6 +93,7 @@ struct Restored {
     spawners: BTreeMap<Position, crate::mobs::SpawnerSpec>,
     signs: BTreeMap<Position, [String; 4]>,
     skulls: BTreeMap<Position, u8>,
+    drops: Vec<crate::ground_items::GroundItem>,
 }
 
 fn reject(reason: impl std::fmt::Display) -> io::Error {
@@ -417,11 +418,19 @@ fn decode_chunk(
             "Anvil chunk NBT coordinates do not match region header",
         ));
     }
-    if !chunk.entities.is_empty() {
-        // Track C4b will absorb the exporter's projected mob entities; until
-        // that lands entities stay fail-closed (docs/14). Scheduled ticks
-        // are decoded below (docs/61).
-        return Err(invalid("entities cannot be imported yet"));
+    // Track C4b (docs/63): the only accepted entities are this exporter's
+    // own `IRW1`-enveloped projections. decode_drop fails closed on every
+    // foreign, tampered or out-of-bounds compound, so vanilla-world entity
+    // absorption stays refused; mob entities arrive with later envelopes.
+    if restored.drops.len() + chunk.entities.len() > crate::ground_items::MAX_DROPS {
+        return Err(invalid("snapshot entities exceed the ground-item cap"));
+    }
+    for entity in &chunk.entities {
+        let item = crate::snapshot_entities::decode_drop((cx, cz), entity)?;
+        if restored.drops.iter().any(|seen| seen.id == item.id) {
+            return Err(invalid("duplicate snapshot ground-item id"));
+        }
+        restored.drops.push(item);
     }
     if chunk.sections.len() > 16 {
         return Err(invalid("too many Anvil sections"));
@@ -696,6 +705,18 @@ fn publish_containers(destination: &Path, restored: &Restored, world: &World) ->
         }
         write_sidecar(
             &crate::decorations::Decorations::location(destination),
+            &store.encoded()?,
+        )?;
+        published += 1;
+    }
+    if !restored.drops.is_empty() {
+        // Track C4b (docs/63): the enveloped entities come back as the exact
+        // native `.drops.json` rows, ids included, so the imported world
+        // shows and collects the very same drops the export carried.
+        // from_snapshot re-runs the full store validation before publishing.
+        let store = crate::ground_items::GroundItems::from_snapshot(&restored.drops)?;
+        write_sidecar(
+            &crate::ground_items::GroundItems::location(destination),
             &store.encoded()?,
         )?;
         published += 1;
@@ -1542,6 +1563,153 @@ mod tests {
         // The stored block id must match what actually imported at that spot:
         // the world above is empty, so even a well-formed entry is refused.
         assert!(decode_scheduled_tick((0, 0), &ints(77, 1, 64, 1, 0, 4, 12), &world).is_err());
+    }
+
+    #[derive(Serialize)]
+    struct ELevel<'a> {
+        #[serde(rename = "xPos")]
+        x: i32,
+        #[serde(rename = "zPos")]
+        z: i32,
+        #[serde(rename = "Sections")]
+        sections: Vec<TSection>,
+        #[serde(rename = "Entities")]
+        entities: &'a [fastnbt::Value],
+        #[serde(rename = "TileEntities")]
+        tiles: &'a [fastnbt::Value],
+    }
+    #[derive(Serialize)]
+    struct ERoot<'a> {
+        #[serde(rename = "Level")]
+        level: ELevel<'a>,
+    }
+
+    /// Flat ground section plus section 4 (same baseline as `synthetic_chunk`)
+    /// carrying an explicit `Entities` list.
+    fn chunk_with_entities(cx: i32, cz: i32, entities: &[fastnbt::Value]) -> Vec<u8> {
+        let root = ERoot {
+            level: ELevel {
+                x: cx,
+                z: cz,
+                sections: vec![
+                    TSection {
+                        y: 3,
+                        blocks: ByteArray::new(vec![0; 4096]),
+                        metadata: ByteArray::new(vec![0; 2048]),
+                        block_light: ByteArray::new(vec![0; 2048]),
+                        sky_light: ByteArray::new(vec![-1; 2048]),
+                    },
+                    TSection {
+                        y: 4,
+                        blocks: ByteArray::new(vec![0; 4096]),
+                        metadata: ByteArray::new(vec![0; 2048]),
+                        block_light: ByteArray::new(vec![0; 2048]),
+                        sky_light: ByteArray::new(vec![-1; 2048]),
+                    },
+                ],
+                entities,
+                tiles: &[],
+            },
+        };
+        fastnbt::to_bytes(&root).unwrap()
+    }
+
+    /// Track C4b (docs/63): an enveloped ground drop must survive the whole
+    /// pipeline  Elive `.drops.json` -> exporter `Entities` projection ->
+    /// importer decode -> published `.drops.json`  Ewith the exact store rows.
+    #[test]
+    fn ground_drops_roundtrip_through_snapshot_entities() {
+        let root = std::env::temp_dir().join(format!(
+            "ir1710-anvil-drops-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("source.irw");
+        let mut world = World::new();
+        world.update_and_save(&src, 1, 64, 1, 5 << 4).unwrap();
+        let drops_path = crate::ground_items::GroundItems::location(&src);
+        let mut drops = crate::ground_items::GroundItems::default();
+        let sword = drops
+            .put(
+                &drops_path,
+                stack(280, 12),
+                (3, 65, 1),
+                crate::ground_items::DropSource::BlockBreak,
+            )
+            .unwrap();
+        let diamond = drops
+            .put(
+                &drops_path,
+                stack(264, 1),
+                (4, 65, 5),
+                crate::ground_items::DropSource::BlockBreak,
+            )
+            .unwrap();
+
+        let snap = root.join("snapshot");
+        export_with_storage(&world, &snap, &src).unwrap();
+        let target = root.join("recovered.irw");
+        let imported = import(&snap, &target);
+        assert!(imported.is_ok(), "import failed: {:?}", imported.err());
+
+        let restored = crate::ground_items::GroundItems::load(
+            &crate::ground_items::GroundItems::location(&target),
+        )
+        .unwrap();
+        let mut got: Vec<_> = restored.items().cloned().collect();
+        got.sort_by_key(|item| item.id);
+        assert_eq!(
+            got,
+            vec![sword, diamond],
+            "the drop rows must come back byte-exact, ids included"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn foreign_vanilla_entities_stay_fail_closed_in_decode() {
+        // A vanilla-shaped dropped-item compound with no IRW1 envelope is
+        // exactly what a foreign world carries: it must never import.
+        let vanilla = fastnbt::Value::Compound(
+            [
+                ("id".to_string(), fastnbt::Value::String("Item".to_string())),
+                (
+                    "Pos".to_string(),
+                    fastnbt::Value::List(vec![
+                        fastnbt::Value::Double(3.5),
+                        fastnbt::Value::Double(64.5),
+                        fastnbt::Value::Double(1.5),
+                    ]),
+                ),
+                ("Age".to_string(), fastnbt::Value::Short(12)),
+            ]
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>(),
+        );
+        let nbt = chunk_with_entities(0, 0, &[vanilla]);
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        let err = decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap_err();
+        assert!(err.to_string().contains("IRW1"), "{err}");
+        assert!(restored.drops.is_empty());
+
+        // The same position with a genuine envelope decodes cleanly.
+        let item = crate::ground_items::GroundItem {
+            id: 1_000_000_001,
+            position: [3 * 32 + 16, 65 * 32 + 16, 32 + 16],
+            stack: stack(280, 12),
+        };
+        let nbt = chunk_with_entities(
+            0,
+            0,
+            &[crate::snapshot_entities::encode_drop(&item).unwrap()],
+        );
+        let mut world = World::new();
+        let mut restored = Restored::default();
+        decode_chunk(&mut world, &mut restored, &nbt, 0, 0).unwrap();
+        assert_eq!(restored.drops, vec![item]);
     }
 
     /// NEXT-166 / #1149: distinct, parseable region filenames can refer
