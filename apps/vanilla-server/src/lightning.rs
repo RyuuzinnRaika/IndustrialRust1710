@@ -16,9 +16,10 @@
 //! bit-verified reproduction of `World.updateWeather` probabilities (the
 //! decompiled source for those numbers is not in this repository, and the
 //! protocol/persistence layers above them are 1.7.10-exact). A strike
-//! damages entities through `Mobs::queue_lightning_hits` (docs/65 §7);
-//! creeper charging and the brown mooshroom stay unemulated until their
-//! metadata indices are verified for this engine.
+//! damages entities through `Mobs::queue_lightning_hits` with the
+//! verified 1.7.10 overrides (docs/65 §8): surviving creepers charge,
+//! pigs become Zombie Pigmen; burning and the multi-tick re-strike model
+//! stay unemulated.
 use crate::multiplayer::Event;
 use crate::world::World;
 use std::io;

@@ -59,9 +59,9 @@
   `World.updateWeather` の正確な確率/範囲/燃焼伝搬表は復元ソースが
   リポジトリに無いため再現主張しない。プロトコル・永続化層は 1.7.10 正確。
 - ~~落雷は**エンティティへダメージを与えず**~~ → **同日 follow-up で実装**
-  (§7。エンティティダメージ + `Lightning` 由来 + 死因メッセージ)。クリーパーの
-  帯電・茶モッシュルーム化は metadata index が本エンジンで未検証のため
-  引き続き後続。
+  (§7、さらに §8 で実ソース検証)。エンティティダメージ + `Lightning` 由来 +
+  死因メッセージ + クリーパー帯電 (byte 17) + 豚→Zombie Pigman 変換。
+  茶モッシュルームは 1.8+ の機能のため対象外。
 - 火の伝搬 (隣接燃焼) はエンジンに既存の火エンジンが無い為そのま
   ま (着火点のみ。既存の雨消火は効く)。
 
@@ -110,17 +110,24 @@
 ## 7. エンティティダメージ follow-up (2026-12-19)
 
 落雷がエンティティを傷めるようにした (`Mobs::queue_lightning_hits`)。
+**※本節の固定値と vanilla 解釈の一部は §8 の実ソース検証で差し替えられた
+(2026-12-20)。下線取り消し箇所がエラータ対象。**
 
-- **被弾範囲 (固定値)**: struck セル中心から Chebyshev 水平 ≤ 3.5 ブロック、
+- ~~**被弾範囲 (固定値)**: struck セル中心から Chebyshev 水平 ≤ 3.5 ブロック、
   地表直上セルから鉛直 ≤ 2.5 ブロック (地上エンティティ向けの AABB 等価)。
   vanilla `EntityLightningBolt` の AABB expand(3,0,3) 相当だが復元ソースが
-  無いため本サーバーの固定値として明記。
+  無いため本サーバーの固定値として明記。~~ → **§8 で検証済み AABB に修正**
+  (水平 ±3+半幅、鉛直 -3..+9)。
 - **ダメージ**: 発生源では一律 5 (2.5 ハート)。プレイヤーは既存の
   blast ダメージきょうパイプライン (`pending_blast_damage`) に合流するため、
   **このサーバーの難易度スケーリングとアーマー減算がそのまま適用される**。
-  vanilla の lightningBolt は non-blockable (アーマー/難易度非適用) で、
-  これは記録済みの逸脱 — 帰属 (`DamageOrigin::Lightning`) と死因メッセージ
-  ("was struck by lightning" = 1.7.10 の death.attack.lightning 語彙) が正確。
+  ~~vanilla の lightningBolt は non-blockable (アーマー/難易度非適用) で、
+  これは記録済みの逸脱~~ → **§8 検証でこの解釈は誤りと判明**: 1.7.10 の落雷
+  ダメージは `DamageSource.inFire` で **アーマーは有効**。残る逸脱は
+  難易度スケーリングのみ (vanilla の火ダメージは難易度非スケーリング)。
+  帰属 (`DamageOrigin::Lightning`) と死因メッセージは正確なまま。
+  ~~= 1.7.10 の death.attack.lightning 語彙~~ → このメッセージ自体は
+  1.8+ の `death.attack.lightningBolt` 由来のサーバー作成語彙 (§8)。
   雷雨と爆発が同一 tick に当たれば従来どおり `Mixed` になる。
 - **Mob の死後処理は爆殺と完全同一**: status 2/3・health metadata・ノックバック・
   death drop・slime 分裂・ライダー脱着・destroy。weather kill は XP orb を
@@ -129,6 +136,44 @@
 - **テスト**: 箱内のみ被弾 (辺縁 3.5 は内 / 4.0 と鉛直 3.0 は外・一律 5 ダメージ)、
   瀕死 Mob の死亡 + 羊の loot + XP orb なし、近接参加者に `Lightning` 由来の
   pending、遠方参加者 0、`DeathCause::Lightning` の code/メッセージ。
-- **据え置き**: クリーパー帯電・茶モッシュルーム (metadata index 未検証 —
-  0x2C エラータと同じ過ちを避けるため実測ソースが揃うまで保留)、
-  火の伝搬。
+  (辺縁値は §8 の検証済み箱で書き換え済み)
+- **据え置き**: ~~クリーパー帯電・茶モッシュルーム (metadata index 未検証 —
+  0x2C エラータと同じ過ちを避けるため実測ソースが揃うまで保留)~~ →
+  **§8 でクリーパー帯電・豚の変換を実装**。茶モッシュルームは **1.8 以降の
+  機能**と判明したため 1.7.10 サーバーとして対象外 (未実装が正しい)。
+  火の伝搬は引き続き後続。
+
+## 8. 実ソース検証 follow-up (2026-12-20) — 検証済み 1.7.10 意味論
+
+復元ソース不在だった落雷まわりの数値を、第三者の 1.7.10 逆コンパイルミラー
+(`vmarchaud/Alkazia` の `1.7.10/Client/src/minecraft/net/minecraft/...`、
+2026-12-19/20 取得) で検証し、固定値を実測値へ差し替えた。ミラー単一
+ソースである点は残課題だが、クレパー帯電 index (17) は同一ファイル内 3 箇所
+(`entityInit` / `getPowered` / NBT `powered`) + 1.8.9 Mojmap ソースと
+相互一致し、その他はファイル全体を読み切って抽出した。
+
+### 検証で確定した 1.7.10 の挙動と実装状態
+
+| 項目 | 検証値 (1.7.10) | 本サーバー |
+| --- | --- | --- |
+| 被弾箱 | `EntityLightningBolt.onUpdate`: AABB `[x±3] × [y-3, y+9] × [z±3]` をエンティティ AABB と交差判定 (bolt 生存中毎 tick 収集) | **同一 AABB** (`lightning_reaches`。エンティティ半幅は `projectile_hitbox`、プレイヤー 0.3×1.8)。ダメージは 1 落 1 回に統合 (vanilla の毎 tick 収集は hurtResistantTime で実質吸収されるため結果同値) |
+| 本体ダメージ | `Entity.onStruckByLightning` = `dealFireDamage(5)` → `DamageSource.inFire` (5 ダメージ・**アーマー有効**・火) + 着火 8 秒 | 一律 5 を共通キューへ (**アーマー適用 = vanilla と一致**)。難易度スケーリングが適用される = 逸脱。着火状態機は未実装 = 逸脱 (`DamageOrigin::Lightning` doc) |
+| `DamageSource.lightningBolt` | **1.7.10 には存在しない** (inFire を使用) | 帰属専用 `Lightning` を維持。死因 "was struck by lightning" は 1.8+ 語彙の借用 = 記録済み逸脱 (vanilla なら火死読まれ) |
+| クリーパー帯電 | `EntityCreeper.onStruckByLightning`: super 後 DataWatcher **byte 17** = 1。爆発は `explosionRadius * 2` | **実装**: 被弾生存クリーパーに `creeper_powered` (snapshot 永続 = vanilla NBT `powered` 相当) + 0x1C `[17,1,0x7f]` 配信 + spawn packet に `[17,1]` + 爆発 radius **6.0** (通常 3.0) |
+| 豚の変換 | `EntityPig.onStruckByLightning`: **super を呼ばない** = ダメージ無し・loot 無し。その場で新 ID の Zombie Pigman を生成し豚は消滅 (鞍は継承しない。1.7.10 は金の剣を持たせる) | **実装** (位置・体力 20・新 ID・destroy+spawn・loot 無し)。金の剣は mob 装備機構が無く対象外 = 記録済み逸脱。エンティティ上限到達時は変換見合わせ (vanilla に上限なし) |
+| 茶モッシュルーム | **1.7.10 では存在しない挙動** (1.8 で追加) | 実装せず (正) |
+| 火の設置 | `doFireTick` && 難易度 NORMAL/HARD && chunk 読込済で、bolt 直上 + ランダム 4 点 (±1 各軸) の空気に `canPlaceBlockAt` なら fire | 従来どおり着火点 1 個・燃焼表 8 ID 固定 = 逸脱のまま (§2) |
+
+### テスト (+4・書換 2)
+
+- `lightning_strike_damages_mobs_inside_the_verified_box_only` — 牛で辺縁を
+  実測: 水平 3.4 内 / 3.6 外、+6 被弾 / +9 外 (strict)、-4 (頭が交差) 被弾 / -5 外。
+- `lightning_charges_surviving_creepers_and_doubles_their_blast` — 被弾クリーパー
+  15 体力 + `[17,1,0x7f]` 配信 1 回 (再落雷で重複しない)、起爆 radius 6.0、
+  無傷対照は 3.0 のまま。
+- `lightning_converts_pigs_into_zombie_pigmen_without_damage` — 体力 1 の豚も
+  無傷で変換 (新 ID・体力 20・同一位置)、loot/XP ゼロ、遠方の豚は無事。
+- `charged_creepers_keep_their_aura_across_restarts` — save/reload で
+  `creeper_powered` 保持、respawn packet に `[17,1]` (無帯電は出ない)。
+- 既存の死亡/帰属テスト (羊の finisher・pending 由来・死因メッセージ) は
+  検証済み箱でも緑のまま。

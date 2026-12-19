@@ -198,7 +198,10 @@ pub enum DeathCause {
     DispenserArrow,
     EnderPearl,
     Void,
-    /// Death attributed to a weather bolt (docs/65 follow-up).
+    /// Death attributed to a weather bolt (docs/65 §8). 1.7.10 damages the
+    /// player through the `inFire` source, which would read as a fire death;
+    /// this attribution names the bolt instead, using the same wording as
+    /// the 1.8+ `death.attack.lightningBolt` lang entry. Recorded deviation.
     Lightning,
     Unknown,
 }
@@ -981,8 +984,10 @@ mod tests {
     }
 
     #[test]
-    fn lightning_death_uses_the_vanilla_message_vocabulary() {
-        // 1.7.10 death.attack.lightning: "%1$s was struck by lightning".
+    fn lightning_death_uses_a_bolt_specific_message() {
+        // Verified 1.7.10: a bolt damages players through `inFire`, so the
+        // stock client would read the death as fire. This server attributes
+        // it to the strike with the 1.8+ lightningBolt wording (docs/65 §8).
         assert_eq!(DeathCause::Lightning.code(), "lightning");
         assert_eq!(
             DeathCause::Lightning.message("Alex"),

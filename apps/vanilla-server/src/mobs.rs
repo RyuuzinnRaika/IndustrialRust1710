@@ -454,6 +454,12 @@ struct Mob {
     /// line of sight on the next tick after loading a Mob snapshot.
     #[serde(skip)]
     creeper_igniting: bool,
+    /// 1.7.10 EntityCreeper DataWatcher byte 17 (`getPowered`, NBT tag
+    /// `powered`): a lightning strike charges the creeper permanently and
+    /// doubles the radius of its blast. Verified against decompiled 1.7.10
+    /// EntityCreeper (entityInit/getPowered/NBT all use index 17, docs/65).
+    #[serde(default)]
+    creeper_powered: bool,
     breed_tick: u64,
     /// The 600-tick vanilla love window; absent in older snapshots.
     #[serde(default)]
@@ -587,6 +593,11 @@ impl Mob {
         if self.kind == Kind::Creeper {
             // Protocol 5 / 1.7.10: DataWatcher byte 16, -1 idle or 1 igniting.
             body.extend_from_slice(&[16, if self.creeper_igniting { 1 } else { 255 }]);
+            if self.creeper_powered {
+                // EntityCreeper DataWatcher byte 17 (verified 1.7.10):
+                // charged. Uncharged spawn packets stay byte-identical.
+                body.extend_from_slice(&[17, 1]);
+            }
         }
         if self.kind == Kind::Sheep {
             body.push(16); // sheep colour + sheared bit (byte metadata)
@@ -730,6 +741,15 @@ impl Mob {
         let mut body = self.id.to_be_bytes().to_vec();
         body.extend_from_slice(&[16, if ignite { 1 } else { 255 }, 0x7f]);
         Some(Event { id: 0x1c, body })
+    }
+    /// Broadcast a creeper that lightning just charged. 1.7.10
+    /// EntityCreeper.onStruckByLightning writes DataWatcher byte 17 = 1 and
+    /// the client tints the mob with the electric aura; only a survivor needs
+    /// the update, so this fires exactly once per entity per strike.
+    fn creeper_charged_update(self) -> Event {
+        let mut body = self.id.to_be_bytes().to_vec();
+        body.extend_from_slice(&[17, 1, 0x7f]);
+        Event { id: 0x1c, body }
     }
 
     fn status(self, value: u8) -> Event {
@@ -1070,10 +1090,12 @@ pub enum DamageOrigin {
         source_id: Option<i32>,
     },
     WitherEffect,
-    /// A weather bolt (docs/65). Damage enters through the same queued
-    /// pipeline as blasts, so it follows this server's difficulty scaling
-    /// and armour rules - vanilla's unblockable/unscaled lightning is a
-    /// recorded deviation, the attribution and death message are not.
+    /// A weather bolt (docs/65 §8). Verified 1.7.10 semantics: the strike
+    /// runs `Entity.onStruckByLightning` - 5 damage through `DamageSource.inFire`
+    /// (armour applies) plus 8 seconds of burning. This server queues the 5
+    /// through the same blast pipeline, so difficulty scaling applies and
+    /// the burning state is skipped: both are recorded deviations. The
+    /// attribution itself is exact.
     Lightning,
     Mixed,
     Unknown,
@@ -1731,14 +1753,21 @@ fn blast_damage(world: &World, blast: &Explosion, target: PlayerPosition) -> u8 
         .floor()
         .clamp(0.0, 255.0) as u8
 }
-/// A bolt hits an entity whose box overlaps the strike column: pinned as
-/// Chebyshev distance at most 3.5 blocks horizontally from the struck cell
-/// centre and 2.5 vertically from the cell above the surface (see
-/// `Mobs::queue_lightning_hits`).
-fn lightning_reaches(bolt: PlayerPosition, entity: PlayerPosition) -> bool {
-    (entity.x - bolt.x).abs() <= 3.5
-        && (entity.z - bolt.z).abs() <= 3.5
-        && (entity.y - bolt.y).abs() <= 2.5
+/// A bolt hits an entity whose box overlaps the strike box. 1.7.10
+/// `EntityLightningBolt.onUpdate` collects everything intersecting
+/// `[x-3, x+3] x [y-3, y+9] [z-3, z+3]` around the bolt (verified from
+/// decompiled source, docs/65 §8 — much taller than wide), tested against
+/// the entity's own box. See `Mobs::queue_lightning_hits`.
+fn lightning_reaches(
+    bolt: PlayerPosition,
+    entity: PlayerPosition,
+    half_width: f64,
+    height: f64,
+) -> bool {
+    (entity.x - bolt.x).abs() < 3.0 + half_width
+        && (entity.z - bolt.z).abs() < 3.0 + half_width
+        && entity.y < bolt.y + 9.0
+        && entity.y + height > bolt.y - 3.0
 }
 /// Shared 1.7.10 Mob collision dimensions for arrows and their tick snapshots.
 fn projectile_hitbox(mob: &Mob) -> (f64, f64) {
@@ -2031,6 +2060,7 @@ impl Mobs {
             bite_tick: 0,
             fuse: 0,
             creeper_igniting: false,
+            creeper_powered: false,
             breed_tick: 0,
             love_until: 0,
             baby,
@@ -2663,24 +2693,32 @@ impl Mobs {
         }
         events
     }
-    /// Lightning strike damage (docs/65 follow-up). The bolt scorches every
-    /// living thing in its box: pinned as Chebyshev distance at most 3.5
-    /// horizontally from the struck cell centre and 2.5 vertically from the
-    /// cell above the surface (the AABB-equivalent for ground-level
-    /// entities). Flat 5 damage at the source through the shared queued
-    /// pipeline - see `DamageOrigin::Lightning` for the scaling deviation.
-    /// Deaths mirror explosion kills exactly (drops, splits, riders).
-    /// Charged creepers and brown mooshrooms are NOT emulated: the metadata
-    /// indices stay unverified for this engine (docs/65).
+    /// Lightning strike damage (docs/65 §7/§8). 1.7.10 semantics verified
+    /// from decompiled source: every entity whose box overlaps the bolt's
+    /// strike box gets `Entity.onStruckByLightning` — 5 damage through the
+    /// `inFire` source (armor applies; see `DamageOrigin::Lightning` for the
+    /// scaling deviations) plus per-kind overrides. Deaths mirror explosion
+    /// kills exactly (drops, splits, riders).
+    ///
+    /// Overrides verified in 1.7.10: `EntityPig` never calls super — a struck
+    /// pig takes no damage and is replaced on the spot by a fresh
+    /// Zombie Pigman (vanilla hands it a golden sword; this engine models no
+    /// mob equipment, recorded deviation). `EntityCreeper` calls super first
+    /// and then charges: a surviving creeper gains DataWatcher byte 17 and
+    /// doubles its blast radius. Brown mooshroom conversion is a 1.8+
+    /// feature and is deliberately absent from this 1.7.10 server.
     pub fn queue_lightning_hits(
         &mut self,
         at: PlayerPosition,
         participants: &[(i32, PlayerPosition)],
     ) -> Vec<Event> {
         const DAMAGE: u8 = 5;
+        // The 1.7.10 player box is 0.6 wide and 1.8 tall.
+        const PLAYER_HALF_WIDTH: f64 = 0.3;
+        const PLAYER_HEIGHT: f64 = 1.8;
         let mut events = Vec::new();
         for &(id, player) in participants {
-            if !lightning_reaches(at, player) {
+            if !lightning_reaches(at, player, PLAYER_HALF_WIDTH, PLAYER_HEIGHT) {
                 continue;
             }
             let entry = self
@@ -2695,17 +2733,31 @@ impl Mobs {
         let affected: Vec<_> = self
             .entities
             .values()
-            .filter(|mob| lightning_reaches(at, mob.position))
-            .map(|mob| mob.id)
+            .filter(|mob| {
+                let (half_width, height) = projectile_hitbox(mob);
+                lightning_reaches(at, mob.position, half_width, height)
+            })
+            .map(|mob| (mob.id, mob.kind))
             .collect();
         let mut dead = Vec::new();
-        for id in affected {
+        let mut struck_pigs = Vec::new();
+        for (id, kind) in affected {
+            if kind == Kind::Pig {
+                struck_pigs.push(id);
+                continue;
+            }
             if let Some(mob) = self.entities.get_mut(&id) {
                 mob.health -= i16::from(DAMAGE);
                 events.push(mob.status(if mob.health <= 0 { 3 } else { 2 }));
                 if mob.health > 0 {
                     events.push(mob.health_metadata());
                     events.push(mob.knockback_from(at));
+                    if mob.kind == Kind::Creeper && !mob.creeper_powered {
+                        // EntityCreeper.onStruckByLightning: super call first
+                        // (the 5 damage above), then DataWatcher byte 17 = 1.
+                        mob.creeper_powered = true;
+                        events.push(mob.creeper_charged_update());
+                    }
                 }
                 if mob.health <= 0 {
                     dead.push(id);
@@ -2722,6 +2774,19 @@ impl Mobs {
                 let last = mob.position;
                 events.extend(self.split(mob));
                 self.detach_riders(id, last, &mut events);
+            }
+        }
+        for id in struck_pigs {
+            // EntityPig.onStruckByLightning: no damage, no loot, the pig is
+            // destroyed and a brand-new Zombie Pigman spawns in its place.
+            // The engine's entity cap can refuse the replacement, leaving
+            // the pig unharmed — vanilla has no such cap.
+            if self.entities.len() >= MAX_LOADED_MOBS || self.next_id >= 1_000_000 {
+                continue;
+            }
+            if let Some(pig) = self.entities.remove(&id) {
+                events.push(multiplayer::destroy(id));
+                events.push(self.insert(Kind::ZombiePigman, pig.position, false));
             }
         }
         events
@@ -4725,7 +4790,9 @@ impl Mobs {
                     if mob.fuse >= 30 {
                         self.explosions.push(Explosion {
                             position: mob.position,
-                            radius: 3.0,
+                            // EntityCreeper.onDeath (verified 1.7.10): a
+                            // charged creeper detonates at explosionRadius*2.
+                            radius: if mob.creeper_powered { 6.0 } else { 3.0 },
                             origin: DamageOrigin::Explosion {
                                 kind: "Creeper",
                                 source_id: Some(mob.id),
@@ -12593,21 +12660,25 @@ mod tests {
         assert_eq!(mobs.hurt_player(3, far, 10), 0);
     }
 
+    /// The strike box is the verified 1.7.10 `EntityLightningBolt` AABB:
+    /// `x +/- 3 + half width`, `feet < y + 9` and `feet + height > y - 3`
+    /// (docs/65 §8). Cows are 0.55 half-wide and 1.4 tall in this engine,
+    /// so the horizontal cut falls between 3.5 and 3.6 blocks.
     #[test]
-    fn lightning_strike_damages_mobs_inside_the_box_only() {
+    fn lightning_strike_damages_mobs_inside_the_verified_box_only() {
         let bolt = PlayerPosition {
             x: 10.5,
             y: 65.0,
             z: 10.5,
         };
         let mut mobs = Mobs::default();
-        mobs.insert(Kind::Pig, bolt, false);
+        mobs.insert(Kind::Cow, bolt, false);
         let struck = mobs.next_id - 1;
-        // Exactly on the pinned 3.5 Chebyshev edge, and one block beyond it.
+        // Just inside the horizontal edge (3.4 < 3.55), then beyond it.
         mobs.insert(
-            Kind::Pig,
+            Kind::Cow,
             PlayerPosition {
-                x: 14.0,
+                x: 13.9,
                 y: 65.0,
                 z: 10.5,
             },
@@ -12615,46 +12686,236 @@ mod tests {
         );
         let edge = mobs.next_id - 1;
         mobs.insert(
-            Kind::Pig,
+            Kind::Cow,
             PlayerPosition {
-                x: 14.5,
+                x: 14.1,
                 y: 65.0,
                 z: 10.5,
             },
             false,
         );
         let outside = mobs.next_id - 1;
-        // Same column but two storeys above: the vertical box is 2.5, and
-        // a mob at 3.0 above the bolt cell must stay untouched.
+        // The verified box reaches 9 blocks above the bolt: six up is still
+        // struck, and feet at exactly bolt y + 9 miss (strict upper bound).
         mobs.insert(
-            Kind::Pig,
+            Kind::Cow,
             PlayerPosition {
                 x: 10.5,
-                y: 68.0,
+                y: 71.0,
                 z: 10.5,
             },
             false,
         );
         let aloft = mobs.next_id - 1;
+        mobs.insert(
+            Kind::Cow,
+            PlayerPosition {
+                x: 10.5,
+                y: 74.0,
+                z: 10.5,
+            },
+            false,
+        );
+        let high = mobs.next_id - 1;
+        // Below the bolt the box ends where the cow's head stops reaching:
+        // feet at y - 4 (head 62.4) still overlaps y - 3, feet at y - 5 miss.
+        mobs.insert(
+            Kind::Cow,
+            PlayerPosition {
+                x: 10.5,
+                y: 61.0,
+                z: 10.5,
+            },
+            false,
+        );
+        let sunk = mobs.next_id - 1;
+        mobs.insert(
+            Kind::Cow,
+            PlayerPosition {
+                x: 10.5,
+                y: 60.0,
+                z: 10.5,
+            },
+            false,
+        );
+        let deep = mobs.next_id - 1;
 
         let events = mobs.queue_lightning_hits(bolt, &[]);
         assert_eq!(mobs.entities[&struck].health, 5, "flat 5 damage");
         assert_eq!(mobs.entities[&edge].health, 5, "the edge is inside");
         assert_eq!(mobs.entities[&outside].health, 10, "beyond the box");
-        assert_eq!(mobs.entities[&aloft].health, 10, "above the box");
-        // Two victims: hurt status (0x1a value 2), health metadata and a
+        assert_eq!(mobs.entities[&aloft].health, 5, "six blocks up is struck");
+        assert_eq!(mobs.entities[&high].health, 10, "feet at y+9 miss");
+        assert_eq!(mobs.entities[&sunk].health, 5, "head overlaps the box");
+        assert_eq!(mobs.entities[&deep].health, 10, "fully below the box");
+        // Four victims: hurt status (0x1a value 2), health metadata and a
         // knockback each; nobody died, so no destroy packets exist.
         assert_eq!(
             events
                 .iter()
                 .filter(|event| event.id == 0x1a && event.body.last() == Some(&2))
                 .count(),
-            2
+            4
         );
         assert!(
             !events.iter().any(|event| event.id == 0x13),
-            "healthy pigs survive the bolt"
+            "healthy cows survive the bolt"
         );
+    }
+
+    /// EntityCreeper.onStruckByLightning (verified 1.7.10) takes the 5 damage
+    /// through super and then sets DataWatcher byte 17. A charged creeper
+    /// broadcasts the metadata once and detonates at double radius.
+    #[test]
+    fn lightning_charges_surviving_creepers_and_doubles_their_blast() {
+        let bolt = PlayerPosition {
+            x: 0.5,
+            y: 64.0,
+            z: 0.5,
+        };
+        let world = World::new();
+        let mut mobs = Mobs::default();
+        mobs.insert(Kind::Creeper, bolt, false);
+        let id = mobs.next_id - 1;
+        let events = mobs.queue_lightning_hits(bolt, &[]);
+        assert_eq!(mobs.entities[&id].health, 15, "the super-call damage");
+        assert!(mobs.entities[&id].creeper_powered);
+        let mut charge = id.to_be_bytes().to_vec();
+        charge.extend_from_slice(&[17, 1, 0x7f]);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.id == 0x1c && event.body == charge),
+            "byte 17 = 1 is broadcast to trackers"
+        );
+        // A second bolt onto the already-charged creeper never re-sends it.
+        let again = mobs.queue_lightning_hits(bolt, &[]);
+        assert!(!again
+            .iter()
+            .any(|event| event.id == 0x1c && event.body == charge));
+
+        // The charge survives into the detonation: fuse out with a visible
+        // player and the blast is radius 6, not 3 (EntityCreeper.onDeath).
+        let player = PlayerPosition { x: 2.0, ..bolt };
+        let mut radii = Vec::new();
+        for tick in 1..=120 {
+            mobs.tick(tick, &world, &[player]);
+            radii.extend(mobs.take_explosions().iter().map(|blast| blast.radius));
+        }
+        assert_eq!(radii, vec![6.0], "one charged blast at double radius");
+
+        // Control: an untouched creeper still detonates at the plain radius.
+        let mut plain = Mobs::default();
+        plain.insert(Kind::Creeper, bolt, false);
+        let mut radii = Vec::new();
+        for tick in 1..=120 {
+            plain.tick(tick, &world, &[player]);
+            radii.extend(plain.take_explosions().iter().map(|blast| blast.radius));
+        }
+        assert_eq!(radii, vec![3.0], "uncharged creepers stay at radius 3");
+    }
+
+    /// EntityPig.onStruckByLightning (verified 1.7.10) never calls super:
+    /// the pig takes no damage and no loot, it is destroyed and a fresh full
+    /// health Zombie Pigman spawns in exactly its place.
+    #[test]
+    fn lightning_converts_pigs_into_zombie_pigmen_without_damage() {
+        let bolt = PlayerPosition {
+            x: 10.5,
+            y: 65.0,
+            z: 10.5,
+        };
+        let mut mobs = Mobs::default();
+        // Even a one-hit pig converts whole: vanilla applies no damage.
+        mobs.insert(Kind::Pig, bolt, false);
+        let pig = mobs.next_id - 1;
+        mobs.entities.get_mut(&pig).unwrap().health = 1;
+        mobs.insert(
+            Kind::Pig,
+            PlayerPosition {
+                x: 16.5,
+                y: 65.0,
+                z: 10.5,
+            },
+            false,
+        );
+        let distant = mobs.next_id - 1;
+
+        let events = mobs.queue_lightning_hits(bolt, &[]);
+        assert!(!mobs.entities.contains_key(&pig), "the pig is gone");
+        let mut destroyed = vec![1u8];
+        destroyed.extend_from_slice(&pig.to_be_bytes());
+        assert!(events
+            .iter()
+            .any(|event| event.id == 0x13 && event.body == destroyed));
+        let replacements: Vec<_> = mobs
+            .entities
+            .values()
+            .filter(|mob| mob.kind == Kind::ZombiePigman)
+            .collect();
+        assert_eq!(replacements.len(), 1, "exactly one pigman appears");
+        let pigman = replacements[0];
+        assert_eq!(pigman.position, bolt, "the pigman takes the pig's place");
+        assert_eq!(pigman.health, 20, "a brand-new 1.7.10 pigman");
+        assert_ne!(pigman.id, pig, "vanilla spawns a new entity id");
+        assert_eq!(
+            mobs.entities[&distant].health, 10,
+            "the far pig is untouched"
+        );
+        assert_eq!(mobs.entities[&distant].kind, Kind::Pig);
+        assert!(
+            mobs.take_drops().is_empty(),
+            "a converted pig leaves no pork or saddle behind"
+        );
+        assert!(
+            !events.iter().any(|event| event.id == 0x11),
+            "the conversion mints no XP orb"
+        );
+    }
+
+    /// The charge is durable NBT-style state (`powered` in vanilla): it must
+    /// survive a restart through the JSON snapshot, and the respawn packet
+    /// seen by joining clients must carry byte 17 so the aura renders.
+    #[test]
+    fn charged_creepers_keep_their_aura_across_restarts() {
+        let root = std::env::temp_dir().join(format!(
+            "industrialrust-lightning-charge-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("mobs.json");
+        let world = World::new();
+        let bolt = PlayerPosition {
+            x: 20.5,
+            y: 65.0,
+            z: 20.5,
+        };
+        let mut mobs = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        mobs.insert(Kind::Creeper, bolt, false);
+        let charged = mobs.next_id - 1;
+        mobs.insert(
+            Kind::Creeper,
+            PlayerPosition {
+                x: 40.5,
+                y: 65.0,
+                z: 20.5,
+            },
+            false,
+        );
+        let plain = mobs.next_id - 1;
+        mobs.queue_lightning_hits(bolt, &[]);
+        mobs.save(&world).unwrap();
+
+        let reloaded = Mobs::load_or_new(&world, true, 2, &path).unwrap();
+        assert!(reloaded.entities[&charged].creeper_powered);
+        assert!(!reloaded.entities[&plain].creeper_powered);
+        let body = reloaded.entities[&charged].spawn().body;
+        assert!(body.windows(2).any(|pair| pair == [17, 1]));
+        let body = reloaded.entities[&plain].spawn().body;
+        assert!(!body.windows(2).any(|pair| pair == [17, 1]));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
