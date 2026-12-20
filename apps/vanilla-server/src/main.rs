@@ -28,6 +28,7 @@ mod experience;
 mod fishing;
 mod furnaces;
 mod game_rules;
+mod generator;
 mod ground_items;
 mod hanging;
 mod hoppers;
@@ -11116,6 +11117,9 @@ fn main() -> io::Result<()> {
             config.spawn_protection
         });
     let mut requested_seed: Option<u64> = None;
+    // IRW5-a (docs/72): which generator owns this launch. Absent means irw4,
+    // the identity of every stored IRW1-4 world; the flag can only narrow.
+    let mut generator: Option<generator::GeneratorId> = None;
     let mut biome_seed: Option<u64> = properties.as_ref().and_then(|config| config.level_seed);
     let mut expanded_seed: Option<u64> = None;
     let mut dimension_root: Option<PathBuf> = None;
@@ -11124,7 +11128,7 @@ fn main() -> io::Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" => {
-                println!("Usage: vanilla-server [--bind IP:PORT] [--world PATH] [--whitelist FILE] [--insecure-offline-lan] [--online-mode] [--survival] [--spawn-protection R] [--recover-level-dat STOPPED_WORLD_DIR] [--creative] [--export-anvil NEW_DIR] [--import-anvil SOURCE_DIR] [--backup-world NEW_DIR] [--backup-rotate BACKUP_ROOT KEEP] [--verify-world DIR_OR_IRW] [--check-config [FILE]] [--prepare-anvil-copy SOURCE NEW_DIR] [--inspect-player-data FILE] [--inspect-level-dat FILE] [--inspect-anvil-region FILE] [--inspect-anvil-world DIR] [--inspect-anvil-chunk DIR overworld|nether|end CX CZ] [--terrain-seed U64] [--biome-seed U64] [--expanded-seed U64] [--dimension overworld|nether|end] [--dimension-root DIR]");
+                println!("Usage: vanilla-server [--bind IP:PORT] [--world PATH] [--whitelist FILE] [--insecure-offline-lan] [--online-mode] [--survival] [--spawn-protection R] [--recover-level-dat STOPPED_WORLD_DIR] [--creative] [--export-anvil NEW_DIR] [--import-anvil SOURCE_DIR] [--backup-world NEW_DIR] [--backup-rotate BACKUP_ROOT KEEP] [--verify-world DIR_OR_IRW] [--check-config [FILE]] [--prepare-anvil-copy SOURCE NEW_DIR] [--inspect-player-data FILE] [--inspect-level-dat FILE] [--inspect-anvil-region FILE] [--inspect-anvil-world DIR] [--inspect-anvil-chunk DIR overworld|nether|end CX CZ] [--terrain-seed U64] [--biome-seed U64] [--expanded-seed U64] [--generator irw4|vanilla] [--dimension overworld|nether|end] [--dimension-root DIR]");
                 println!(
                     "Offline usernames can be impersonated; --online-mode validates Mojang accounts and requires encrypted Protocol 5 login."
                 );
@@ -11197,6 +11201,15 @@ fn main() -> io::Result<()> {
                         .ok_or_else(|| bad("missing --expanded-seed value"))?
                         .parse()
                         .map_err(|_| bad("invalid expanded seed"))?,
+                );
+            }
+            "--generator" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| bad("missing --generator value"))?;
+                generator = Some(
+                    generator::GeneratorId::parse(&value)
+                        .ok_or_else(|| bad("invalid --generator (irw4 or vanilla)"))?,
                 );
             }
             "--dimension-root" => {
@@ -11346,6 +11359,13 @@ fn main() -> io::Result<()> {
     if expanded_dimension != dimensions::Dimension::Overworld && expanded_seed.is_none() {
         return Err(bad("--dimension requires --expanded-seed"));
     }
+    // IRW5-a (docs/72): fail closed on a generator identity this build
+    // cannot actually produce, before any offline mode, session lock, world
+    // creation or socket. `vanilla` names the unwired IRW5 terrain chain;
+    // accepting it would relabel IRW4 terrain.
+    generator
+        .unwrap_or(generator::GeneratorId::Irw4)
+        .boot_allowed()?;
     if let Some(root) = dimension_root.as_ref() {
         if root.as_os_str().is_empty()
             || expanded_seed.is_none()
