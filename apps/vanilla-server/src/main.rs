@@ -11554,7 +11554,12 @@ fn main() -> io::Result<()> {
     if let Some(source) = anvil_import_path {
         // Only import our own exported flat-world snapshots; never overwrite
         // an existing IRW1 world. This mode does not open a listening socket.
+        // IRW5-b (docs/73): validate any leftover identity sidecar before
+        // the destination is written at all, then bind the freshly created
+        // world: an imported world is IRW4 terrain, so that is the truth.
+        generator::bound_identity(&world_path, Some(generator::GeneratorId::Irw4))?;
         let (columns, changed_columns, sidecars) = anvil_import::import(&source, &world_path)?;
+        generator::bind_new_world(&world_path)?;
         println!(
             "Imported {columns} Anvil columns ({changed_columns} edited columns, \
              {sidecars} container sidecars) into {}",
@@ -11571,6 +11576,9 @@ fn main() -> io::Result<()> {
                 "source IRW1 world does not exist",
             ));
         }
+        // IRW5-b (docs/73): an offline read-only path must not run under a
+        // false identity either; refuse before the session lock is touched.
+        generator::bound_identity(&world_path, generator)?;
         // An offline export cannot mix an IRW snapshot with live inventory
         // updates. Hold the same world lock as the native game server.
         let world_directory = world_path
@@ -11601,6 +11609,31 @@ fn main() -> io::Result<()> {
     }
     // Even explicit --world must not place an IRW file inside a vanilla save.
     server_config::verify_legacy_storage(&world_path)?;
+    // IRW5-b (docs/73): verify every on-disk generator identity binding
+    // before this launch writes anything at all (admin JSON files, the
+    // session lock, journal recovery, world creation) or opens a socket.
+    // An absent sidecar is a pre-binding world and stays IRW4 forever; a
+    // forged, corrupt, `--generator`-disagreeing or `vanilla` binding all
+    // refuse here. In --dimension-root mode every dimension is bound.
+    let identity_targets: Vec<PathBuf> = if let Some(root) = dimension_root.as_ref() {
+        let identity_manager = dimensions::DimensionManager::new(
+            root,
+            expanded_seed.ok_or_else(|| bad("missing --expanded-seed"))?,
+        );
+        [
+            dimensions::Dimension::Overworld,
+            dimensions::Dimension::Nether,
+            dimensions::Dimension::End,
+        ]
+        .into_iter()
+        .map(|dimension| identity_manager.path(dimension))
+        .collect()
+    } else {
+        vec![world_path.clone()]
+    };
+    for identity_world in identity_targets {
+        generator::bound_identity(&identity_world, generator)?;
+    }
     if let Some(config) = properties.as_ref() {
         eprintln!(
             "server.properties: level-name={} (legacy IRW storage; Anvil is NOT enabled)",
@@ -11659,12 +11692,28 @@ fn main() -> io::Result<()> {
     journal::recover(&Chests::location(&world_path).with_extension("pending-txn.json"))?;
     journal::recover(&Furnaces::location(&world_path).with_extension("pending-txn.json"))?;
     let dimension_worlds = if let Some(root) = dimension_root.as_ref() {
-        Some(Arc::new(dimensions::DimensionWorlds::load_all(
-            dimensions::DimensionManager::new(
-                root,
-                expanded_seed.ok_or_else(|| bad("missing --expanded-seed"))?,
-            ),
-        )?))
+        let load_manager = dimensions::DimensionManager::new(
+            root,
+            expanded_seed.ok_or_else(|| bad("missing --expanded-seed"))?,
+        );
+        // IRW5-b (docs/73): load_all() creates any missing dimension world.
+        // Remember exactly which world files did not exist yet and bind only
+        // those to irw4 after a successful load; worlds that already existed
+        // keep whatever (absent) binding they have, per docs/73.
+        let created_now: Vec<PathBuf> = [
+            dimensions::Dimension::Overworld,
+            dimensions::Dimension::Nether,
+            dimensions::Dimension::End,
+        ]
+        .into_iter()
+        .map(|dimension| load_manager.path(dimension))
+        .filter(|path| !path.exists())
+        .collect();
+        let worlds = Arc::new(dimensions::DimensionWorlds::load_all(load_manager)?);
+        for created in created_now {
+            generator::bind_new_world(&created)?;
+        }
+        Some(worlds)
     } else {
         None
     };
@@ -11698,21 +11747,27 @@ fn main() -> io::Result<()> {
     } else if let Some(seed) = expanded_seed {
         let initial = World::expanded(seed, expanded_dimension);
         initial.save_new(&world_path)?;
+        // IRW5-b (docs/73): this launch created the world, so binding it to
+        // irw4 is truthful; create-only, and an existing file is never rewritten.
+        generator::bind_new_world(&world_path)?;
         initial
     } else if let Some(seed) = biome_seed {
         let initial = World::with_biomes(seed);
         initial.save_new(&world_path)?;
+        generator::bind_new_world(&world_path)?;
         initial
     } else if let Some(seed) = requested_seed {
         let initial = World::natural(seed);
         // Create-only: never replace an existing IRW1 world or another seed.
         initial.save_new(&world_path)?;
+        generator::bind_new_world(&world_path)?;
         initial
     } else {
         // Even a new flat world needs a durable identity so that its clock
         // snapshot belongs to a real, versioned IRW1 world after restart.
         let initial = World::new();
         initial.save_new(&world_path)?;
+        generator::bind_new_world(&world_path)?;
         initial
     };
     // X-3: merge the exact remaining redstone countdown from the timer

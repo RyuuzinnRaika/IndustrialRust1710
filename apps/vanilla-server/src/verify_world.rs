@@ -251,6 +251,15 @@ fn inspect_irw(world_file: &Path) -> io::Result<Summary> {
     check!(book_path, books::inspect_save(world_file));
     let difficulty = world_file.with_extension("difficulty");
     check!(difficulty.clone(), admin_state::read(&difficulty, 3));
+    // IRW5-b (docs/73): an identity sidecar must be a strict, honest
+    // binding; a forged or corrupt generator.json fails verification (and
+    // therefore rotation of a copy containing it). Its absence stays normal
+    // for every pre-binding world.
+    let identity_sidecar = world_file.with_extension(crate::generator::IDENTITY_SIDECAR_SUFFIX);
+    check!(
+        identity_sidecar,
+        crate::generator::bound_identity(world_file, None)
+    );
 
     let player_dir = parent.join("players");
     if checked_dir(&player_dir)? {
@@ -394,6 +403,41 @@ mod tests {
         fs::remove_file(save.with_extension("clock")).unwrap();
         fs::write(save.with_extension("pending-txn.json"), b"unfinished").unwrap();
         assert!(inspect(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn inspect_enforces_the_generator_identity_binding_strictly() {
+        // IRW5-b (docs/73): absence is normal, an exact irw4 binding is
+        // counted, and anything forged, unknown or vanilla fails the check.
+        let root = std::env::temp_dir().join(format!(
+            "irw5b-verify-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let save = root.join("flat.irw");
+        World::new().save_new(&save).unwrap();
+        assert_eq!(
+            inspect(&root).unwrap().files,
+            1,
+            "unbound world stays valid"
+        );
+        let sidecar = save.with_extension("generator.json");
+        fs::write(&sidecar, crate::generator::IRW4_SIDECAR_BYTES).unwrap();
+        assert_eq!(inspect(&root).unwrap().files, 2, "a valid binding counts");
+        for forged in [
+            b"{\"v\":2,\"generator\":\"irw4\"}" as &[u8],
+            b"{\"v\":1,\"generator\":\"vanilla\"}",
+            b"{\"v\":1,\"generator\":\"irw5\"}",
+            b"not json",
+        ] {
+            fs::write(&sidecar, forged).unwrap();
+            assert!(inspect(&root).is_err(), "accepted forged {forged:?}");
+            assert!(!root.join("session.lock").exists());
+        }
+        fs::remove_file(&sidecar).unwrap();
+        assert_eq!(inspect(&root).unwrap().files, 1);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

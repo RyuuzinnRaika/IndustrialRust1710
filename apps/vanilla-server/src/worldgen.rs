@@ -4,9 +4,11 @@
 //! This is NOT Mojang's 1.7.10 terrain algorithm or a bit-for-bit clone.
 use crate::dimensions::Dimension;
 
-// A01: version-gated Java GenLayer RNG foundation. IRW4 generation remains unchanged.
+// A01: version-gated Java GenLayer RNG foundation. IRW4 generation remains
+// unchanged. IRW5-b exposes one pure biome-grid entry point from here
+// (docs/73); it is unit-tested but still not wired into chunk generation.
 #[allow(dead_code)]
-mod genlayer;
+pub(crate) mod genlayer;
 
 // A02: jar-verified 1.7.10 noise foundation (Notch octaves + simplex).
 // Not wired into IRW4 generation; existing worlds must not change.

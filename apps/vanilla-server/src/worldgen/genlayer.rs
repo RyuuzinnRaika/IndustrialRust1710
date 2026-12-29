@@ -97,6 +97,34 @@ impl GenLayerRng {
     }
 }
 
+/// IRW5-b (docs/73): the pure 1.7.10 per-chunk biome array for one chunk,
+/// exactly 256 bytes with index `z * 16 + x`, one biome id per block column,
+/// taken from the jar-verified fine layer (`chain::default_biomes_fine`,
+/// the goldens_1710 VOR rows). Pure: no disk, no caches, no global state.
+///
+/// Deliberately NOT wired into chunk generation in IRW5-b: `--generator
+/// vanilla` still refuses to boot (docs/72), and IRW4 terrain is unchanged.
+/// Wiring this in is the IRW5-c decision, made through the identity binding.
+#[allow(dead_code)] // consumed by generator.rs unit tests now; by IRW5-c later.
+pub(crate) fn chunk_biome_grid(world_seed: i64, chunk_x: i32, chunk_z: i32) -> [u8; 256] {
+    let fine = chain::default_biomes_fine(
+        world_seed,
+        chunk_x.wrapping_mul(16),
+        chunk_z.wrapping_mul(16),
+        16,
+        16,
+    );
+    let mut grid = [0_u8; 256];
+    for (cell, id) in grid.iter_mut().zip(fine) {
+        debug_assert!(
+            (0..=255).contains(&id),
+            "1.7.10 biome id out of byte range: {id}"
+        );
+        *cell = id as u8;
+    }
+    grid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
