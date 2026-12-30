@@ -6,7 +6,10 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-const RETRY_DELAYS_MS: [u64; 5] = [20, 40, 80, 160, 200];
+// Windows can keep a just-written save busy for more than half a second when
+// several servers are writing at once, so the budget allows two seconds. The
+// total stays bounded: a permanent denial is still reported to the caller.
+const RETRY_DELAYS_MS: [u64; 8] = [20, 40, 80, 160, 200, 400, 500, 600];
 
 fn retryable(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::Interrupted
@@ -26,7 +29,7 @@ fn retry(
             Err(error) => return Err(error),
         }
     }
-    // Six attempts, with at most 500 ms of requested sleep in total. Retain
+    // Nine attempts, with at most 2000 ms of requested sleep in total. Retain
     // the final OS error so callers can distinguish a persistent denial.
     operation()
 }
@@ -78,10 +81,10 @@ mod tests {
             |delay| waited += delay,
         )
         .unwrap_err();
-        assert_eq!(attempts, 6);
-        assert_eq!(waited, Duration::from_millis(500));
+        assert_eq!(attempts, 9);
+        assert_eq!(waited, Duration::from_millis(2000));
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        assert_eq!(error.to_string(), "attempt 6");
+        assert_eq!(error.to_string(), "attempt 9");
     }
 
     #[test]
@@ -114,7 +117,7 @@ mod tests {
                 |_| {},
             )
             .unwrap_err();
-            assert_eq!(attempts, 6);
+            assert_eq!(attempts, 9);
             assert_eq!(error.raw_os_error(), Some(code));
         }
         for code in [3, 80, 112] {
