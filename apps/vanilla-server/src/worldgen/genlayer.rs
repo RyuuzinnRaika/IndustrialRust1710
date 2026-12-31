@@ -125,6 +125,27 @@ pub(crate) fn chunk_biome_grid(world_seed: i64, chunk_x: i32, chunk_z: i32) -> [
     grid
 }
 
+/// IRW5-c (docs/74): the coarse 10x10 biome array the jar uses for density
+/// terrain, exactly as `WorldChunkManager.getBiomesForGeneration` asks its
+/// mix layer (`chain::default_biomes`) for `(chunkX * 4 - 2, chunkZ * 4 - 2)`
+/// with size 10x10, row-major `z * 10 + x`. Pure; deliberately not wired into
+/// chunk generation, consumed by `terrain.rs` and its goldens only.
+#[allow(dead_code)]
+pub(crate) fn chunk_coarse_biomes(world_seed: i64, chunk_x: i32, chunk_z: i32) -> [i32; 100] {
+    let ids = chain::default_biomes(
+        world_seed,
+        chunk_x.wrapping_mul(4).wrapping_sub(2),
+        chunk_z.wrapping_mul(4).wrapping_sub(2),
+        10,
+        10,
+    );
+    let mut grid = [0_i32; 100];
+    for (cell, id) in grid.iter_mut().zip(ids) {
+        *cell = id;
+    }
+    grid
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

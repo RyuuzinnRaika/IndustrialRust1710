@@ -15,6 +15,12 @@ pub(crate) mod genlayer;
 #[allow(dead_code)]
 mod noise;
 
+// A03 (IRW5-c, docs/74): jar-verified default density terrain shape
+// (`aqz.RandomLevelSource`). Not wired into IRW4 generation; unit-tested
+// against goldens produced from the official client.jar.
+#[allow(dead_code)]
+mod terrain;
+
 const SEA: i32 = 62;
 const AIR: u16 = 0;
 fn b(id: u16) -> u16 {
