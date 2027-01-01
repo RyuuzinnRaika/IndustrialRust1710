@@ -82,6 +82,11 @@ impl JavaRandom {
         (f64::from(self.next(26)) * 134_217_728.0 + f64::from(self.next(27)))
             / ((1u64 << 53) as f64)
     }
+
+    /// `Random.nextBoolean()`: a single `next(1)` bit.
+    pub fn next_boolean(&mut self) -> bool {
+        self.next(1) != 0
+    }
 }
 
 /// `qh.d(double)`: floor toward negative infinity as a `long` (saturating

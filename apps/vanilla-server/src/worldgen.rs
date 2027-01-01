@@ -21,6 +21,12 @@ mod noise;
 #[allow(dead_code)]
 mod terrain;
 
+// A04 (IRW5-c2, docs/75): jar-verified default overworld surface pass
+// (`aqz.RandomLevelSource` surface stage on top of the A03 fill). Not
+// wired into IRW4 generation; unit-tested against golden chunk digests.
+#[allow(dead_code)]
+mod surface;
+
 const SEA: i32 = 62;
 const AIR: u16 = 0;
 fn b(id: u16) -> u16 {
