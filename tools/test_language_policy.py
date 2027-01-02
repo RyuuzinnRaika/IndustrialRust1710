@@ -29,6 +29,7 @@ JAVA_ORACLES = frozenset({
     "tools/GenLayerRiverOracle.java",
     "tools/TerrainShapeOracle.java",
     "tools/TerrainSurfaceOracle.java",
+    "tools/TerrainCaveOracle.java",
 })
 
 # Audited verification-only helpers with names outside the generic patterns.

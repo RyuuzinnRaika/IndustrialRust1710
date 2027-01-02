@@ -76,6 +76,12 @@ struct Surface {
     behavior: Behavior,
 }
 
+/// The `ahu.ai` top block id of one biome entry, as consulted by the
+/// grass-restore branch of the jar cave and ravine passes (docs/76).
+pub(crate) fn biome_top_block(id: u8) -> u8 {
+    surface_of(id).top
+}
+
 /// Surface state of one biome table entry, as dumped from the jar by
 /// `tools/TerrainSurfaceOracle.java` (checked by
 /// `surface_table_matches_jar`). Unknown ids fall back to the plains entry;
@@ -622,8 +628,9 @@ pub(crate) fn surface_pass(seed: i64, chunk_x: i32, chunk_z: i32) -> ([u8; 65_53
     // `aqz.d(int, int)` seeds once per chunk; every column consumes from it
     // in the entry loop order below.
     let mut rnd = JavaRandom::new(
-        i64::from(chunk_x).wrapping_mul(341_873_128_712)
-            + i64::from(chunk_z).wrapping_mul(132_897_987_541),
+        i64::from(chunk_x)
+            .wrapping_mul(341_873_128_712)
+            .wrapping_add(i64::from(chunk_z).wrapping_mul(132_897_987_541)),
     );
     // `aiv.ad` static perlin: `awl(new Random(2345), 1)`.
     let swamp_perlin = SimplexOctaves::new(&mut JavaRandom::new(2345), 1);

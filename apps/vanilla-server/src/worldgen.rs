@@ -27,6 +27,13 @@ mod terrain;
 #[allow(dead_code)]
 mod surface;
 
+// A05 (IRW5-c3, docs/76): jar-verified cave and ravine passes
+// (`aqw.MapGenCaves` / `aqs.MapGenRavine` after the A04 surface stage).
+// Not wired into IRW4 generation; unit-tested against golden digests and
+// carve statistics from the official client.jar.
+#[allow(dead_code)]
+mod caves;
+
 const SEA: i32 = 62;
 const AIR: u16 = 0;
 fn b(id: u16) -> u16 {

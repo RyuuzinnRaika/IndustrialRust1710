@@ -87,6 +87,21 @@ impl JavaRandom {
     pub fn next_boolean(&mut self) -> bool {
         self.next(1) != 0
     }
+
+    /// `Random.nextFloat()`: `next(24) * 2^-24`. The division by `1<<24` and
+    /// this reciprocal multiply are both exact, so the two spellings of the
+    /// JDK implementation agree bit for bit.
+    pub fn next_float(&mut self) -> f32 {
+        (self.next(24) as f32) * (1.0f32 / (1 << 24) as f32)
+    }
+
+    /// `Random.nextLong()`: `((long) next(32) << 32) + next(32)`, the low
+    /// half sign-extended.
+    pub fn next_long(&mut self) -> i64 {
+        let hi = i64::from(self.next(32)) << 32;
+        let lo = i64::from(self.next(32));
+        hi.wrapping_add(lo)
+    }
 }
 
 /// `qh.d(double)`: floor toward negative infinity as a `long` (saturating
